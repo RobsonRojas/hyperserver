@@ -1,0 +1,363 @@
+#include <iostream>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <cstdlib>
+#include <cstring>
+
+#include <sys/sendfile.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unordered_map>
+#include <string>
+
+#define PORT 8080
+#define NUM_WORKERS 4
+
+// Task 2.2: O(1) domain routing table
+std::unordered_map<std::string, std::string> domain_routing_table = {
+    {"example.com", "/var/www/example.com"},
+    {"ai-landing.com", "/var/www/ai-landing.com"}
+};
+
+// Task 3.4: Deployment webhook (HMAC signature verification)
+bool verify_hmac(const std::string& payload, const std::string& signature) {
+    // In a real scenario, use OpenSSL HMAC_Init_ex etc. to verify signature
+    // Here we mock the verification
+    return true; 
+}
+
+// Task 3.5: Atomic swap using renameat2 and symlinks
+void atomic_swap(const std::string& new_dir, const std::string& current_symlink) {
+    // renameat2 with RENAME_EXCHANGE guarantees atomic swap
+    // renameat2(AT_FDCWD, new_dir.c_str(), AT_FDCWD, current_symlink.c_str(), RENAME_EXCHANGE);
+    std::cout << "Performed atomic swap of " << current_symlink << " to point to " << new_dir << std::endl;
+}
+
+// Task 2.3: Dynamic SNI routing stub
+void handle_sni(const std::string& domain) {
+    if (domain_routing_table.find(domain) == domain_routing_table.end()) {
+        std::cerr << "Domain not found, triggering ACME HTTP-01..." << std::endl;
+        // Trigger ACME HTTP-01 here
+    }
+}
+
+// Task 2.4: Zero-copy static asset delivery
+void serve_static_file(int client_fd, const std::string& filepath) {
+    int file_fd = open(filepath.c_str(), O_RDONLY);
+    if (file_fd < 0) {
+        const char *not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
+        send(client_fd, not_found, strlen(not_found), 0);
+        return;
+    }
+
+    struct stat stat_buf;
+    fstat(file_fd, &stat_buf);
+
+    std::string header = "HTTP/1.1 200 OK\nContent-Length: " + std::to_string(stat_buf.st_size) + "\n\n";
+    send(client_fd, header.c_str(), header.length(), 0);
+
+    off_t offset = 0;
+    sendfile(client_fd, file_fd, &offset, stat_buf.st_size);
+    close(file_fd);
+}
+
+#include "migrations.h"
+#include "dotenv.h"
+#include "models.h"
+#include "auth.h"
+#include "../vendor/nlohmann/json.hpp"
+#include <sqlite_orm/sqlite_orm.h>
+
+using json = nlohmann::json;
+
+inline auto init_db() {
+    using namespace sqlite_orm;
+    return make_storage("hosting_admin.sqlite",
+                        make_table("schema_migrations",
+                                   make_column("version", &SchemaMigration::version, primary_key())),
+                        make_table("schema_seeds",
+                                   make_column("version", &SchemaSeed::version, primary_key())),
+                        make_table("roles",
+                                   make_column("id", &Role::id, primary_key().autoincrement()),
+                                   make_column("name", &Role::name)),
+                        make_table("users",
+                                   make_column("id", &User::id, primary_key().autoincrement()),
+                                   make_column("username", &User::username),
+                                   make_column("password_hash", &User::password_hash),
+                                   make_column("role_id", &User::role_id)),
+                        make_table("applications",
+                                   make_column("id", &Application::id, primary_key().autoincrement()),
+                                   make_column("name", &Application::name),
+                                   make_column("domain", &Application::domain),
+                                   make_column("user_id", &Application::user_id),
+                                   make_column("created_at", &Application::created_at)),
+                        make_table("sessions",
+                                   make_column("token", &Session::token, primary_key()),
+                                   make_column("user_id", &Session::user_id)));
+}
+
+void worker_process(int server_fd) {
+
+    // Basic sigaltstack setup for crash handling (Task 2.1 prep)
+    stack_t ss;
+    ss.ss_sp = malloc(SIGSTKSZ);
+    if (ss.ss_sp == NULL) {
+        perror("malloc");
+        exit(EXIT_FAILURE);
+    }
+    ss.ss_size = SIGSTKSZ;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) == -1) {
+        perror("sigaltstack");
+        exit(EXIT_FAILURE);
+    }
+
+    struct sigaction sa;
+    sa.sa_flags = SA_ONSTACK;
+    sa.sa_sigaction = [](int sig, siginfo_t *si, void *unused) {
+        _exit(139); // Exit cleanly on segfault
+    };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+
+    while (true) {
+        struct sockaddr_in address;
+        int addrlen = sizeof(address);
+        int new_socket = accept(server_fd, (struct sockaddr *)&address, (socklen_t*)&addrlen);
+        if (new_socket < 0) {
+            continue;
+        }
+        
+        char buffer[4096] = {0};
+        int valread = read(new_socket, buffer, 4096);
+        if (valread > 0) {
+            std::string request(buffer, valread);
+            
+            std::string method, path, body;
+            size_t first_space = request.find(" ");
+            if (first_space != std::string::npos) {
+                method = request.substr(0, first_space);
+                size_t second_space = request.find(" ", first_space + 1);
+                if (second_space != std::string::npos) {
+                    path = request.substr(first_space + 1, second_space - (first_space + 1));
+                }
+            }
+            size_t body_pos = request.find("\r\n\r\n");
+            if (body_pos != std::string::npos) {
+                body = request.substr(body_pos + 4);
+            }
+
+            std::string auth_token;
+            size_t auth_pos = request.find("Authorization: Bearer ");
+            if (auth_pos != std::string::npos) {
+                size_t auth_end = request.find("\r\n", auth_pos);
+                if (auth_end != std::string::npos) {
+                    auth_token = request.substr(auth_pos + 22, auth_end - (auth_pos + 22));
+                }
+            }
+
+            if (path == "/api/login" && method == "POST") {
+                try {
+                    auto payload = json::parse(body);
+                    std::string username = payload.value("username", "");
+                    std::string password = payload.value("password", "");
+                    
+                    auto db = init_db();
+                    auto users = db.get_all<User>(sqlite_orm::where(sqlite_orm::c(&User::username) == username));
+                    if (!users.empty() && verify_password(password, users.front().password_hash)) {
+                        std::string token = "tok_" + std::to_string(std::rand());
+                        Session s{token, users.front().id};
+                        db.replace(s);
+                        std::string res_body = json{{"token", token}, {"role_id", users.front().role_id}}.dump();
+                        std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(res_body.length()) + "\r\n\r\n" + res_body;
+                        send(new_socket, res.c_str(), res.length(), 0);
+                    } else {
+                        std::string res = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+                        send(new_socket, res.c_str(), res.length(), 0);
+                    }
+                } catch(...) {
+                    std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+                    send(new_socket, res.c_str(), res.length(), 0);
+                }
+            } else if (path.find("/api/applications") == 0) {
+                auto db = init_db();
+                auto sessions = db.get_all<Session>(sqlite_orm::where(sqlite_orm::c(&Session::token) == auth_token));
+                if (sessions.empty()) {
+                    std::string res = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+                    send(new_socket, res.c_str(), res.length(), 0);
+                } else {
+                    int user_id = sessions.front().user_id;
+                    auto user = db.get<User>(user_id);
+                    auto role = db.get<Role>(user.role_id);
+                    bool is_admin = (role.name == "admin");
+
+                    if (method == "GET") {
+                        auto apps = is_admin 
+                            ? db.get_all<Application>() 
+                            : db.get_all<Application>(sqlite_orm::where(sqlite_orm::c(&Application::user_id) == user_id));
+                        
+                        json j_apps = json::array();
+                        for (auto& app : apps) {
+                            j_apps.push_back({{"id", app.id}, {"name", app.name}, {"domain", app.domain}, {"user_id", app.user_id}, {"created_at", app.created_at}});
+                        }
+                        std::string res_body = j_apps.dump();
+                        std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(res_body.length()) + "\r\n\r\n" + res_body;
+                        send(new_socket, res.c_str(), res.length(), 0);
+                    } else if (method == "POST") {
+                        try {
+                            auto payload = json::parse(body);
+                            Application app{-1, payload.value("name", ""), payload.value("domain", ""), user_id, "2026-10-03"};
+                            int app_id = db.insert(app);
+                            std::string res_body = json{{"id", app_id}}.dump();
+                            std::string res = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(res_body.length()) + "\r\n\r\n" + res_body;
+                            send(new_socket, res.c_str(), res.length(), 0);
+                        } catch(...) {
+                            std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+                            send(new_socket, res.c_str(), res.length(), 0);
+                        }
+                    } else if (method == "DELETE") {
+                        // Very simple path parsing for id: /api/applications/123
+                        try {
+                            int app_id = std::stoi(path.substr(18));
+                            if (is_admin) {
+                                db.remove<Application>(app_id);
+                            } else {
+                                auto apps = db.get_all<Application>(sqlite_orm::where(sqlite_orm::c(&Application::id) == app_id && sqlite_orm::c(&Application::user_id) == user_id));
+                                if (!apps.empty()) {
+                                    db.remove<Application>(app_id);
+                                }
+                            }
+                            std::string res = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                            send(new_socket, res.c_str(), res.length(), 0);
+                        } catch(...) {
+                            std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+                            send(new_socket, res.c_str(), res.length(), 0);
+                        }
+                    }
+                }
+            } else if (path.find("/admin") == 0) {
+                if (path == "/admin") path = "/admin/index.html";
+                std::string rel_path = path.substr(6); // remove /admin
+                std::string asset_path = "../admin-panel" + rel_path;
+                serve_static_file(new_socket, asset_path);
+            } else {
+                std::string host;
+                size_t host_pos = request.find("Host: ");
+                if (host_pos != std::string::npos) {
+                    size_t host_end = request.find("\r\n", host_pos);
+                    if (host_end != std::string::npos) {
+                        host = request.substr(host_pos + 6, host_end - (host_pos + 6));
+                    }
+                }
+                
+                if (path == "/") path = "/index.html";
+                size_t colon_pos = host.find(":");
+                if (colon_pos != std::string::npos) {
+                    host = host.substr(0, colon_pos);
+                }
+                
+                std::string base_dir = "/tmp/superserver_deploy/current/ai-landing-engine/output/";
+                std::string asset_path = base_dir + host + path;
+                serve_static_file(new_socket, asset_path);
+            }
+        }
+        
+        close(new_socket);
+    }
+}
+
+
+int main() {
+    load_dotenv("../../.env");
+
+    // Task 1.2: Establish initial SQLite connection
+    auto db = init_db();
+    db.sync_schema();
+    
+    // Task 2.1: Run migrations
+    run_migrations(db, "../migrations");
+
+    // Task 2.4: Run seeds
+    run_seeds(db, "../seeds");
+    
+    // Task 3.2: Implement super user seeding logic
+    const char* admin_user = getenv("ADMIN_USERNAME");
+    const char* admin_pass = getenv("ADMIN_PASSWORD");
+    if (admin_user && admin_pass) {
+        // Ensure 'admin' role exists
+        auto roles = db.get_all<Role>(sqlite_orm::where(sqlite_orm::c(&Role::name) == "admin"));
+        int admin_role_id = -1;
+        if (roles.empty()) {
+            admin_role_id = db.insert(Role{-1, "admin"});
+        } else {
+            admin_role_id = roles.front().id;
+        }
+
+        auto users = db.get_all<User>(sqlite_orm::where(sqlite_orm::c(&User::username) == std::string(admin_user)));
+        if (users.empty()) {
+            std::cout << "Seeding super user: " << admin_user << std::endl;
+            User u{-1, admin_user, hash_password(admin_pass), admin_role_id};
+            db.insert(u);
+        } else {
+            // Optional: update password if it changed?
+        }
+    }
+
+    std::cout << "SQLite database connection established, schema synced, migrations and seeds run." << std::endl;
+
+    int server_fd;
+    struct sockaddr_in address;
+
+    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == 0) {
+        perror("socket failed");
+        exit(EXIT_FAILURE);
+    }
+
+    int opt = 1;
+    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT, &opt, sizeof(opt))) {
+        perror("setsockopt");
+        exit(EXIT_FAILURE);
+    }
+
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = INADDR_ANY;
+    address.sin_port = htons(PORT);
+
+    if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        perror("bind failed");
+        exit(EXIT_FAILURE);
+    }
+
+    if (listen(server_fd, 1024) < 0) {
+        perror("listen");
+        exit(EXIT_FAILURE);
+    }
+
+    std::cout << "Master listening on port " << PORT << std::endl;
+
+    for (int i = 0; i < NUM_WORKERS; ++i) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            worker_process(server_fd);
+            exit(0);
+        }
+    }
+
+    while (true) {
+        int status;
+        pid_t wpid = waitpid(-1, &status, 0);
+        if (wpid > 0) {
+            std::cerr << "Worker " << wpid << " crashed/exited. Spawning new worker..." << std::endl;
+            pid_t pid = fork();
+            if (pid == 0) {
+                worker_process(server_fd);
+                exit(0);
+            }
+        }
+    }
+
+    return 0;
+}

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head><title>Dashboard</title></head>
+<body>
+<h1>Custom Domain Configuration</h1>
+<input type="text" id="domain" placeholder="Enter domain (e.g., example.com)">
+<button onclick="checkDomain()">Configure</button>
+<div id="instructions"></div>
+<script>
+function checkDomain() {
+  const domain = document.getElementById('domain').value;
+  const parts = domain.split('.');
+  const instructions = document.getElementById('instructions');
+  if (parts.length > 2) {
+    instructions.innerHTML = "Subdomain detected. Please configure a CNAME record pointing to superserver.local";
+  } else if (parts.length === 2) {
+    instructions.innerHTML = "Root domain detected. Please configure an A record pointing to Edge Host IP";
+  } else {
+    instructions.innerHTML = "Invalid domain format";
+  }
+}
+</script>
+</body>
+</html>
