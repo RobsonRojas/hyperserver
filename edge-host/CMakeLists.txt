@@ -1,7 +1,13 @@
 cmake_minimum_required(VERSION 3.14)
 project(edge_host)
 
-set(CMAKE_CXX_STANDARD 17)
+# Target the latest C++ standard supported by the toolchain
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Conservative warnings if supported
+add_compile_options(-Wall -Wextra -Wpedantic)
 
 # SQLite3 Amalgamation
 add_library(SQLite3 STATIC vendor/sqlite3/sqlite3.c)

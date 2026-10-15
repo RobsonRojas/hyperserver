@@ -60,8 +60,16 @@ void run_migrations(Storage& db, const std::string& migrations_dir) {
                 if (rc != SQLITE_OK) {
                     std::string err_str = err ? err : "Unknown error";
                     sqlite3_free(err);
-                    sqlite3_close(handle);
-                    throw std::runtime_error("Migration failed: " + err_str);
+                    // Additive ALTERs may already be applied by db.sync_schema()
+                    // on the same boot; re-adding an existing column is a no-op.
+                    bool duplicate_column =
+                        err_str.find("duplicate column name") != std::string::npos &&
+                        sql.find("ALTER TABLE") != std::string::npos;
+                    if (!duplicate_column) {
+                        sqlite3_close(handle);
+                        throw std::runtime_error("Migration failed: " + err_str);
+                    }
+                    std::cout << "  (column already present: " << err_str << ")" << std::endl;
                 }
                 sqlite3_close(handle);
             } catch (const std::exception& e) {

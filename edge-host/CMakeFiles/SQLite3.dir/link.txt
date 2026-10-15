@@ -1,0 +1,2 @@
+/usr/bin/ar qc libSQLite3.a CMakeFiles/SQLite3.dir/vendor/sqlite3/sqlite3.c.o
+/usr/bin/ranlib libSQLite3.a

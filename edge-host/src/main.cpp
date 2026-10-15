@@ -1,6 +1,7 @@
 #include <iostream>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -45,6 +46,25 @@ void handle_sni(const std::string& domain) {
 }
 
 // Task 2.4: Zero-copy static asset delivery
+std::string content_type_for(const std::string& filepath) {
+    auto ends_with = [&](const char* suffix) {
+        size_t n = strlen(suffix);
+        return filepath.size() >= n && filepath.compare(filepath.size() - n, n, suffix) == 0;
+    };
+    if (ends_with(".html") || ends_with(".htm")) return "text/html; charset=utf-8";
+    if (ends_with(".css")) return "text/css; charset=utf-8";
+    if (ends_with(".js")) return "application/javascript; charset=utf-8";
+    if (ends_with(".json")) return "application/json";
+    if (ends_with(".svg")) return "image/svg+xml";
+    if (ends_with(".png")) return "image/png";
+    if (ends_with(".jpg") || ends_with(".jpeg")) return "image/jpeg";
+    if (ends_with(".gif")) return "image/gif";
+    if (ends_with(".webp")) return "image/webp";
+    if (ends_with(".ico")) return "image/x-icon";
+    if (ends_with(".woff2")) return "font/woff2";
+    return "application/octet-stream";
+}
+
 void serve_static_file(int client_fd, const std::string& filepath) {
     int file_fd = open(filepath.c_str(), O_RDONLY);
     if (file_fd < 0) {
@@ -56,7 +76,8 @@ void serve_static_file(int client_fd, const std::string& filepath) {
     struct stat stat_buf;
     fstat(file_fd, &stat_buf);
 
-    std::string header = "HTTP/1.1 200 OK\nContent-Length: " + std::to_string(stat_buf.st_size) + "\n\n";
+    std::string header = "HTTP/1.1 200 OK\nContent-Type: " + content_type_for(filepath) +
+                         "\nContent-Length: " + std::to_string(stat_buf.st_size) + "\n\n";
     send(client_fd, header.c_str(), header.length(), 0);
 
     off_t offset = 0;
@@ -67,6 +88,8 @@ void serve_static_file(int client_fd, const std::string& filepath) {
 #include "migrations.h"
 #include "dotenv.h"
 #include "models.h"
+#include "api.h"
+#include "routes.h"
 #include "auth.h"
 #include "../vendor/nlohmann/json.hpp"
 #include <sqlite_orm/sqlite_orm.h>
@@ -87,7 +110,9 @@ inline auto init_db() {
                                    make_column("id", &User::id, primary_key().autoincrement()),
                                    make_column("username", &User::username),
                                    make_column("password_hash", &User::password_hash),
-                                   make_column("role_id", &User::role_id)),
+                                   make_column("role_id", &User::role_id),
+                                   make_column("email", &User::email),
+                                   make_column("created_at", &User::created_at)),
                         make_table("applications",
                                    make_column("id", &Application::id, primary_key().autoincrement()),
                                    make_column("name", &Application::name),
@@ -96,7 +121,28 @@ inline auto init_db() {
                                    make_column("created_at", &Application::created_at)),
                         make_table("sessions",
                                    make_column("token", &Session::token, primary_key()),
-                                   make_column("user_id", &Session::user_id)));
+                                   make_column("user_id", &Session::user_id)),
+                        make_table("password_resets",
+                                   make_column("id", &PasswordReset::id, primary_key().autoincrement()),
+                                   make_column("user_id", &PasswordReset::user_id),
+                                   make_column("token", &PasswordReset::token),
+                                   make_column("expires_at", &PasswordReset::expires_at),
+                                   make_column("used", &PasswordReset::used),
+                                   make_column("created_at", &PasswordReset::created_at)),
+                        make_table("user_sites",
+                                   make_column("id", &UserSite::id, primary_key().autoincrement()),
+                                   make_column("user_id", &UserSite::user_id),
+                                   make_column("name", &UserSite::name),
+                                   make_column("domain", &UserSite::domain),
+                                   make_column("template", &UserSite::template_name),
+                                   make_column("created_at", &UserSite::created_at)),
+                        make_table("consents",
+                                   make_column("id", &Consent::id, primary_key().autoincrement()),
+                                   make_column("user_id", &Consent::user_id),
+                                   make_column("consent_type", &Consent::consent_type),
+                                   make_column("granted_at", &Consent::granted_at),
+                                   make_column("ip", &Consent::ip),
+                                   make_column("user_agent", &Consent::user_agent)));
 }
 
 void worker_process(int server_fd) {
@@ -136,19 +182,24 @@ void worker_process(int server_fd) {
         if (valread > 0) {
             std::string request(buffer, valread);
             
-            std::string method, path, body;
+            std::string method, raw_path, body;
             size_t first_space = request.find(" ");
             if (first_space != std::string::npos) {
                 method = request.substr(0, first_space);
                 size_t second_space = request.find(" ", first_space + 1);
                 if (second_space != std::string::npos) {
-                    path = request.substr(first_space + 1, second_space - (first_space + 1));
+                    raw_path = request.substr(first_space + 1, second_space - (first_space + 1));
                 }
             }
             size_t body_pos = request.find("\r\n\r\n");
             if (body_pos != std::string::npos) {
                 body = request.substr(body_pos + 4);
             }
+
+            // Drop any query string; routes only care about the path.
+            std::string path = raw_path;
+            size_t query_pos = path.find('?');
+            if (query_pos != std::string::npos) path = path.substr(0, query_pos);
 
             std::string auth_token;
             size_t auth_pos = request.find("Authorization: Bearer ");
@@ -159,30 +210,22 @@ void worker_process(int server_fd) {
                 }
             }
 
-            if (path == "/api/login" && method == "POST") {
-                try {
-                    auto payload = json::parse(body);
-                    std::string username = payload.value("username", "");
-                    std::string password = payload.value("password", "");
-                    
-                    auto db = init_db();
-                    auto users = db.get_all<User>(sqlite_orm::where(sqlite_orm::c(&User::username) == username));
-                    if (!users.empty() && verify_password(password, users.front().password_hash)) {
-                        std::string token = "tok_" + std::to_string(std::rand());
-                        Session s{token, users.front().id};
-                        db.replace(s);
-                        std::string res_body = json{{"token", token}, {"role_id", users.front().role_id}}.dump();
-                        std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(res_body.length()) + "\r\n\r\n" + res_body;
-                        send(new_socket, res.c_str(), res.length(), 0);
-                    } else {
-                        std::string res = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
-                        send(new_socket, res.c_str(), res.length(), 0);
-                    }
-                } catch(...) {
-                    std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
-                    send(new_socket, res.c_str(), res.length(), 0);
+            std::string client_ip = inet_ntoa(address.sin_addr);
+            std::string user_agent;
+            size_t ua_pos = request.find("User-Agent: ");
+            if (ua_pos != std::string::npos) {
+                size_t ua_end = request.find("\r\n", ua_pos);
+                if (ua_end != std::string::npos) {
+                    user_agent = request.substr(ua_pos + 12, ua_end - (ua_pos + 12));
                 }
-            } else if (path.find("/api/applications") == 0) {
+            }
+
+            std::string engine_dir = api::engine_dir();
+            std::string admin_dir = api::admin_dir();
+
+            auto db = init_db();
+
+            if (path.find("/api/applications") == 0) {
                 auto db = init_db();
                 auto sessions = db.get_all<Session>(sqlite_orm::where(sqlite_orm::c(&Session::token) == auth_token));
                 if (sessions.empty()) {
@@ -238,11 +281,27 @@ void worker_process(int server_fd) {
                         }
                     }
                 }
+            } else if (routes::handle_api(db, new_socket, method, path, body, auth_token, client_ip, user_agent)) {
+                // handled by the API router
+            } else if (path == "/privacy") {
+                serve_static_file(new_socket, admin_dir + "/privacy.html");
+            } else if (path.rfind("/site/", 0) == 0) {
+                // Serve a generated user site by path (/site/<domain>/<rest>) so
+                // it can be embedded in the dashboard iframe without Host tricks.
+                std::string rest = path.substr(6);
+                size_t slash = rest.find('/');
+                std::string domain = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+                std::string sub = (slash == std::string::npos) ? "/index.html" : rest.substr(slash);
+                if (engine_dir.empty() || !api::valid_domain(domain)) {
+                    const char* not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
+                    send(new_socket, not_found, strlen(not_found), 0);
+                } else {
+                    serve_static_file(new_socket, engine_dir + "/output/" + domain + sub);
+                }
             } else if (path.find("/admin") == 0) {
                 if (path == "/admin") path = "/admin/index.html";
                 std::string rel_path = path.substr(6); // remove /admin
-                std::string asset_path = "../admin-panel" + rel_path;
-                serve_static_file(new_socket, asset_path);
+                serve_static_file(new_socket, admin_dir + rel_path);
             } else {
                 std::string host;
                 size_t host_pos = request.find("Host: ");
@@ -259,7 +318,9 @@ void worker_process(int server_fd) {
                     host = host.substr(0, colon_pos);
                 }
                 
-                std::string base_dir = "/tmp/superserver_deploy/current/ai-landing-engine/output/";
+                std::string base_dir = engine_dir.empty()
+                    ? std::string("/tmp/superserver_deploy/current/ai-landing-engine/output/")
+                    : engine_dir + "/output/";
                 std::string asset_path = base_dir + host + path;
                 serve_static_file(new_socket, asset_path);
             }
@@ -278,10 +339,17 @@ int main() {
     db.sync_schema();
     
     // Task 2.1: Run migrations
-    run_migrations(db, "../migrations");
+    std::string mig_dir = api::migrations_dir();
+    if (!mig_dir.empty()) run_migrations(db, mig_dir);
+    else std::cerr << "Warning: migrations directory not found" << std::endl;
 
     // Task 2.4: Run seeds
-    run_seeds(db, "../seeds");
+    std::string seed_dir = api::seeds_dir();
+    if (!seed_dir.empty()) run_seeds(db, seed_dir);
+    else std::cerr << "Warning: seeds directory not found" << std::endl;
+
+    // LGPD retention: purge expired single-use password reset tokens.
+    routes::run_retention(db);
     
     // Task 3.2: Implement super user seeding logic
     const char* admin_user = getenv("ADMIN_USERNAME");
@@ -299,7 +367,7 @@ int main() {
         auto users = db.get_all<User>(sqlite_orm::where(sqlite_orm::c(&User::username) == std::string(admin_user)));
         if (users.empty()) {
             std::cout << "Seeding super user: " << admin_user << std::endl;
-            User u{-1, admin_user, hash_password(admin_pass), admin_role_id};
+            User u{-1, admin_user, hash_password(admin_pass), admin_role_id, "", api::now_string()};
             db.insert(u);
         } else {
             // Optional: update password if it changed?
@@ -322,9 +390,16 @@ int main() {
         exit(EXIT_FAILURE);
     }
 
+    // Allow the port to be overridden (useful for tests / multiple instances).
+    int listen_port = PORT;
+    if (const char* env_port = getenv("EDGE_PORT")) {
+        int parsed = atoi(env_port);
+        if (parsed > 0 && parsed < 65536) listen_port = parsed;
+    }
+
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = INADDR_ANY;
-    address.sin_port = htons(PORT);
+    address.sin_port = htons(listen_port);
 
     if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
         perror("bind failed");
@@ -336,7 +411,7 @@ int main() {
         exit(EXIT_FAILURE);
     }
 
-    std::cout << "Master listening on port " << PORT << std::endl;
+    std::cout << "Master listening on port " << listen_port << std::endl;
 
     for (int i = 0; i < NUM_WORKERS; ++i) {
         pid_t pid = fork();
