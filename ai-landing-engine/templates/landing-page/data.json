@@ -1,0 +1,20 @@
+{
+  "site": {
+    "title": "Minha Marca",
+    "header": {
+      "content": "Minha Marca",
+      "color": "#1e3a8a"
+    },
+    "menu": [
+      { "label": "Início", "href": "/index.html" },
+      { "label": "Contato", "href": "#contato" }
+    ],
+    "texts": {
+      "hero_title": "Bem-vindo à Minha Marca",
+      "hero_subtitle": "Soluções que impulsionam o seu negócio.",
+      "cta": "Fale conosco",
+      "contact_title": "Contato",
+      "contact_text": "Envie um e-mail para contato@minhamarca.com e retornaremos em breve."
+    }
+  }
+}

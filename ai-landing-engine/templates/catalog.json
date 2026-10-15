@@ -1,0 +1,22 @@
+{
+  "templates": [
+    {
+      "name": "landing-page",
+      "description": "Landing page com cabeçalho, menu e seções de destaque e contato.",
+      "has_catalog": false,
+      "entry": "templates/landing-page/render.py"
+    },
+    {
+      "name": "real-estate",
+      "description": "Site de imobiliária com catálogo de imóveis e uma página de detalhe por imóvel.",
+      "has_catalog": true,
+      "entry": "templates/real-estate/render.py"
+    },
+    {
+      "name": "salon",
+      "description": "Site de salão com cabeçalho, menu e seção de serviços.",
+      "has_catalog": false,
+      "entry": "templates/salon/render.py"
+    }
+  ]
+}

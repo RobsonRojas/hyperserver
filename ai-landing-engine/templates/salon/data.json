@@ -1,0 +1,27 @@
+{
+  "site": {
+    "title": "Salão Bella",
+    "header": {
+      "content": "Salão Bella",
+      "color": "#7c3aed"
+    },
+    "menu": [
+      { "label": "Início", "href": "/index.html" },
+      { "label": "Serviços", "href": "#servicos" },
+      { "label": "Contato", "href": "#contato" }
+    ],
+    "texts": {
+      "hero_title": "Beleza e bem-estar para você",
+      "hero_subtitle": "Cuidamos do seu visual com atenção aos detalhes.",
+      "services_title": "Nossos serviços",
+      "services": [
+        "Corte e escova",
+        "Coloração",
+        "Manicure e pedicure",
+        "Maquiagem para eventos"
+      ],
+      "contact_title": "Agende seu horário",
+      "contact_text": "WhatsApp (11) 90000-0000"
+    }
+  }
+}

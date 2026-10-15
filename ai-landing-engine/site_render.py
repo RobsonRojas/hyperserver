@@ -1,0 +1,316 @@
+"""Server-side renderer for site templates.
+
+Renders a template plus its embedded data into final static HTML pages,
+including one dedicated page per catalog item at its own URL. The
+configuration and catalog items are embedded directly in the generated
+site's code (inline in each page), not in an external data file or service.
+
+See openspec/changes/add-site-templates-ai-agent for the specs this module
+implements (capabilities: site-templates, site-data-model, site-rendering).
+"""
+
+from __future__ import annotations
+
+import html
+import importlib.util
+import json
+import os
+import re
+import sys
+from typing import Any
+
+ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
+if ENGINE_DIR not in sys.path:
+    sys.path.insert(0, ENGINE_DIR)
+
+TEMPLATES_DIR = os.path.join(ENGINE_DIR, "templates")
+
+# Markers keep the embedded data easy to locate and rewrite in place.
+DATA_START = "/*SITE_DATA_START*/"
+DATA_END = "/*SITE_DATA_END*/"
+DATA_RE = re.compile(re.escape(DATA_START) + r"(.*?)" + re.escape(DATA_END), re.DOTALL)
+META_RE = re.compile(r'<meta name="x-site-([a-z]+)" content="([^"]*)">')
+
+STATIC_ASSETS = ("style.css", "app.js")
+
+NAMED_COLORS = {
+    "azul": "#1e3a8a",
+    "vermelho": "#dc2626",
+    "verde": "#16a34a",
+    "amarelo": "#facc15",
+    "roxo": "#7c3aed",
+    "laranja": "#ea580c",
+    "preto": "#111827",
+    "branco": "#ffffff",
+    "cinza": "#6b7280",
+    "blue": "#1e3a8a",
+    "red": "#dc2626",
+    "green": "#16a34a",
+    "purple": "#7c3aed",
+    "black": "#111827",
+    "white": "#ffffff",
+    "gray": "#6b7280",
+    "grey": "#6b7280",
+}
+
+
+# --------------------------------------------------------------------------- #
+# Escaping helpers (shared with template render modules)
+# --------------------------------------------------------------------------- #
+def esc(value: Any) -> str:
+    """Escape text for HTML content."""
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def attr(value: Any) -> str:
+    """Escape text for an HTML attribute."""
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+# --------------------------------------------------------------------------- #
+# Template catalog
+# --------------------------------------------------------------------------- #
+def load_catalog() -> dict:
+    with open(os.path.join(TEMPLATES_DIR, "catalog.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def list_templates() -> list[dict]:
+    return load_catalog()["templates"]
+
+
+def get_template_meta(name: str) -> dict:
+    path = os.path.join(TEMPLATES_DIR, name, "template.json")
+    if not os.path.isfile(path):
+        raise KeyError(f"unknown template: {name}")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _load_render_module(name: str, tdir: str):
+    path = os.path.join(tdir, "render.py")
+    spec = importlib.util.spec_from_file_location(f"_site_template_{name}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load render module for template {name!r}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def get_template(name: str):
+    tdir = os.path.join(TEMPLATES_DIR, name)
+    meta = get_template_meta(name)
+    module = _load_render_module(name, tdir)
+    return tdir, meta, module
+
+
+def load_default_data(name: str) -> dict:
+    path = os.path.join(TEMPLATES_DIR, name, "data.json")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+# --------------------------------------------------------------------------- #
+# Embedded data helpers
+# --------------------------------------------------------------------------- #
+def embed_data(data: dict) -> str:
+    """Render the site data as an inline JavaScript object within the page."""
+    payload = json.dumps(data, ensure_ascii=False)
+    return f'<script id="site-data">window.SITE_DATA = {DATA_START}{payload}{DATA_END};</script>'
+
+
+def extract_data(html_text: str) -> dict:
+    match = DATA_RE.search(html_text)
+    if not match:
+        raise ValueError("embedded site data not found in page")
+    return json.loads(match.group(1))
+
+
+def read_site_data(site_dir: str) -> dict:
+    """Read the canonical site data from the site's index page."""
+    with open(os.path.join(site_dir, "index.html"), encoding="utf-8") as fh:
+        return extract_data(fh.read())
+
+
+def read_site_meta(site_dir: str) -> dict:
+    """Read the template name and domain the site was generated from."""
+    with open(os.path.join(site_dir, "index.html"), encoding="utf-8") as fh:
+        found = dict(META_RE.findall(fh.read()))
+    return {"template": found.get("template"), "domain": found.get("domain")}
+
+
+# --------------------------------------------------------------------------- #
+# Page shell
+# --------------------------------------------------------------------------- #
+def page(
+    domain: str,
+    site: dict,
+    title: str,
+    body: str,
+    template: str,
+    items: list | None = None,
+) -> str:
+    """Build a full HTML page with the shared header, menu and embedded data.
+
+    ``items`` is the subset of catalog data embedded in this page; pages that
+    do not need items (or templates without a catalog) pass ``None``.
+    """
+    data: dict[str, Any] = {"site": site}
+    if items is not None:
+        data["items"] = items
+
+    header = site.get("header", {}) or {}
+    color = header.get("color", "#1e3a8a")
+    menu = "".join(
+        f'<li><a href="{attr(entry.get("href", "/"))}">{esc(entry.get("label", ""))}</a></li>'
+        for entry in site.get("menu", [])
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="x-site-template" content="{attr(template)}">
+<meta name="x-site-domain" content="{attr(domain)}">
+<title>{esc(title)}</title>
+<link rel="stylesheet" href="/style.css">
+<style>:root {{ --header-color: {attr(color)}; }}</style>
+{embed_data(data)}
+</head>
+<body>
+<header class="site-header" style="background-color: var(--header-color);">
+<div class="site-header-inner">
+<h1 class="site-title">{esc(header.get("content", site.get("title", domain)))}</h1>
+<nav class="site-menu"><ul>{menu}</ul></nav>
+</div>
+</header>
+<main class="site-main">
+{body}
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------- #
+# Rendering / writing
+# --------------------------------------------------------------------------- #
+def render_site(name: str, domain: str, data: dict) -> dict[str, str]:
+    """Render every page of a site server-side into a ``{relpath: content}`` map."""
+    tdir, _meta, module = get_template(name)
+    pages: dict[str, str] = dict(module.render(domain, data, tdir))
+
+    # Attach the template's static assets (stylesheet, enhancement script).
+    for asset in STATIC_ASSETS:
+        asset_path = os.path.join(tdir, asset)
+        if os.path.isfile(asset_path) and asset not in pages:
+            with open(asset_path, encoding="utf-8") as fh:
+                pages[asset] = fh.read()
+
+    return {rel.lstrip("/").replace(os.sep, "/"): content for rel, content in pages.items()}
+
+
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def write_site(out_dir: str, pages: dict[str, str], only_changed: bool = False) -> list[str]:
+    """Write rendered pages to ``out_dir``.
+
+    With ``only_changed`` the routine regenerates only pages whose content
+    differs from what is already on disk, and returns the list of pages it
+    actually wrote.
+    """
+    written: list[str] = []
+    for rel, content in pages.items():
+        rel = rel.lstrip("/")
+        path = os.path.join(out_dir, rel)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if only_changed and os.path.isfile(path) and _read_text(path) == content:
+            continue
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        written.append(rel.replace(os.sep, "/"))
+    return written
+
+
+def instantiate(name: str, domain: str, out_root: str, data: dict | None = None) -> str:
+    """Scaffold a site for ``domain`` from a template into ``out_root``."""
+    if data is None:
+        data = load_default_data(name)
+    pages = render_site(name, domain, data)
+    out_dir = os.path.join(out_root, domain)
+    write_site(out_dir, pages)
+    return out_dir
+
+
+def rerender(
+    site_dir: str,
+    name: str,
+    domain: str,
+    data: dict,
+    only_changed: bool = True,
+) -> list[str]:
+    """Regenerate the site, returning the pages whose content changed."""
+    pages = render_site(name, domain, data)
+    return write_site(site_dir, pages, only_changed=only_changed)
+
+
+# --------------------------------------------------------------------------- #
+# Minimal CLI
+# --------------------------------------------------------------------------- #
+def _cli(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Site template renderer")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_list = sub.add_parser("list", help="list available templates")
+    p_list.set_defaults(func=lambda _a: _cmd_list())
+
+    p_inst = sub.add_parser("instantiate", help="scaffold a site from a template")
+    p_inst.add_argument("--template", required=True)
+    p_inst.add_argument("--domain", required=True)
+    p_inst.add_argument("--output", default=os.path.join(ENGINE_DIR, "output"))
+    p_inst.set_defaults(func=lambda a: _cmd_instantiate(a))
+
+    p_serve = sub.add_parser("serve", help="serve a generated site directory over HTTP")
+    p_serve.add_argument("--dir", required=True)
+    p_serve.add_argument("--port", type=int, default=8000)
+    p_serve.set_defaults(func=lambda a: _cmd_serve(a))
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+def _cmd_list() -> int:
+    for tpl in list_templates():
+        catalog = "catalog" if tpl.get("has_catalog") else "no-catalog"
+        print(f"{tpl['name']}\t{catalog}\t{tpl.get('description', '')}")
+    return 0
+
+
+def _cmd_instantiate(args) -> int:
+    out_dir = instantiate(args.template, args.domain, args.output)
+    print(f"instantiated '{args.template}' for {args.domain} at {out_dir}")
+    return 0
+
+
+def _cmd_serve(args) -> int:
+    import functools
+    import http.server
+
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=args.dir)
+    print(f"serving {args.dir} on http://localhost:{args.port}")
+    with http.server.ThreadingHTTPServer(("localhost", args.port), handler) as httpd:
+        httpd.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())

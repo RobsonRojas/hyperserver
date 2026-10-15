@@ -1,0 +1,47 @@
+{
+  "site": {
+    "title": "Imobiliária Horizonte",
+    "header": {
+      "content": "Imobiliária Horizonte",
+      "color": "#0f766e"
+    },
+    "menu": [
+      { "label": "Início", "href": "/index.html" },
+      { "label": "Imóveis", "href": "#catalogo" },
+      { "label": "Contato", "href": "#contato" }
+    ],
+    "texts": {
+      "hero_title": "Encontre o imóvel dos seus sonhos",
+      "hero_subtitle": "Selecionamos as melhores opções para você morar bem.",
+      "catalog_title": "Imóveis disponíveis",
+      "contact_title": "Fale com um corretor",
+      "contact_text": "contato@imobiliariahorizonte.com"
+    }
+  },
+  "items": [
+    {
+      "id": "ap-001",
+      "title": "Apartamento 2 quartos",
+      "price": "R$ 420.000",
+      "address": "Rua das Flores, 120 - Centro",
+      "image": "/img/ap-001.jpg",
+      "description": "Apartamento de 68m², 2 quartos, 1 suíte e 1 vaga de garagem."
+    },
+    {
+      "id": "ap-002",
+      "title": "Casa 3 quartos com quintal",
+      "price": "R$ 680.000",
+      "address": "Av. Brasil, 900 - Jardim América",
+      "image": "/img/ap-002.jpg",
+      "description": "Casa de 140m² em terreno de 300m², com quintal e churrasqueira."
+    },
+    {
+      "id": "ap-003",
+      "title": "Cobertura vista mar",
+      "price": "R$ 1.250.000",
+      "address": "Rua da Praia, 45 - Beira-Mar",
+      "image": "/img/ap-003.jpg",
+      "description": "Cobertura duplex de 210m² com terraço e vista panorâmica do mar."
+    }
+  ]
+}
