@@ -306,3 +306,40 @@ def apply_instruction(site_dir: str, instruction: str) -> dict:
 
 # Alias: the customization entry point.
 customize = apply_instruction
+
+
+# --------------------------------------------------------------------------- #
+# CLI (used by the edge-host /api/agent endpoint)
+# --------------------------------------------------------------------------- #
+def _cli(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="AI site customizer")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_apply = sub.add_parser("apply", help="apply a natural-language instruction")
+    p_apply.add_argument("--site-dir", required=True)
+    p_apply.add_argument("--instruction", required=True)
+    p_apply.set_defaults(func=_cmd_apply)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+def _cmd_apply(args) -> int:
+    import json
+
+    try:
+        result = apply_instruction(args.site_dir, args.instruction)
+    except CustomizationError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    except Exception as exc:  # pragma: no cover - defensive
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        return 1
+    print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())

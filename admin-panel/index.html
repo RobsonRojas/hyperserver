@@ -1,194 +1,551 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Hosting Admin Panel</title>
+    <title>SuperServer — Plataforma</title>
     <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-gray-100 font-sans leading-normal tracking-normal">
 
-<div id="app" class="container mx-auto mt-10" v-cloak>
-    <div v-if="!token" class="max-w-md mx-auto bg-white rounded-lg shadow-md overflow-hidden">
-        <div class="py-4 px-6 bg-blue-600 text-white text-lg font-bold text-center">Login</div>
+<div id="app" class="max-w-6xl mx-auto mt-10 px-4" v-cloak>
+    <p v-if="flash" :class="flashType === 'error' ? 'bg-red-100 text-red-800' : 'bg-green-100 text-green-800'" class="rounded p-3 mb-4">{{ flash }}</p>
+
+    <!-- ==================== LOGIN ==================== -->
+    <div v-if="view === 'login'" class="max-w-md mx-auto bg-white rounded-lg shadow-md overflow-hidden">
+        <div class="py-4 px-6 bg-blue-600 text-white text-lg font-bold text-center">Entrar</div>
         <form @submit.prevent="login" class="p-6">
             <div class="mb-4">
-                <label class="block text-gray-700 font-bold mb-2" for="username">Username</label>
-                <input v-model="username" class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700 leading-tight focus:outline-none focus:shadow-outline" id="username" type="text" required>
+                <label class="block text-gray-700 font-bold mb-2">Usuário ou e-mail</label>
+                <input v-model="loginForm.login" class="shadow border rounded w-full py-2 px-3" type="text" required>
             </div>
             <div class="mb-6">
-                <label class="block text-gray-700 font-bold mb-2" for="password">Password</label>
-                <input v-model="password" class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700 mb-3 leading-tight focus:outline-none focus:shadow-outline" id="password" type="password" required>
+                <label class="block text-gray-700 font-bold mb-2">Senha</label>
+                <input v-model="loginForm.password" class="shadow border rounded w-full py-2 px-3" type="password" required>
             </div>
-            <div class="flex items-center justify-between">
-                <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded focus:outline-none focus:shadow-outline" type="submit">
-                    Sign In
-                </button>
+            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Entrar</button>
+            <div class="flex justify-between mt-4 text-sm">
+                <a href="#/register" class="text-blue-600 hover:underline">Criar conta</a>
+                <a href="#/forgot" class="text-blue-600 hover:underline">Esqueci a senha</a>
             </div>
-            <p v-if="loginError" class="text-red-500 text-xs italic mt-4">{{ loginError }}</p>
         </form>
     </div>
 
-    <div v-else class="bg-white rounded-lg shadow-md overflow-hidden p-6">
-        <div class="flex justify-between items-center mb-6">
-            <h1 class="text-2xl font-bold text-gray-800">Applications Dashboard</h1>
-            <button @click="logout" class="bg-red-500 hover:bg-red-700 text-white font-bold py-2 px-4 rounded">Logout</button>
-        </div>
+    <!-- ==================== REGISTER ==================== -->
+    <div v-else-if="view === 'register'" class="max-w-md mx-auto bg-white rounded-lg shadow-md overflow-hidden">
+        <div class="py-4 px-6 bg-blue-600 text-white text-lg font-bold text-center">Criar conta</div>
+        <form @submit.prevent="register" class="p-6">
+            <div class="mb-3">
+                <label class="block text-gray-700 font-bold mb-1">Usuário</label>
+                <input v-model="registerForm.username" class="shadow border rounded w-full py-2 px-3" type="text" required>
+            </div>
+            <div class="mb-3">
+                <label class="block text-gray-700 font-bold mb-1">E-mail</label>
+                <input v-model="registerForm.email" class="shadow border rounded w-full py-2 px-3" type="email" required>
+            </div>
+            <div class="mb-3">
+                <label class="block text-gray-700 font-bold mb-1">Senha (mínimo 8 caracteres)</label>
+                <input v-model="registerForm.password" class="shadow border rounded w-full py-2 px-3" type="password" required>
+            </div>
+            <label class="flex items-start gap-2 text-sm text-gray-700 mb-5">
+                <input v-model="registerForm.consent" type="checkbox" class="mt-1" required>
+                <span>Concordo com o tratamento dos meus dados pessoais conforme a
+                    <a href="/privacy" target="_blank" class="text-blue-600 hover:underline">Política de Privacidade</a>
+                    (LGPD).</span>
+            </label>
+            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Cadastrar</button>
+            <p class="text-sm mt-4 text-center"><a href="#/login" class="text-blue-600 hover:underline">Já tenho conta</a></p>
+        </form>
+    </div>
 
-        <div class="mb-8 p-4 border rounded bg-gray-50">
-            <h2 class="text-xl font-semibold mb-4">Add New Application</h2>
-            <form @submit.prevent="addApp" class="flex gap-4 items-end">
-                <div class="flex-1">
-                    <label class="block text-gray-700 font-bold mb-2" for="appName">App Name</label>
-                    <input v-model="newApp.name" class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700" id="appName" type="text" required>
-                </div>
-                <div class="flex-1">
-                    <label class="block text-gray-700 font-bold mb-2" for="appDomain">Domain</label>
-                    <input v-model="newApp.domain" class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700" id="appDomain" type="text" required>
-                </div>
-                <div>
-                    <button class="bg-green-500 hover:bg-green-700 text-white font-bold py-2 px-4 rounded" type="submit">Add</button>
-                </div>
-            </form>
-            <p v-if="addError" class="text-red-500 text-xs italic mt-2">{{ addError }}</p>
-        </div>
+    <!-- ==================== FORGOT PASSWORD ==================== -->
+    <div v-else-if="view === 'forgot'" class="max-w-md mx-auto bg-white rounded-lg shadow-md overflow-hidden">
+        <div class="py-4 px-6 bg-blue-600 text-white text-lg font-bold text-center">Recuperar senha</div>
+        <form @submit.prevent="requestRecovery" class="p-6">
+            <div class="mb-4">
+                <label class="block text-gray-700 font-bold mb-2">Usuário ou e-mail</label>
+                <input v-model="recoveryForm.login" class="shadow border rounded w-full py-2 px-3" type="text" required>
+            </div>
+            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Enviar</button>
+            <div v-if="recoveryToken" class="mt-4 text-sm bg-gray-50 border rounded p-3">
+                <p class="mb-2">Token de recuperação (nenhum serviço de e-mail está configurado neste ambiente):</p>
+                <code class="block break-all text-xs mb-2">{{ recoveryToken }}</code>
+                <a :href="'#/reset/' + recoveryToken" class="text-blue-600 hover:underline">Definir nova senha</a>
+            </div>
+            <p class="text-sm mt-4 text-center"><a href="#/login" class="text-blue-600 hover:underline">Voltar ao login</a></p>
+        </form>
+    </div>
 
-        <div>
-            <h2 class="text-xl font-semibold mb-4">Your Applications</h2>
-            <table class="min-w-full leading-normal">
-                <thead>
-                    <tr>
-                        <th class="px-5 py-3 border-b-2 border-gray-200 bg-gray-100 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">ID</th>
-                        <th class="px-5 py-3 border-b-2 border-gray-200 bg-gray-100 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Name</th>
-                        <th class="px-5 py-3 border-b-2 border-gray-200 bg-gray-100 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Domain</th>
-                        <th class="px-5 py-3 border-b-2 border-gray-200 bg-gray-100 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">User ID</th>
-                        <th class="px-5 py-3 border-b-2 border-gray-200 bg-gray-100 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Actions</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    <tr v-for="app in applications" :key="app.id">
-                        <td class="px-5 py-5 border-b border-gray-200 bg-white text-sm">{{ app.id }}</td>
-                        <td class="px-5 py-5 border-b border-gray-200 bg-white text-sm">{{ app.name }}</td>
-                        <td class="px-5 py-5 border-b border-gray-200 bg-white text-sm">{{ app.domain }}</td>
-                        <td class="px-5 py-5 border-b border-gray-200 bg-white text-sm">{{ app.user_id }}</td>
-                        <td class="px-5 py-5 border-b border-gray-200 bg-white text-sm">
-                            <button @click="deleteApp(app.id)" class="text-red-600 hover:text-red-900 font-semibold">Delete</button>
-                        </td>
-                    </tr>
-                    <tr v-if="applications.length === 0">
-                        <td colspan="5" class="px-5 py-5 border-b border-gray-200 bg-white text-sm text-center">No applications found.</td>
-                    </tr>
-                </tbody>
-            </table>
-        </div>
+    <!-- ==================== RESET PASSWORD ==================== -->
+    <div v-else-if="view === 'reset'" class="max-w-md mx-auto bg-white rounded-lg shadow-md overflow-hidden">
+        <div class="py-4 px-6 bg-blue-600 text-white text-lg font-bold text-center">Definir nova senha</div>
+        <form @submit.prevent="resetPassword" class="p-6">
+            <div class="mb-4">
+                <label class="block text-gray-700 font-bold mb-2">Nova senha</label>
+                <input v-model="resetForm.password" class="shadow border rounded w-full py-2 px-3" type="password" required>
+            </div>
+            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Salvar</button>
+            <p class="text-sm mt-4 text-center"><a href="#/login" class="text-blue-600 hover:underline">Voltar ao login</a></p>
+        </form>
+    </div>
+
+    <!-- ==================== AUTHENTICATED SHELL ==================== -->
+    <div v-else class="bg-white rounded-lg shadow-md overflow-hidden">
+        <header class="flex justify-between items-center px-6 py-4 border-b">
+            <h1 class="text-xl font-bold text-gray-800">SuperServer</h1>
+            <nav class="flex items-center gap-4 text-sm">
+                <a href="#/dashboard" class="text-gray-700 hover:text-blue-600">Dashboard</a>
+                <a href="#/profile" class="text-gray-700 hover:text-blue-600">Perfil</a>
+                <a href="#/password" class="text-gray-700 hover:text-blue-600">Alterar senha</a>
+                <a href="#/sites" class="text-gray-700 hover:text-blue-600">Meus sites</a>
+                <a href="#/lgpd" class="text-gray-700 hover:text-blue-600">Privacidade</a>
+                <button @click="logout" class="bg-red-500 hover:bg-red-700 text-white px-3 py-1 rounded">Sair</button>
+            </nav>
+        </header>
+
+        <main class="p-6">
+            <p v-if="loading" class="text-gray-500">Carregando…</p>
+
+            <!-- Dashboards -->
+            <section v-if="view === 'dashboard'">
+                <h2 class="text-2xl font-bold mb-1">Olá, {{ user.username }}</h2>
+                <p class="text-gray-600 mb-6">Bem-vindo(a) à sua plataforma.</p>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <a href="#/sites" class="block p-5 border rounded hover:shadow">
+                        <h3 class="font-semibold text-lg">Meus sites</h3>
+                        <p class="text-gray-600 text-sm">Veja, abra e crie sites a partir de templates.</p>
+                    </a>
+                    <a href="#/profile" class="block p-5 border rounded hover:shadow">
+                        <h3 class="font-semibold text-lg">Editar perfil</h3>
+                        <p class="text-gray-600 text-sm">Atualize usuário e e-mail.</p>
+                    </a>
+                    <a href="#/password" class="block p-5 border rounded hover:shadow">
+                        <h3 class="font-semibold text-lg">Alterar senha</h3>
+                        <p class="text-gray-600 text-sm">Troque sua senha de acesso.</p>
+                    </a>
+                </div>
+            </section>
+
+            <!-- Profile -->
+            <section v-else-if="view === 'profile'" class="max-w-lg">
+                <h2 class="text-2xl font-bold mb-4">Editar perfil</h2>
+                <form @submit.prevent="saveProfile">
+                    <div class="mb-3">
+                        <label class="block text-gray-700 font-bold mb-1">Usuário</label>
+                        <input v-model="profileForm.username" class="shadow border rounded w-full py-2 px-3" type="text" required>
+                    </div>
+                    <div class="mb-4">
+                        <label class="block text-gray-700 font-bold mb-1">E-mail</label>
+                        <input v-model="profileForm.email" class="shadow border rounded w-full py-2 px-3" type="email">
+                    </div>
+                    <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded" type="submit">Salvar</button>
+                </form>
+            </section>
+
+            <!-- Change password -->
+            <section v-else-if="view === 'password'" class="max-w-lg">
+                <h2 class="text-2xl font-bold mb-4">Alterar senha</h2>
+                <form @submit.prevent="changePassword">
+                    <div class="mb-3">
+                        <label class="block text-gray-700 font-bold mb-1">Senha atual</label>
+                        <input v-model="passwordForm.current" class="shadow border rounded w-full py-2 px-3" type="password" required>
+                    </div>
+                    <div class="mb-4">
+                        <label class="block text-gray-700 font-bold mb-1">Nova senha</label>
+                        <input v-model="passwordForm.next" class="shadow border rounded w-full py-2 px-3" type="password" required>
+                    </div>
+                    <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded" type="submit">Alterar</button>
+                </form>
+            </section>
+
+            <!-- Sites list -->
+            <section v-else-if="view === 'sites'">
+                <div class="flex justify-between items-center mb-4">
+                    <h2 class="text-2xl font-bold">Meus sites</h2>
+                    <a href="#/sites/create" class="bg-green-500 hover:bg-green-700 text-white font-bold py-2 px-4 rounded">Criar site</a>
+                </div>
+                <div v-if="sites.length === 0" class="text-gray-600 border rounded p-6 text-center">
+                    Você ainda não criou nenhum site. Clique em “Criar site” para começar.
+                </div>
+                <ul v-else class="divide-y border rounded">
+                    <li v-for="site in sites" :key="site.id" class="flex justify-between items-center p-4">
+                        <div>
+                            <a :href="'#/site/' + site.domain" class="font-semibold text-blue-600 hover:underline">{{ site.name }}</a>
+                            <p class="text-gray-500 text-sm">{{ site.template }} · {{ site.domain }}</p>
+                        </div>
+                        <div class="flex gap-3">
+                            <a :href="'#/site/' + site.domain" class="text-blue-600 hover:underline text-sm">Abrir</a>
+                            <button @click="deleteSite(site)" class="text-red-600 hover:underline text-sm">Excluir</button>
+                        </div>
+                    </li>
+                </ul>
+            </section>
+
+            <!-- Create site -->
+            <section v-else-if="view === 'create'">
+                <h2 class="text-2xl font-bold mb-4">Selecione um template</h2>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
+                    <button v-for="tpl in templates" :key="tpl.name" type="button" @click="selectedTemplate = tpl.name"
+                            :class="selectedTemplate === tpl.name ? 'border-blue-600 ring-2 ring-blue-200' : 'border-gray-200'"
+                            class="text-left p-4 border rounded hover:shadow">
+                        <h3 class="font-semibold">{{ tpl.name }}</h3>
+                        <p class="text-sm text-gray-600">{{ tpl.description }}</p>
+                    </button>
+                </div>
+                <form @submit.prevent="createSite" class="max-w-lg">
+                    <div class="mb-3">
+                        <label class="block text-gray-700 font-bold mb-1">Nome do site</label>
+                        <input v-model="siteForm.name" class="shadow border rounded w-full py-2 px-3" type="text" required>
+                    </div>
+                    <button :disabled="!selectedTemplate" class="bg-green-500 hover:bg-green-700 disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="submit">
+                        Criar site
+                    </button>
+                </form>
+            </section>
+
+            <!-- Site view + AI agent -->
+            <section v-else-if="view === 'site'">
+                <div class="flex justify-between items-center mb-3">
+                    <div>
+                        <h2 class="text-2xl font-bold">{{ currentSite.name || currentSite.domain }}</h2>
+                        <p class="text-gray-500 text-sm">{{ currentSite.domain }}</p>
+                    </div>
+                    <div class="flex gap-3 text-sm">
+                        <a :href="'/site/' + currentSite.domain + '/index.html'" target="_blank" class="text-blue-600 hover:underline">Abrir em nova aba</a>
+                        <a href="#/sites" class="text-gray-600 hover:underline">Voltar aos sites</a>
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                    <div class="lg:col-span-2 border rounded overflow-hidden bg-white">
+                        <iframe :key="frameKey" :src="'/site/' + currentSite.domain + '/index.html'" class="w-full" style="height: 70vh"></iframe>
+                    </div>
+                    <aside class="border rounded p-4 bg-gray-50 flex flex-col">
+                        <h3 class="font-semibold mb-2">Agente de IA</h3>
+                        <p class="text-xs text-gray-500 mb-3">Descreva a alteração (ex.: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”).</p>
+                        <form @submit.prevent="sendInstruction" class="flex flex-col gap-2">
+                            <textarea v-model="agentForm.instruction" rows="3" class="shadow border rounded w-full p-2 text-sm" placeholder="Sua instrução…" required></textarea>
+                            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded" type="submit">Aplicar</button>
+                        </form>
+                        <div v-if="agentResult" class="mt-3 text-xs bg-white border rounded p-2">
+                            <p class="font-semibold text-green-700 mb-1">{{ agentResult.summary || 'Alteração aplicada' }}</p>
+                            <p v-if="agentResult.files?.length" class="text-gray-600">Arquivos: {{ agentResult.files.join(', ') }}</p>
+                        </div>
+                    </aside>
+                </div>
+            </section>
+
+            <!-- LGPD / Privacy -->
+            <section v-else-if="view === 'lgpd'" class="max-w-2xl">
+                <h2 class="text-2xl font-bold mb-4">Privacidade e LGPD</h2>
+                <p class="text-gray-700 mb-4">Gerencie seus dados pessoais. Consulte também a
+                    <a href="/privacy" target="_blank" class="text-blue-600 hover:underline">Política de Privacidade</a>.</p>
+                <div class="border rounded p-4 mb-4">
+                    <h3 class="font-semibold mb-2">Consentimentos registrados</h3>
+                    <ul class="text-sm text-gray-700 list-disc pl-5">
+                        <li v-for="c in consents" :key="c.id">{{ c.consent_type }} — {{ c.granted_at }}</li>
+                        <li v-if="consents.length === 0">Nenhum consentimento registrado.</li>
+                    </ul>
+                </div>
+                <div class="flex gap-3">
+                    <button @click="exportData" class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">Exportar meus dados</button>
+                    <button @click="deleteAccount" class="bg-red-500 hover:bg-red-700 text-white font-bold py-2 px-4 rounded">Excluir minha conta</button>
+                </div>
+            </section>
+        </main>
     </div>
 </div>
 
 <script>
-const { createApp, ref, onMounted } = Vue
+const { createApp, ref, reactive, onMounted } = Vue
 
 createApp({
     setup() {
+        const view = ref('login')
         const token = ref(localStorage.getItem('token') || '')
-        const username = ref('')
-        const password = ref('')
-        const loginError = ref('')
-        const addError = ref('')
-        
-        const applications = ref([])
-        const newApp = ref({ name: '', domain: '' })
+        const user = ref({})
+        const sites = ref([])
+        const templates = ref([])
+        const consents = ref([])
+        const currentSite = ref({})
+        const agentResult = ref(null)
+        const frameKey = ref(0)
+        const loading = ref(false)
+        const flash = ref('')
+        const flashType = ref('info')
+        const recoveryToken = ref('')
+        const selectedTemplate = ref('')
+
+        const loginForm = reactive({ login: '', password: '' })
+        const registerForm = reactive({ username: '', email: '', password: '', consent: false })
+        const recoveryForm = reactive({ login: '' })
+        const resetForm = reactive({ token: '', password: '' })
+        const profileForm = reactive({ username: '', email: '' })
+        const passwordForm = reactive({ current: '', next: '' })
+        const siteForm = reactive({ name: '' })
+        const agentForm = reactive({ instruction: '' })
+
+        const notify = (message, type = 'info') => {
+            flash.value = message
+            flashType.value = type
+            window.setTimeout(() => { flash.value = '' }, 6000)
+        }
+
+        const api = async (path, options = {}) => {
+            const headers = Object.assign({ 'Content-Type': 'application/json' }, options.headers || {})
+            if (token.value) headers['Authorization'] = 'Bearer ' + token.value
+            const response = await fetch(path, Object.assign({}, options, { headers }))
+            let data = null
+            const text = await response.text()
+            if (text) { try { data = JSON.parse(text) } catch (e) { data = { raw: text } } }
+            return { ok: response.ok, status: response.status, data }
+        }
+
+        const handleFailure = (result) => {
+            if (result.status === 401) {
+                token.value = ''
+                localStorage.removeItem('token')
+                view.value = 'login'
+                notify('Sessão expirada. Faça login novamente.', 'error')
+                return true
+            }
+            notify((result.data && result.data.error) || 'Ocorreu um erro.', 'error')
+            return false
+        }
+
+        const setToken = (value, userData) => {
+            token.value = value
+            user.value = userData || {}
+            localStorage.setItem('token', value)
+            profileForm.username = user.value.username || ''
+            profileForm.email = user.value.email || ''
+            window.location.hash = '#/dashboard'
+            view.value = 'dashboard'
+        }
 
         const login = async () => {
-            try {
-                const response = await fetch('/api/login', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ username: username.value, password: password.value })
-                })
-                if (response.ok) {
-                    const data = await response.json()
-                    token.value = data.token
-                    localStorage.setItem('token', data.token)
-                    loginError.value = ''
-                    fetchApplications()
-                } else {
-                    loginError.value = 'Invalid credentials'
-                }
-            } catch (err) {
-                loginError.value = 'Network error'
-            }
+            const result = await api('/api/login', {
+                method: 'POST',
+                body: JSON.stringify({ username: loginForm.login, password: loginForm.password })
+            })
+            if (result.ok) setToken(result.data.token, result.data.user)
+            else handleFailure(result)
         }
 
-        const logout = () => {
+        const register = async () => {
+            const result = await api('/api/register', {
+                method: 'POST',
+                body: JSON.stringify(registerForm)
+            })
+            if (result.ok) {
+                setToken(result.data.token, result.data.user)
+                notify('Conta criada com sucesso.')
+            } else handleFailure(result)
+        }
+
+        const requestRecovery = async () => {
+            const result = await api('/api/password/recovery', {
+                method: 'POST',
+                body: JSON.stringify({ username: recoveryForm.login })
+            })
+            if (result.ok && result.data.token) {
+                recoveryToken.value = result.data.token
+                resetForm.token = result.data.token
+            } else if (result.ok) {
+                notify(result.data.message || 'Se a conta existir, um link foi emitido.')
+            } else handleFailure(result)
+        }
+
+        const resetPassword = async () => {
+            const result = await api('/api/password/reset', {
+                method: 'POST',
+                body: JSON.stringify({ token: resetForm.token, password: resetForm.password })
+            })
+            if (result.ok) {
+                notify('Senha redefinida. Faça login.')
+                resetForm.password = ''
+                window.location.hash = '#/login'
+            } else handleFailure(result)
+        }
+
+        const logout = async () => {
+            await api('/api/logout', { method: 'POST', body: '{}' })
             token.value = ''
+            user.value = {}
+            sites.value = []
             localStorage.removeItem('token')
-            applications.value = []
+            notify('Você saiu da sua conta.')
+            window.location.hash = '#/login'
         }
 
-        const fetchApplications = async () => {
-            if (!token.value) return
-            try {
-                const response = await fetch('/api/applications', {
-                    headers: { 'Authorization': `Bearer ${token.value}` }
-                })
-                if (response.ok) {
-                    applications.value = await response.json()
-                } else if (response.status === 401) {
-                    logout()
-                }
-            } catch (err) {
-                console.error(err)
-            }
+        const loadMe = async () => {
+            const result = await api('/api/me')
+            if (result.ok) {
+                user.value = result.data.user
+                profileForm.username = user.value.username
+                profileForm.email = user.value.email
+            } else handleFailure(result)
         }
 
-        const addApp = async () => {
-            try {
-                const response = await fetch('/api/applications', {
-                    method: 'POST',
-                    headers: { 
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${token.value}`
-                    },
-                    body: JSON.stringify(newApp.value)
-                })
-                if (response.ok) {
-                    newApp.value = { name: '', domain: '' }
-                    addError.value = ''
-                    fetchApplications()
+        const saveProfile = async () => {
+            const result = await api('/api/me', {
+                method: 'PUT',
+                body: JSON.stringify({ username: profileForm.username, email: profileForm.email })
+            })
+            if (result.ok) {
+                user.value = result.data.user
+                notify('Perfil atualizado.')
+            } else handleFailure(result)
+        }
+
+        const changePassword = async () => {
+            const result = await api('/api/password/change', {
+                method: 'POST',
+                body: JSON.stringify({ current_password: passwordForm.current, new_password: passwordForm.next })
+            })
+            if (result.ok) {
+                passwordForm.current = ''
+                passwordForm.next = ''
+                notify('Senha alterada.')
+            } else handleFailure(result)
+        }
+
+        const loadSites = async () => {
+            const result = await api('/api/sites')
+            if (result.ok) sites.value = result.data
+            else handleFailure(result)
+        }
+
+        const loadTemplates = async () => {
+            const result = await api('/api/templates')
+            if (result.ok) templates.value = result.data
+            else handleFailure(result)
+        }
+
+        const loadConsents = async () => {
+            const result = await api('/api/consents')
+            if (result.ok) consents.value = result.data
+            else handleFailure(result)
+        }
+
+        const createSite = async () => {
+            const result = await api('/api/sites', {
+                method: 'POST',
+                body: JSON.stringify({ name: siteForm.name, template: selectedTemplate.value })
+            })
+            if (result.ok) {
+                siteForm.name = ''
+                selectedTemplate.value = ''
+                notify('Site criado! Abrindo o editor…')
+                openSite(result.data.site)
+            } else handleFailure(result)
+        }
+
+        const deleteSite = async (site) => {
+            if (!confirm('Excluir o site “' + site.name + '”?')) return
+            const result = await api('/api/sites/' + encodeURIComponent(site.domain), { method: 'DELETE' })
+            if (result.ok) { notify('Site excluído.'); loadSites() }
+            else handleFailure(result)
+        }
+
+        const openSite = async (site) => {
+            currentSite.value = site
+            agentResult.value = null
+            window.location.hash = '#/site/' + site.domain
+            view.value = 'site'
+        }
+
+        const openSiteByDomain = async (domain) => {
+            const found = sites.value.find(s => s.domain === domain)
+            currentSite.value = found || { domain }
+            agentResult.value = null
+            view.value = 'site'
+        }
+
+        const sendInstruction = async () => {
+            const result = await api('/api/agent', {
+                method: 'POST',
+                body: JSON.stringify({ domain: currentSite.value.domain, instruction: agentForm.instruction })
+            })
+            if (result.ok) {
+                agentResult.value = result.data.result
+                agentForm.instruction = ''
+                frameKey.value += 1
+                notify('Alteração aplicada.')
+            } else {
+                if (result.status !== 401 && result.data && result.data.error) {
+                    notify(result.data.error, 'error')
                 } else {
-                    addError.value = 'Failed to add application'
+                    handleFailure(result)
                 }
-            } catch (err) {
-                addError.value = 'Network error'
             }
         }
 
-        const deleteApp = async (id) => {
-            if (!confirm('Are you sure you want to delete this application?')) return
-            try {
-                const response = await fetch(`/api/applications/${id}`, {
-                    method: 'DELETE',
-                    headers: { 'Authorization': `Bearer ${token.value}` }
-                })
-                if (response.ok) {
-                    fetchApplications()
-                }
-            } catch (err) {
-                console.error(err)
+        const exportData = async () => {
+            const result = await api('/api/gdpr/export')
+            if (result.ok) {
+                const blob = new Blob([JSON.stringify(result.data, null, 2)], { type: 'application/json' })
+                const url = URL.createObjectURL(blob)
+                const link = document.createElement('a')
+                link.href = url
+                link.download = 'meus-dados.json'
+                link.click()
+                URL.revokeObjectURL(url)
+                notify('Exportação gerada.')
+            } else handleFailure(result)
+        }
+
+        const deleteAccount = async () => {
+            const password = prompt('Confirme sua senha para excluir a conta e todos os dados pessoais:')
+            if (!password) return
+            const result = await api('/api/gdpr/account', {
+                method: 'DELETE',
+                body: JSON.stringify({ password })
+            })
+            if (result.ok) {
+                token.value = ''
+                localStorage.removeItem('token')
+                notify('Conta e dados pessoais excluídos.')
+                window.location.hash = '#/login'
+            } else handleFailure(result)
+        }
+
+        const route = async () => {
+            const hash = window.location.hash.replace(/^#\/?/, '')
+            const [head, param] = [hash.split('/')[0], hash.split('/').slice(1).join('/')]
+            if (!token.value) {
+                view.value = (head === 'register' || head === 'forgot' || head === 'reset') ? head : 'login'
+                if (head === 'reset') resetForm.token = param
+                return
             }
+            loading.value = true
+            await loadMe()
+            if (head === 'profile') view.value = 'profile'
+            else if (head === 'password') view.value = 'password'
+            else if (head === 'sites') { view.value = 'sites'; await loadSites() }
+            else if (head === 'create') { view.value = 'create'; await loadTemplates() }
+            else if (head === 'site') { await loadSites(); await openSiteByDomain(param) }
+            else if (head === 'lgpd') { view.value = 'lgpd'; await loadConsents() }
+            else view.value = 'dashboard'
+            loading.value = false
         }
 
         onMounted(() => {
             if (token.value) {
-                fetchApplications()
+                if (!window.location.hash || window.location.hash === '#/login') window.location.hash = '#/dashboard'
+                route()
+            } else if (window.location.hash) {
+                route()
             }
+            window.addEventListener('hashchange', route)
         })
 
         return {
-            token, username, password, loginError, addError,
-            applications, newApp,
-            login, logout, addApp, deleteApp
+            view, token, user, sites, templates, consents, currentSite, agentResult, frameKey,
+            loading, flash, flashType, recoveryToken, selectedTemplate,
+            loginForm, registerForm, recoveryForm, resetForm, profileForm, passwordForm, siteForm, agentForm,
+            login, register, requestRecovery, resetPassword, logout, saveProfile, changePassword,
+            loadSites, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount
         }
     }
 }).mount('#app')

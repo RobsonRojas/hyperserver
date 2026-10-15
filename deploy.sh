@@ -26,6 +26,12 @@ echo "Preparing Edge Host binary..."
 mkdir -p "$DEPLOY_DIR/edge-host"
 cp edge-host/edge_host "$DEPLOY_DIR/edge-host/"
 
+# Migrações, seeds e painel de administração (resolvidos junto ao binário)
+echo "Copying migrations, seeds and admin panel..."
+cp -r edge-host/migrations "$DEPLOY_DIR/edge-host/migrations"
+cp -r edge-host/seeds "$DEPLOY_DIR/edge-host/seeds"
+cp -r admin-panel "$DEPLOY_DIR/admin-panel"
+
 # Configurar diretório de destino se não existir
 mkdir -p "$TARGET_DIR"
 
