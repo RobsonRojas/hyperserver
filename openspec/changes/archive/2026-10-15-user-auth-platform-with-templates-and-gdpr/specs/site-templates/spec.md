@@ -2,7 +2,7 @@
 
 Integrates template selection with the create site flow.
 
-## MODIFIED Requirements
+## ADDED Requirements
 
 ### Requirement: Template Selection in Create Flow
 The system SHALL allow users to choose from available templates during site creation.

@@ -2,7 +2,7 @@
 
 Integrates the AI customizer with the site view and enforces ownership/permissions.
 
-## MODIFIED Requirements
+## ADDED Requirements
 
 ### Requirement: Ownership and Permissions
 The system SHALL ensure only the site owner can customize their site.
