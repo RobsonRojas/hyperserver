@@ -341,7 +341,8 @@ void handle_create_site(Storage& db, int sock, const User& user, const json& pay
     bool known = false;
     if (!raw.empty()) {
         try {
-            for (auto& t : json::parse(raw).at("templates")) {
+            json catalog = json::parse(raw);
+            for (const auto& t : catalog.at("templates")) {
                 if (t.at("name") == tpl) { known = true; break; }
             }
         } catch (...) {}

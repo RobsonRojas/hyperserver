@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 
 #include <sys/sendfile.h>
@@ -177,10 +178,52 @@ void worker_process(int server_fd) {
             continue;
         }
         
-        char buffer[4096] = {0};
-        int valread = read(new_socket, buffer, 4096);
-        if (valread > 0) {
-            std::string request(buffer, valread);
+        // Read the complete HTTP request. A single read() is not enough: the
+        // client (and the network) may deliver the headers and the body in
+        // separate segments, which used to leave the body empty for POSTs.
+        char buffer[4096];
+        std::string request;
+        bool headers_complete = false;
+        bool have_content_length = false;
+        size_t header_end = std::string::npos;
+        size_t header_delim = 4; // "\r\n\r\n"
+        size_t content_length = 0;
+
+        while (true) {
+            ssize_t n = read(new_socket, buffer, sizeof(buffer));
+            if (n <= 0) break;
+            request.append(buffer, static_cast<size_t>(n));
+
+            if (!headers_complete) {
+                header_end = request.find("\r\n\r\n");
+                header_delim = 4;
+                if (header_end == std::string::npos) {
+                    header_end = request.find("\n\n");
+                    header_delim = 2;
+                }
+                if (header_end != std::string::npos) {
+                    headers_complete = true;
+                    std::string head = request.substr(0, header_end);
+                    for (char& c : head) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+                    size_t cl = head.find("content-length:");
+                    if (cl != std::string::npos) {
+                        size_t line_end = head.find('\n', cl);
+                        std::string val = head.substr(
+                            cl + 15, line_end == std::string::npos ? std::string::npos : line_end - (cl + 15));
+                        content_length = static_cast<size_t>(strtoul(val.c_str(), nullptr, 10));
+                        have_content_length = true;
+                    }
+                }
+            }
+
+            if (headers_complete) {
+                size_t body_have = request.size() - (header_end + header_delim);
+                if (!have_content_length || body_have >= content_length) break;
+            }
+            if (request.size() > (1u << 20)) break; // 1 MiB safety cap
+        }
+
+        if (!request.empty()) {
             
             std::string method, raw_path, body;
             size_t first_space = request.find(" ");

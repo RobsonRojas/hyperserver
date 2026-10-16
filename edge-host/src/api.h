@@ -215,7 +215,7 @@ inline bool valid_password(const std::string& s) { return s.size() >= 8 && s.siz
 inline bool valid_domain(const std::string& s) {
     if (s.empty() || s.size() > 100) return false;
     for (char c : s) {
-        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                   c == '.' || c == '-';
         if (!ok) return false;
     }
