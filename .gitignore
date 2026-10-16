@@ -1,5 +1,10 @@
 edge-host/build/
 edge-host/_deps/
 edge-host/edge_host
+edge-host/CMakeCache.txt
+edge-host/CMakeFiles/
+edge-host/cmake_install.cmake
+edge-host/Makefile
+edge-host/*.a
 *.sqlite
 .env

@@ -1,4 +1,0 @@
-/home/arpt2/git/robson/superserver/edge-host/CMakeFiles/SQLite3.dir
-/home/arpt2/git/robson/superserver/edge-host/CMakeFiles/edge_host.dir
-/home/arpt2/git/robson/superserver/edge-host/CMakeFiles/edit_cache.dir
-/home/arpt2/git/robson/superserver/edge-host/CMakeFiles/rebuild_cache.dir

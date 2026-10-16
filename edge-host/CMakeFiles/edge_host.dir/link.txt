@@ -1,1 +1,0 @@
-/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/edge_host.dir/src/main.cpp.o -o edge_host  libSQLite3.a -lcrypt 
