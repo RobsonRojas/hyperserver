@@ -42,6 +42,9 @@ class PlatformCase(unittest.TestCase):
         cls.workdir = tempfile.mkdtemp(prefix="superserver-test-")
         env = dict(os.environ)
         env["EDGE_PORT"] = str(PORT)
+        # DNS targets surfaced by /api/domains for the panel instructions.
+        env["EDGE_PUBLIC_IP"] = "203.0.113.10"
+        env["EDGE_PUBLIC_HOST"] = "edge.example.test"
         cls.server = subprocess.Popen(
             [BINARY],
             cwd=cls.workdir,
@@ -112,6 +115,15 @@ class PlatformCase(unittest.TestCase):
         )
         self.assertEqual(status, 201, data)
         return username, password, email, data["token"]
+
+    def create_site(self, token, name="Site", template="landing-page"):
+        status, data = self.request(
+            "POST", "/api/sites", {"name": name, "template": template}, token=token
+        )
+        self.assertEqual(status, 201, data)
+        domain = data["site"]["domain"]
+        self.__class__.created_domains.append(domain)
+        return domain
 
     # ---------------------------------------------------------------- tests
     def test_01_register_login_and_me(self):
@@ -335,6 +347,86 @@ class PlatformCase(unittest.TestCase):
         status, page = self.request("GET", "/privacy")
         self.assertEqual(status, 200)
         self.assertIn("LGPD", page)
+
+    def test_16_bind_custom_domain_to_owned_site(self):
+        _, _, _, token = self.register()
+        site_domain = self.create_site(token, name="Domain Site")
+        custom = f"meusite-{uuid.uuid4().hex[:8]}.example.com"
+
+        status, data = self.request(
+            "POST", "/api/domains", {"site_domain": site_domain, "domain": custom}, token=token
+        )
+        self.assertEqual(status, 201, data)
+        self.assertEqual(data["domain"]["domain"], custom)
+        self.assertEqual(data["domain"]["site_domain"], site_domain)
+
+        status, data = self.request("GET", "/api/domains", token=token)
+        self.assertEqual(status, 200, data)
+        self.assertTrue(any(d["domain"] == custom for d in data["domains"]))
+        # The DNS targets the panel renders are surfaced.
+        self.assertEqual(data["dns"]["a_record"], "203.0.113.10")
+        self.assertEqual(data["dns"]["cname"], "edge.example.test")
+
+        # The owner can remove the binding again.
+        status, _ = self.request("DELETE", f"/api/domains/{custom}", token=token)
+        self.assertEqual(status, 200)
+        status, data = self.request("GET", "/api/domains", token=token)
+        self.assertFalse(any(d["domain"] == custom for d in data["domains"]))
+
+    def test_17_bind_foreign_site_forbidden(self):
+        _, _, _, token = self.register()
+        site_domain = self.create_site(token, name="Foreign Site")
+        _, _, _, intruder = self.register()
+        status, _ = self.request(
+            "POST",
+            "/api/domains",
+            {"site_domain": site_domain, "domain": f"x-{uuid.uuid4().hex[:8]}.example.com"},
+            token=intruder,
+        )
+        self.assertEqual(status, 403)
+
+    def test_18_duplicate_domain_conflict(self):
+        _, _, _, token = self.register()
+        site_a = self.create_site(token, name="Dup A")
+        site_b = self.create_site(token, name="Dup B")
+        custom = f"dup-{uuid.uuid4().hex[:8]}.example.com"
+
+        status, data = self.request(
+            "POST", "/api/domains", {"site_domain": site_a, "domain": custom}, token=token
+        )
+        self.assertEqual(status, 201, data)
+
+        status, _ = self.request(
+            "POST", "/api/domains", {"site_domain": site_b, "domain": custom}, token=token
+        )
+        self.assertEqual(status, 409)
+
+    def test_19_malformed_domain_rejected(self):
+        _, _, _, token = self.register()
+        site_domain = self.create_site(token, name="Malformed Site")
+        for bad in ("not-a-domain", "has space.com", "-bad.com", "a..b.com", ""):
+            status, _ = self.request(
+                "POST", "/api/domains", {"site_domain": site_domain, "domain": bad}, token=token
+            )
+            self.assertEqual(status, 400, bad)
+
+    def test_20_bound_domain_resolves_by_host(self):
+        _, _, _, token = self.register()
+        site_domain = self.create_site(token, name="Host Site", template="salon")
+        custom = f"host-{uuid.uuid4().hex[:8]}.example.com"
+        status, data = self.request(
+            "POST", "/api/domains", {"site_domain": site_domain, "domain": custom}, token=token
+        )
+        self.assertEqual(status, 201, data)
+
+        # A request for the bound domain is served from the owner's site output.
+        status, page = self.request("GET", "/index.html", headers={"Host": custom})
+        self.assertEqual(status, 200)
+        self.assertIn("<html", page.lower())
+
+        # An unbound host still 404s.
+        status, _ = self.request("GET", "/index.html", headers={"Host": "nobody.example.com"})
+        self.assertEqual(status, 404)
 
 
 if __name__ == "__main__":

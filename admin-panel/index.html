@@ -233,6 +233,32 @@
                         </div>
                     </aside>
                 </div>
+
+                <!-- Custom domain -->
+                <div class="mt-4 border rounded p-4 bg-white">
+                    <h3 class="font-semibold mb-1">Domínio próprio</h3>
+                    <p class="text-xs text-gray-500 mb-3">Aponte um domínio ou subdomínio seu para este site.</p>
+                    <form @submit.prevent="addDomain" class="flex flex-col sm:flex-row gap-2 mb-3">
+                        <input v-model="domainForm.value" type="text" placeholder="exemplo.com ou promo.exemplo.com"
+                               class="shadow border rounded w-full py-2 px-3 text-sm">
+                        <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded text-sm whitespace-nowrap" type="submit">Adicionar</button>
+                    </form>
+                    <ul v-if="siteDomains.length" class="divide-y border rounded mb-3">
+                        <li v-for="d in siteDomains" :key="d.id" class="flex justify-between items-center p-3 text-sm">
+                            <span class="font-mono">{{ d.domain }}</span>
+                            <button @click="removeDomain(d)" class="text-red-600 hover:underline text-xs">Remover</button>
+                        </li>
+                    </ul>
+                    <p v-else class="text-xs text-gray-500">Nenhum domínio próprio configurado.</p>
+                    <div v-if="siteDomains.length" class="text-xs bg-gray-50 border rounded p-3">
+                        <p class="font-semibold mb-1">Instruções de DNS</p>
+                        <p class="mb-1">Crie um registro <b>A</b> apontando para
+                            <code>{{ dnsTargets.a_record || '(defina EDGE_PUBLIC_IP)' }}</code>
+                            ou um registro <b>CNAME</b> apontando para
+                            <code>{{ dnsTargets.cname || '(defina EDGE_PUBLIC_HOST)' }}</code>.</p>
+                        <p class="text-gray-500">Subdomínios costumam usar CNAME; domínios raiz usam o registro A.</p>
+                    </div>
+                </div>
             </section>
 
             <!-- LGPD / Privacy -->
@@ -257,7 +283,7 @@
 </div>
 
 <script>
-const { createApp, ref, reactive, onMounted } = Vue
+const { createApp, ref, reactive, onMounted, computed } = Vue
 
 createApp({
     setup() {
@@ -270,6 +296,8 @@ createApp({
         const currentSite = ref({})
         const agentResult = ref(null)
         const frameKey = ref(0)
+        const domains = ref([])
+        const dnsTargets = ref({})
         const loading = ref(false)
         const flash = ref('')
         const flashType = ref('info')
@@ -284,6 +312,12 @@ createApp({
         const passwordForm = reactive({ current: '', next: '' })
         const siteForm = reactive({ name: '' })
         const agentForm = reactive({ instruction: '' })
+        const domainForm = reactive({ value: '' })
+
+        // Custom domains bound to the site currently open in the editor.
+        const siteDomains = computed(() =>
+            domains.value.filter(d => !currentSite.value.domain || d.site_domain === currentSite.value.domain)
+        )
 
         const notify = (message, type = 'info') => {
             flash.value = message
@@ -416,6 +450,33 @@ createApp({
             else handleFailure(result)
         }
 
+        const loadDomains = async () => {
+            const result = await api('/api/domains')
+            if (result.ok) {
+                domains.value = result.data.domains || []
+                dnsTargets.value = result.data.dns || {}
+            } else handleFailure(result)
+        }
+
+        const addDomain = async () => {
+            const result = await api('/api/domains', {
+                method: 'POST',
+                body: JSON.stringify({ site_domain: currentSite.value.domain, domain: domainForm.value })
+            })
+            if (result.ok) {
+                domainForm.value = ''
+                notify('Domínio adicionado. Configure o DNS conforme as instruções.')
+                await loadDomains()
+            } else handleFailure(result)
+        }
+
+        const removeDomain = async (binding) => {
+            if (!confirm('Remover o domínio “' + binding.domain + '”?')) return
+            const result = await api('/api/domains/' + encodeURIComponent(binding.domain), { method: 'DELETE' })
+            if (result.ok) { notify('Domínio removido.'); await loadDomains() }
+            else handleFailure(result)
+        }
+
         const loadTemplates = async () => {
             const result = await api('/api/templates')
             if (result.ok) templates.value = result.data
@@ -453,6 +514,7 @@ createApp({
             agentResult.value = null
             window.location.hash = '#/site/' + site.domain
             view.value = 'site'
+            await loadDomains()
         }
 
         const openSiteByDomain = async (domain) => {
@@ -460,6 +522,7 @@ createApp({
             currentSite.value = found || { domain }
             agentResult.value = null
             view.value = 'site'
+            await loadDomains()
         }
 
         const sendInstruction = async () => {
@@ -542,10 +605,11 @@ createApp({
 
         return {
             view, token, user, sites, templates, consents, currentSite, agentResult, frameKey,
+            domains, dnsTargets, siteDomains,
             loading, flash, flashType, recoveryToken, selectedTemplate,
-            loginForm, registerForm, recoveryForm, resetForm, profileForm, passwordForm, siteForm, agentForm,
+            loginForm, registerForm, recoveryForm, resetForm, profileForm, passwordForm, siteForm, agentForm, domainForm,
             login, register, requestRecovery, resetPassword, logout, saveProfile, changePassword,
-            loadSites, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount
+            loadSites, loadDomains, addDomain, removeDomain, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount
         }
     }
 }).mount('#app')

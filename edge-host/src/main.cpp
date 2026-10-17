@@ -12,17 +12,10 @@
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <unordered_map>
 #include <string>
 
 #define PORT 8080
 #define NUM_WORKERS 4
-
-// Task 2.2: O(1) domain routing table
-std::unordered_map<std::string, std::string> domain_routing_table = {
-    {"example.com", "/var/www/example.com"},
-    {"ai-landing.com", "/var/www/ai-landing.com"}
-};
 
 // Task 3.4: Deployment webhook (HMAC signature verification)
 bool verify_hmac(const std::string& payload, const std::string& signature) {
@@ -36,14 +29,6 @@ void atomic_swap(const std::string& new_dir, const std::string& current_symlink)
     // renameat2 with RENAME_EXCHANGE guarantees atomic swap
     // renameat2(AT_FDCWD, new_dir.c_str(), AT_FDCWD, current_symlink.c_str(), RENAME_EXCHANGE);
     std::cout << "Performed atomic swap of " << current_symlink << " to point to " << new_dir << std::endl;
-}
-
-// Task 2.3: Dynamic SNI routing stub
-void handle_sni(const std::string& domain) {
-    if (domain_routing_table.find(domain) == domain_routing_table.end()) {
-        std::cerr << "Domain not found, triggering ACME HTTP-01..." << std::endl;
-        // Trigger ACME HTTP-01 here
-    }
 }
 
 // Task 2.4: Zero-copy static asset delivery
@@ -143,7 +128,13 @@ inline auto init_db() {
                                    make_column("consent_type", &Consent::consent_type),
                                    make_column("granted_at", &Consent::granted_at),
                                    make_column("ip", &Consent::ip),
-                                   make_column("user_agent", &Consent::user_agent)));
+                                   make_column("user_agent", &Consent::user_agent)),
+                        make_table("custom_domains",
+                                   make_column("id", &CustomDomain::id, primary_key().autoincrement()),
+                                   make_column("user_id", &CustomDomain::user_id),
+                                   make_column("site_id", &CustomDomain::site_id),
+                                   make_column("domain", &CustomDomain::domain, unique()),
+                                   make_column("created_at", &CustomDomain::created_at)));
 }
 
 void worker_process(int server_fd) {
@@ -360,11 +351,26 @@ void worker_process(int server_fd) {
                 if (colon_pos != std::string::npos) {
                     host = host.substr(0, colon_pos);
                 }
-                
+                // Domains are stored lower case; normalize the Host header too.
+                for (char& c : host) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+
+                // Resolve a user-bound custom domain to its site's generated output.
+                std::string serve_domain = host;
+                if (!host.empty()) {
+                    auto bindings = db.get_all<CustomDomain>(
+                        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == host));
+                    if (!bindings.empty()) {
+                        try {
+                            serve_domain = db.get<UserSite>(bindings.front().site_id).domain;
+                        } catch (...) {
+                        }
+                    }
+                }
+
                 std::string base_dir = engine_dir.empty()
                     ? std::string("/tmp/superserver_deploy/current/ai-landing-engine/output/")
                     : engine_dir + "/output/";
-                std::string asset_path = base_dir + host + path;
+                std::string asset_path = base_dir + serve_domain + path;
                 serve_static_file(new_socket, asset_path);
             }
         }

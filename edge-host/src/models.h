@@ -57,3 +57,12 @@ struct Consent {
     std::string ip;
     std::string user_agent;
 };
+
+// A user-supplied domain or subdomain bound to one of the user's sites.
+struct CustomDomain {
+    int id;
+    int user_id;
+    int site_id;
+    std::string domain;
+    std::string created_at;
+};

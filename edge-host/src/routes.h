@@ -6,6 +6,8 @@
 // template so it can reuse the storage type returned by init_db() in main.cpp.
 //
 #include <iostream>
+#include <cctype>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -107,6 +109,27 @@ bool find_site(Storage& db, const std::string& domain, UserSite& out) {
     if (sites.empty()) return false;
     out = sites.front();
     return true;
+}
+
+inline std::string lowercase(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// The platform's DNS target address, surfaced to the panel so it can build the
+// A/CNAME instructions. Configured through the environment.
+inline json dns_targets_json() {
+    const char* ip = std::getenv("EDGE_PUBLIC_IP");
+    const char* host = std::getenv("EDGE_PUBLIC_HOST");
+    return json{{"a_record", ip ? ip : ""}, {"cname", host ? host : ""}};
+}
+
+inline json custom_domain_json(const CustomDomain& d, const std::string& site_domain) {
+    return json{{"id", d.id},
+                {"domain", d.domain},
+                {"site_id", d.site_id},
+                {"site_domain", site_domain},
+                {"created_at", d.created_at}};
 }
 
 // --------------------------------------------------------------------------- //
@@ -404,8 +427,86 @@ void handle_delete_site(Storage& db, int sock, const User& user, const std::stri
         std::error_code ec;
         std::filesystem::remove_all(engine + "/output/" + site.domain, ec);
     }
+    db.template remove_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::site_id) == site.id));
     db.template remove<UserSite>(site.id);
     api::ok_json(sock, json{{"message", "site deleted"}});
+}
+
+// GET /api/domains — the caller's custom-domain bindings plus the DNS targets
+// the panel needs to render the A/CNAME instructions.
+template <class Storage>
+void handle_domains_list(Storage& db, int sock, const User& user) {
+    auto bindings = db.template get_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::user_id) == user.id));
+    json arr = json::array();
+    for (auto& d : bindings) {
+        std::string site_domain;
+        try {
+            site_domain = db.template get<UserSite>(d.site_id).domain;
+        } catch (...) {
+        }
+        arr.push_back(custom_domain_json(d, site_domain));
+    }
+    api::ok_json(sock, json{{"domains", arr}, {"dns", dns_targets_json()}});
+}
+
+// POST /api/domains — bind a domain/subdomain to a site the caller owns.
+template <class Storage>
+void handle_domain_create(Storage& db, int sock, const User& user, const json& payload) {
+    std::string domain = lowercase(payload.value("domain", ""));
+    std::string site_domain = payload.value("site_domain", "");
+
+    // A custom domain must look like a DNS name with at least one dot.
+    if (domain.empty() || domain.find('.') == std::string::npos || !api::valid_domain(domain)) {
+        api::error(sock, 400, "invalid domain");
+        return;
+    }
+    if (site_domain.empty()) {
+        api::error(sock, 400, "site_domain is required");
+        return;
+    }
+
+    UserSite site{};
+    if (!find_site(db, site_domain, site)) {
+        api::error(sock, 404, "site not found");
+        return;
+    }
+    if (site.user_id != user.id && !user_is_admin(db, user)) {
+        api::error(sock, 403, "you do not own this site");
+        return;
+    }
+
+    auto clash = db.template get_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+    if (!clash.empty()) {
+        api::error(sock, 409, "domain already bound");
+        return;
+    }
+
+    CustomDomain binding{-1, user.id, site.id, domain, api::now_string()};
+    binding.id = db.insert(binding);
+    api::send_json(sock, "201 Created",
+                   json{{"domain", custom_domain_json(binding, site.domain)}});
+}
+
+// DELETE /api/domains/{domain} — remove a binding the caller owns.
+template <class Storage>
+void handle_domain_delete(Storage& db, int sock, const User& user, const std::string& raw_domain) {
+    std::string domain = lowercase(raw_domain);
+    auto bindings = db.template get_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+    if (bindings.empty()) {
+        api::error(sock, 404, "domain not found");
+        return;
+    }
+    CustomDomain binding = bindings.front();
+    if (binding.user_id != user.id && !user_is_admin(db, user)) {
+        api::error(sock, 403, "you do not own this domain");
+        return;
+    }
+    db.template remove<CustomDomain>(binding.id);
+    api::ok_json(sock, json{{"message", "domain removed"}});
 }
 
 template <class Storage>
@@ -523,6 +624,8 @@ void handle_gdpr_delete(Storage& db, int sock, const User& user, const json& pay
         db.template remove<UserSite>(s.id);
     }
     db.template remove_all<Consent>(sqlite_orm::where(sqlite_orm::c(&Consent::user_id) == user.id));
+    db.template remove_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::user_id) == user.id));
     db.template remove_all<PasswordReset>(sqlite_orm::where(sqlite_orm::c(&PasswordReset::user_id) == user.id));
     db.template remove_all<Session>(sqlite_orm::where(sqlite_orm::c(&Session::user_id) == user.id));
     db.template remove<User>(user.id);
@@ -606,6 +709,18 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     }
     if (path.rfind("/api/sites/", 0) == 0 && method == "DELETE") {
         handle_delete_site(db, sock, user, path.substr(11));
+        return true;
+    }
+    if (path == "/api/domains" && method == "GET") {
+        handle_domains_list(db, sock, user);
+        return true;
+    }
+    if (path == "/api/domains" && method == "POST") {
+        handle_domain_create(db, sock, user, payload);
+        return true;
+    }
+    if (path.rfind("/api/domains/", 0) == 0 && method == "DELETE") {
+        handle_domain_delete(db, sock, user, path.substr(13));
         return true;
     }
     if (path == "/api/agent" && method == "POST") {
