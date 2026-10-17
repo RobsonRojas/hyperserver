@@ -52,4 +52,29 @@ else
     echo "No edge_host running. You may start it from $TARGET_DIR/current/edge-host/edge_host"
 fi
 
+# ---------------------------------------------------------------------------
+# Publish generated tenant sites through the signed deploy webhook.
+#
+# The platform tree above is placed directly because it is not a tenant
+# release. Tenant sites must go through the authenticated webhook so the host
+# verifies the HMAC signature/timestamp, extracts into a staging directory and
+# atomically swaps output/<domain>, instead of copying files into place.
+#
+# Set the following to publish as part of this run:
+#   DEPLOY_SECRET    shared secret the edge host expects (required to enable)
+#   EDGE_DEPLOY_URL  webhook URL (default http://127.0.0.1:8080/deploy)
+#   PUBLISH_DOMAINS  space separated output/<domain> directories to publish
+# ---------------------------------------------------------------------------
+if [[ -n "${DEPLOY_SECRET:-}" && -n "${PUBLISH_DOMAINS:-}" ]]; then
+    echo "Publishing sites via the signed deploy CLI..."
+    for DOMAIN in $PUBLISH_DOMAINS; do
+        python3 ai-landing-engine/deploy.py \
+            --site-dir "ai-landing-engine/output/$DOMAIN" \
+            --domain "$DOMAIN" \
+            ${EDGE_DEPLOY_URL:+--url "$EDGE_DEPLOY_URL"}
+    done
+else
+    echo "Skipping signed site publish (set DEPLOY_SECRET and PUBLISH_DOMAINS to enable)."
+fi
+
 echo "Deployment completed successfully!"

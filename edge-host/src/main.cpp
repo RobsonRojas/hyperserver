@@ -17,20 +17,6 @@
 #define PORT 8080
 #define NUM_WORKERS 4
 
-// Task 3.4: Deployment webhook (HMAC signature verification)
-bool verify_hmac(const std::string& payload, const std::string& signature) {
-    // In a real scenario, use OpenSSL HMAC_Init_ex etc. to verify signature
-    // Here we mock the verification
-    return true; 
-}
-
-// Task 3.5: Atomic swap using renameat2 and symlinks
-void atomic_swap(const std::string& new_dir, const std::string& current_symlink) {
-    // renameat2 with RENAME_EXCHANGE guarantees atomic swap
-    // renameat2(AT_FDCWD, new_dir.c_str(), AT_FDCWD, current_symlink.c_str(), RENAME_EXCHANGE);
-    std::cout << "Performed atomic swap of " << current_symlink << " to point to " << new_dir << std::endl;
-}
-
 // Task 2.4: Zero-copy static asset delivery
 std::string content_type_for(const std::string& filepath) {
     auto ends_with = [&](const char* suffix) {
@@ -77,6 +63,7 @@ void serve_static_file(int client_fd, const std::string& filepath) {
 #include "api.h"
 #include "routes.h"
 #include "auth.h"
+#include "deploy.h"
 #include "../vendor/nlohmann/json.hpp"
 #include <sqlite_orm/sqlite_orm.h>
 
@@ -259,7 +246,13 @@ void worker_process(int server_fd) {
 
             auto db = init_db();
 
-            if (path.find("/api/applications") == 0) {
+            // Signed deploy webhook. It is authenticated by an HMAC signature
+            // over "<timestamp>.<body>" (not by a session token), so it must be
+            // handled before the session-authenticated API router.
+            if (path == "/deploy" && method == "POST") {
+                std::string output_root = engine_dir.empty() ? "" : engine_dir + "/output";
+                deploy::handle_deploy(new_socket, request, body, output_root);
+            } else if (path.find("/api/applications") == 0) {
                 auto db = init_db();
                 auto sessions = db.get_all<Session>(sqlite_orm::where(sqlite_orm::c(&Session::token) == auth_token));
                 if (sessions.empty()) {

@@ -60,25 +60,37 @@ def assemble_site(data):
     html += "</body>\n</html>"
     return html
 
-import hmac
-import hashlib
-import requests
+import sys
+import time
+
+# The engine and the CLI must produce byte-identical signatures, so both use
+# the helper in deploy.py. Make the import work even when this script is
+# invoked from the repository root (e.g. `python3 ai-landing-engine/main.py`).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from deploy import sign  # noqa: E402
 
 # Task 3.4: Deployment webhook (HMAC signature generation)
-def deploy_to_host(html_content, secret_key="supersecret"):
-    # In a real scenario, we'd package into a tarball. Here we just send the HTML for MVP.
+def deploy_to_host(html_content, domain="ai-landing.com", secret_key=None, url=None):
+    # Package the generated assets and upload them to the host's deploy
+    # webhook. The signature covers "<timestamp>.<body>", matching the host's
+    # verification in edge-host/src/deploy.h.
+    secret = secret_key or os.environ.get("DEPLOY_SECRET", "")
     payload = html_content.encode('utf-8')
-    signature = hmac.new(secret_key.encode('utf-8'), payload, hashlib.sha256).hexdigest()
-    
+    timestamp = str(int(time.time()))
+    signature = sign(secret, timestamp, payload)
+
     headers = {
         'X-Tenant-Signature': signature,
-        'Content-Type': 'text/html'
+        'X-Tenant-Timestamp': timestamp,
+        'X-Tenant-Domain': domain,
+        'Content-Type': 'application/x-tar',
     }
-    
-    print(f"Deploying to host with signature: {signature}")
-    # mock request
-    # response = requests.post("http://localhost:8080/deploy", data=payload, headers=headers)
-    # print(response.status_code)
+
+    print(f"Deploying {domain} to host with signature: {signature}")
+    # Publishing goes through the signed CLI so the same code path is used:
+    #   python3 deploy.py --site-dir output/<domain> --domain <domain>
+    # (kept as a dry run here so `python main.py` stays offline.)
+    return headers
 
 def main():
     print("Starting AI Landing Engine...")

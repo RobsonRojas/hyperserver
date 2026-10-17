@@ -17,6 +17,12 @@ target_include_directories(SQLite3 PUBLIC vendor/sqlite3)
 add_library(sqlite_orm INTERFACE)
 target_include_directories(sqlite_orm INTERFACE vendor/sqlite_orm)
 
+# OpenSSL libcrypto: HMAC-SHA256 signing/verification for the deploy webhook.
+find_package(OpenSSL)
+if(NOT OpenSSL_FOUND)
+    message(FATAL_ERROR "OpenSSL libcrypto (libssl-dev) is required to build the signed deploy protocol")
+endif()
+
 add_executable(edge_host src/main.cpp)
 
-target_link_libraries(edge_host PRIVATE sqlite_orm SQLite3 crypt)
+target_link_libraries(edge_host PRIVATE sqlite_orm SQLite3 crypt OpenSSL::Crypto)

@@ -11,13 +11,17 @@ Run from the repository root after building edge-host:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import http.client
+import io
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -27,6 +31,26 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BINARY = os.path.join(REPO_ROOT, "edge-host", "edge_host")
 ENGINE_OUTPUT = os.path.join(REPO_ROOT, "ai-landing-engine", "output")
 PORT = int(os.environ.get("TEST_EDGE_PORT", "18089"))
+
+# Shared secret the test edge_host is started with; used to sign deploys.
+DEPLOY_SECRET = "test-deploy-secret"
+
+
+def sign_deploy(timestamp: str, body: bytes, secret: str = DEPLOY_SECRET) -> str:
+    message = timestamp.encode() + b"." + body
+    return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+
+
+def build_tar(entries) -> bytes:
+    """Build an uncompressed tar from ``(name, content)`` pairs."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, content in entries:
+            data = content.encode("utf-8") if isinstance(content, str) else content
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
 
 
 class PlatformCase(unittest.TestCase):
@@ -45,6 +69,8 @@ class PlatformCase(unittest.TestCase):
         # DNS targets surfaced by /api/domains for the panel instructions.
         env["EDGE_PUBLIC_IP"] = "203.0.113.10"
         env["EDGE_PUBLIC_HOST"] = "edge.example.test"
+        # Signed deploy webhook: the tests sign with this shared secret.
+        env["DEPLOY_SECRET"] = DEPLOY_SECRET
         cls.server = subprocess.Popen(
             [BINARY],
             cwd=cls.workdir,
@@ -78,6 +104,7 @@ class PlatformCase(unittest.TestCase):
                 os.killpg(os.getpgid(cls.server.pid), signal.SIGKILL)
         for domain in cls.created_domains:
             shutil.rmtree(os.path.join(ENGINE_OUTPUT, domain), ignore_errors=True)
+        shutil.rmtree(os.path.join(ENGINE_OUTPUT, ".staging"), ignore_errors=True)
         shutil.rmtree(cls.workdir, ignore_errors=True)
 
     # ---------------------------------------------------------------- utils
@@ -101,6 +128,34 @@ class PlatformCase(unittest.TestCase):
             except ValueError:
                 data = raw
         return response.status, data
+
+    def raw_post(self, path, body, headers):
+        """POST raw bytes (used for the binary deploy tarball)."""
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=15)
+        conn.request("POST", path, body=body, headers=headers)
+        response = conn.getresponse()
+        raw = response.read().decode("utf-8", "replace")
+        conn.close()
+        try:
+            data = json.loads(raw) if raw else None
+        except ValueError:
+            data = raw
+        return response.status, data
+
+    def deploy(self, domain, entries, secret=DEPLOY_SECRET, timestamp=None, signature=None):
+        body = build_tar(entries)
+        ts = timestamp if timestamp is not None else str(int(time.time()))
+        sig = signature if signature is not None else sign_deploy(ts, body, secret)
+        headers = {
+            "Content-Type": "application/x-tar",
+            "X-Tenant-Domain": domain,
+            "X-Tenant-Timestamp": ts,
+            "X-Tenant-Signature": sig,
+        }
+        return self.raw_post("/deploy", body, headers)
+
+    def site_page(self, domain, path="/index.html"):
+        return self.request("GET", f"/site/{domain}{path}")
 
     def unique_username(self):
         return "u" + uuid.uuid4().hex[:12]
@@ -427,6 +482,86 @@ class PlatformCase(unittest.TestCase):
         # An unbound host still 404s.
         status, _ = self.request("GET", "/index.html", headers={"Host": "nobody.example.com"})
         self.assertEqual(status, 404)
+
+    # --------------------------------------------------- signed deploy
+    def _deploy_domain(self):
+        domain = f"deploy-{uuid.uuid4().hex[:10]}.example.com"
+        self.__class__.created_domains.append(domain)
+        return domain
+
+    def test_21_valid_signed_deploy_replaces_site(self):
+        domain = self._deploy_domain()
+
+        status, data = self.deploy(domain, [("index.html", "<h1>release-one</h1>")])
+        self.assertEqual(status, 200, data)
+
+        status, page = self.site_page(domain)
+        self.assertEqual(status, 200)
+        self.assertIn("release-one", page)
+
+        # A second signed deploy atomically replaces the first release.
+        status, data = self.deploy(domain, [("index.html", "<h1>release-two</h1>")])
+        self.assertEqual(status, 200, data)
+        status, page = self.site_page(domain)
+        self.assertEqual(status, 200)
+        self.assertIn("release-two", page)
+        self.assertNotIn("release-one", page)
+
+    def test_22_missing_or_invalid_signature_rejected(self):
+        domain = self._deploy_domain()
+        status, data = self.deploy(domain, [("index.html", "<h1>keep-me</h1>")])
+        self.assertEqual(status, 200, data)
+
+        # Wrong signature.
+        status, data = self.deploy(
+            domain, [("index.html", "<h1>evil</h1>")], signature="deadbeef" * 8
+        )
+        self.assertEqual(status, 401, data)
+
+        # Missing signature header entirely.
+        status, data = self.deploy(domain, [("index.html", "<h1>evil</h1>")], signature="")
+        self.assertEqual(status, 401, data)
+
+        # The site still serves the original release.
+        status, page = self.site_page(domain)
+        self.assertEqual(status, 200)
+        self.assertIn("keep-me", page)
+        self.assertNotIn("evil", page)
+
+    def test_23_stale_timestamp_rejected(self):
+        domain = self._deploy_domain()
+        status, data = self.deploy(domain, [("index.html", "<h1>keep-me</h1>")])
+        self.assertEqual(status, 200, data)
+
+        stale = str(int(time.time()) - 3600)
+        status, data = self.deploy(domain, [("index.html", "<h1>evil</h1>")], timestamp=stale)
+        self.assertEqual(status, 401, data)
+
+        status, page = self.site_page(domain)
+        self.assertEqual(status, 200)
+        self.assertIn("keep-me", page)
+        self.assertNotIn("evil", page)
+
+    def test_24_archive_traversal_rejected(self):
+        domain = self._deploy_domain()
+        status, data = self.deploy(domain, [("index.html", "<h1>keep-me</h1>")])
+        self.assertEqual(status, 200, data)
+
+        # A correctly signed archive that tries to escape the staging root.
+        status, data = self.deploy(
+            domain,
+            [("../escape.txt", "pwned"), ("index.html", "<h1>evil</h1>")],
+        )
+        self.assertNotEqual(status, 200, data)
+
+        # The escape file must not have been written anywhere under staging.
+        escaped = os.path.join(ENGINE_OUTPUT, ".staging", "escape.txt")
+        self.assertFalse(os.path.exists(escaped))
+
+        status, page = self.site_page(domain)
+        self.assertEqual(status, 200)
+        self.assertIn("keep-me", page)
+        self.assertNotIn("evil", page)
 
 
 if __name__ == "__main__":
