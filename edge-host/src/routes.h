@@ -22,6 +22,14 @@ namespace routes {
 using api::json;
 
 constexpr long RESET_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
+constexpr long SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+
+// A valid-looking crypt string used to equalise the work done on a failed login
+// when the account does not exist, so login timing does not reveal existence.
+inline const char* dummy_password_hash() {
+    return "$6$rounds=5000$dummyunknownaccount$"
+           "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+}
 
 // --------------------------------------------------------------------------- //
 // Lookups
@@ -29,15 +37,29 @@ constexpr long RESET_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 template <class Storage>
 bool auth_user(Storage& db, const std::string& token, User& out) {
     if (token.empty()) return false;
+    // Sessions are stored hashed, so look up by the hash of the presented token.
+    std::string hashed = hash_session_token(token);
     auto sessions = db.template get_all<Session>(
-        sqlite_orm::where(sqlite_orm::c(&Session::token) == token));
+        sqlite_orm::where(sqlite_orm::c(&Session::token_hash) == hashed));
     if (sessions.empty()) return false;
+    // Expired sessions (and legacy rows with no expires_at) are rejected.
+    if (sessions.front().expires_at <= api::now_epoch()) return false;
     try {
         out = db.template get<User>(sessions.front().user_id);
     } catch (...) {
         return false;
     }
     return !out.username.empty();
+}
+
+// Creates a session for `user_id` and returns the plaintext token to hand to
+// the client. Only the hash of the token is persisted.
+template <class Storage>
+std::string issue_session(Storage& db, int user_id) {
+    std::string token = api::random_token("tok_");
+    db.template replace(Session{hash_session_token(token), user_id,
+                                api::now_epoch() + SESSION_TTL_SECONDS});
+    return token;
 }
 
 template <class Storage>
@@ -180,18 +202,18 @@ void handle_register(Storage& db, int sock, const json& payload,
         return;
     }
 
-    User user{-1, username, hash_password(password), role_id, email, api::now_string()};
+    std::string salt = api::random_salt();
+    User user{-1, username, hash_password(password, salt), salt, role_id, email, api::now_string()};
     int user_id = db.insert(user);
 
     // LGPD: record the consent given at registration.
     db.insert(Consent{-1, user_id, "terms_privacy", api::now_string(), client_ip, user_agent});
 
-    std::string token = api::random_token("tok_");
-    db.replace(Session{token, user_id});
+    std::string token = issue_session(db, user_id);
 
     api::send_json(sock, "201 Created",
                    json{{"token", token},
-                        {"user", user_json(User{user_id, username, "", role_id, email, user.created_at}, false)}});
+                        {"user", user_json(User{user_id, username, "", "", role_id, email, user.created_at}, false)}});
 }
 
 template <class Storage>
@@ -200,30 +222,50 @@ void handle_login(Storage& db, int sock, const json& payload) {
     std::string password = payload.value("password", "");
 
     User user{};
-    if (!find_user_by_login(db, login, user) || !verify_password(password, user.password_hash)) {
+    if (!find_user_by_login(db, login, user)) {
+        // Do the same hashing work as a real verify so a missing account is not
+        // distinguishable from a wrong password by timing, and reply uniformly.
+        verify_password(password, dummy_password_hash());
         api::error(sock, 401, "invalid credentials");
         return;
     }
-    std::string token = api::random_token("tok_");
-    db.replace(Session{token, user.id});
+    if (!verify_password(password, user.password_hash)) {
+        api::error(sock, 401, "invalid credentials");
+        return;
+    }
+
+    // Transparently upgrade accounts still on the legacy shared salt: we now
+    // have the plaintext password, so re-hash it with a fresh per-account salt.
+    if (user.password_salt.empty()) {
+        std::string salt = api::random_salt();
+        user.password_hash = hash_password(password, salt);
+        user.password_salt = salt;
+        db.update(user);
+    }
+
+    std::string token = issue_session(db, user.id);
     api::ok_json(sock, json{{"token", token},
                             {"user", user_json(user, user_is_admin(db, user))}});
 }
 
 template <class Storage>
 void handle_logout(Storage& db, int sock, const std::string& token) {
-    if (!token.empty()) db.template remove_all<Session>(sqlite_orm::where(sqlite_orm::c(&Session::token) == token));
+    if (!token.empty()) {
+        db.template remove_all<Session>(
+            sqlite_orm::where(sqlite_orm::c(&Session::token_hash) == hash_session_token(token)));
+    }
     api::ok_json(sock, json{{"message", "logged out"}});
 }
 
 template <class Storage>
 void handle_password_recovery(Storage& db, int sock, const json& payload) {
     std::string login = payload.value("username", payload.value("email", ""));
+    const char* generic = "if the account exists, a recovery link was issued";
 
     User user{};
     if (!find_user_by_login(db, login, user)) {
-        // Do not reveal whether the account exists.
-        api::ok_json(sock, json{{"message", "if the account exists, a recovery link was issued"}});
+        // Uniform reply: never reveal whether the account exists.
+        api::ok_json(sock, json{{"message", generic}});
         return;
     }
 
@@ -231,11 +273,17 @@ void handle_password_recovery(Storage& db, int sock, const json& payload) {
     db.insert(PasswordReset{-1, user.id, token, api::now_epoch() + RESET_TOKEN_TTL_SECONDS, 0,
                             api::now_string()});
 
-    // NOTE: no mailer is configured in this environment, so the token is
-    // returned directly. Wire this to an email provider in production.
-    api::ok_json(sock, json{{"message", "recovery token issued"},
-                            {"token", token},
-                            {"reset_path", "/admin/index.html#/reset/" + token}});
+    // Out-of-band delivery: no mailer is configured, so log the token for the
+    // operator instead of returning it. Returning it in the response is only
+    // permitted when development mode is explicitly enabled.
+    std::cerr << "[password-reset] user=" << user.username << " token=" << token << std::endl;
+
+    json response = {{"message", generic}};
+    if (api::dev_mode()) {
+        response["token"] = token;
+        response["reset_path"] = "/admin/index.html#/reset/" + token;
+    }
+    api::ok_json(sock, response);
 }
 
 template <class Storage>
@@ -264,7 +312,9 @@ void handle_password_reset(Storage& db, int sock, const json& payload) {
         api::error(sock, 400, "invalid recovery token");
         return;
     }
-    user.password_hash = hash_password(password);
+    std::string new_salt = api::random_salt();
+    user.password_hash = hash_password(password, new_salt);
+    user.password_salt = new_salt;
     db.update(user);
 
     reset.used = 1;
@@ -289,7 +339,9 @@ void handle_password_change(Storage& db, int sock, const User& user, const json&
         return;
     }
     User updated = user;
-    updated.password_hash = hash_password(next);
+    std::string new_salt = api::random_salt();
+    updated.password_hash = hash_password(next, new_salt);
+    updated.password_salt = new_salt;
     db.update(updated);
     api::ok_json(sock, json{{"message", "password updated"}});
 }
@@ -651,19 +703,41 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         }
     }
 
+    // Abuse protection for the unauthenticated endpoints (Tasks 5.1/5.2). The
+    // limit is per client IP and per operation, and per worker process.
+    auto limited = [&](const std::string& operation) {
+        return !api::rate_limit_allow(client_ip + ":" + operation);
+    };
+
     if (path == "/api/register" && method == "POST") {
+        if (limited("register")) {
+            api::error(sock, 429, "too many registration attempts, try again later");
+            return true;
+        }
         handle_register(db, sock, payload, client_ip, user_agent);
         return true;
     }
     if (path == "/api/login" && method == "POST") {
+        if (limited("login")) {
+            api::error(sock, 429, "too many login attempts, try again later");
+            return true;
+        }
         handle_login(db, sock, payload);
         return true;
     }
     if (path == "/api/password/recovery" && method == "POST") {
+        if (limited("recovery")) {
+            api::error(sock, 429, "too many recovery attempts, try again later");
+            return true;
+        }
         handle_password_recovery(db, sock, payload);
         return true;
     }
     if (path == "/api/password/reset" && method == "POST") {
+        if (limited("reset")) {
+            api::error(sock, 429, "too many reset attempts, try again later");
+            return true;
+        }
         handle_password_reset(db, sock, payload);
         return true;
     }
@@ -748,11 +822,14 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     return true;
 }
 
-// Removes expired, single-use password-reset tokens (LGPD retention rule).
+// Removes expired, single-use password-reset tokens and expired sessions
+// (LGPD retention rule and session hygiene).
 template <class Storage>
 void run_retention(Storage& db) {
     db.template remove_all<PasswordReset>(
         sqlite_orm::where(sqlite_orm::c(&PasswordReset::expires_at) < api::now_epoch()));
+    db.template remove_all<Session>(
+        sqlite_orm::where(sqlite_orm::c(&Session::expires_at) <= api::now_epoch()));
 }
 
 } // namespace routes

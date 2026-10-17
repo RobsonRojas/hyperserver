@@ -11,6 +11,7 @@ Run from the repository root after building edge-host:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -19,6 +20,8 @@ import json
 import os
 import shutil
 import signal
+import socket
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -53,6 +56,55 @@ def build_tar(entries) -> bytes:
     return buf.getvalue()
 
 
+@contextlib.contextmanager
+def extra_server(env_overrides, port):
+    """Run a second edge_host on its own port and throwaway workdir.
+
+    Used by tests that need a differently configured instance (production mode,
+    or a low rate limit) without disturbing the shared test server.
+    """
+    workdir = tempfile.mkdtemp(prefix="superserver-extra-")
+    env = dict(os.environ)
+    env["EDGE_PORT"] = str(port)
+    env.pop("EDGE_DEV_MODE", None)  # production by default
+    env.update(env_overrides)
+    proc = subprocess.Popen(
+        [BINARY],
+        cwd=workdir,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        preexec_fn=os.setsid,
+    )
+    try:
+        deadline = time.time() + 10
+        started = False
+        while time.time() < deadline:
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                conn.request("GET", "/api/me")
+                conn.getresponse().read()
+                conn.close()
+                started = True
+                break
+            except OSError:
+                time.sleep(0.2)
+        if not started:
+            raise RuntimeError("extra edge_host did not start in time")
+        yield port
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 class PlatformCase(unittest.TestCase):
     server: subprocess.Popen | None = None
     workdir: str = ""
@@ -71,6 +123,11 @@ class PlatformCase(unittest.TestCase):
         env["EDGE_PUBLIC_HOST"] = "edge.example.test"
         # Signed deploy webhook: the tests sign with this shared secret.
         env["DEPLOY_SECRET"] = DEPLOY_SECRET
+        # Development mode returns the reset token in the response (test_05);
+        # production behaviour is covered by a separate instance in test_27.
+        env["EDGE_DEV_MODE"] = "1"
+        # Keep the stalled-request test (test_30) quick.
+        env["EDGE_READ_TIMEOUT_SECONDS"] = "2"
         cls.server = subprocess.Popen(
             [BINARY],
             cwd=cls.workdir,
@@ -108,8 +165,8 @@ class PlatformCase(unittest.TestCase):
         shutil.rmtree(cls.workdir, ignore_errors=True)
 
     # ---------------------------------------------------------------- utils
-    def request(self, method, path, body=None, token=None, headers=None):
-        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=15)
+    def request(self, method, path, body=None, token=None, headers=None, port=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port or PORT, timeout=15)
         hdrs = dict(headers or {})
         if token:
             hdrs["Authorization"] = "Bearer " + token
@@ -562,6 +619,135 @@ class PlatformCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("keep-me", page)
         self.assertNotIn("evil", page)
+
+
+    # --------------------------------------------------- hardening
+    def test_25_path_traversal_rejected(self):
+        # Traversal out of the admin root must 404 and never leak source.
+        status, body = self.request("GET", "/admin/../edge-host/src/auth.h")
+        self.assertEqual(status, 404)
+        self.assertNotIn("hash_password", str(body))
+        status, _ = self.request("GET", "/admin/../../../../etc/passwd")
+        self.assertEqual(status, 404)
+
+        # Traversal out of a site output root.
+        status, _ = self.request("GET", "/site/foo.example.com/../../../../etc/passwd")
+        self.assertEqual(status, 404)
+
+        # Traversal through the Host-based route.
+        status, _ = self.request("GET", "/../../../../etc/passwd", headers={"Host": "foo.example.com"})
+        self.assertEqual(status, 404)
+
+        # A legitimate admin asset is still served.
+        status, page = self.request("GET", "/admin/index.html")
+        self.assertEqual(status, 200)
+
+    def _user_password_rows(self, usernames):
+        path = os.path.join(self.workdir, "hosting_admin.sqlite")
+        conn = sqlite3.connect(path, timeout=10)
+        try:
+            placeholders = ",".join("?" for _ in usernames)
+            rows = conn.execute(
+                f"SELECT username, password_hash, password_salt FROM users WHERE username IN ({placeholders})",
+                tuple(usernames),
+            ).fetchall()
+        finally:
+            conn.close()
+        return {r[0]: (r[1], r[2]) for r in rows}
+
+    def test_26_identical_passwords_have_distinct_hashes(self):
+        shared = "samepassword1"
+        u1, _, _, _ = self.register(password=shared)
+        u2, _, _, _ = self.register(password=shared)
+
+        rows = self._user_password_rows([u1, u2])
+        h1, s1 = rows[u1]
+        h2, s2 = rows[u2]
+        self.assertTrue(h1 and h2, "both accounts store a hash")
+        self.assertTrue(s1 and s2, "both accounts store a per-account salt")
+        self.assertNotEqual(s1, s2, "salts must differ")
+        self.assertNotEqual(h1, h2, "stored hashes must differ")
+
+    def test_27_recovery_token_only_in_dev_mode(self):
+        # Development mode (the shared test server): the token is returned.
+        username, _, _, _ = self.register()
+        status, data = self.request("POST", "/api/password/recovery", {"username": username})
+        self.assertEqual(status, 200)
+        self.assertIn("token", data)
+
+        # Production mode: the token is withheld and the reply is uniform for
+        # existing and missing accounts alike.
+        with extra_server({}, PORT + 1) as port:
+            status, data = self.request(
+                "POST",
+                "/api/register",
+                {"username": "recoverme", "password": "supersecret1",
+                 "email": "recoverme@example.com", "consent": True},
+                port=port,
+            )
+            self.assertEqual(status, 201, data)
+
+            status, existing = self.request(
+                "POST", "/api/password/recovery", {"username": "recoverme"}, port=port
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn("token", existing)
+
+            status, missing = self.request(
+                "POST", "/api/password/recovery", {"username": "does-not-exist"}, port=port
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(existing, missing, "replies must not reveal existence")
+
+    def test_28_login_attempts_rate_limited(self):
+        with extra_server(
+            {"EDGE_RATE_LIMIT_MAX": "3", "EDGE_RATE_LIMIT_WINDOW_SECONDS": "60"}, PORT + 2
+        ) as port:
+            statuses = [
+                self.request(
+                    "POST", "/api/login",
+                    {"username": f"nobody{i}", "password": "wrongpass1"},
+                    port=port,
+                )[0]
+                for i in range(40)
+            ]
+        self.assertIn(401, statuses, "the first attempts are ordinary failures")
+        self.assertIn(429, statuses, "the window must eventually throttle")
+
+    def test_29_expired_session_rejected(self):
+        username, password, _, token = self.register()
+        status, _ = self.request("GET", "/api/me", token=token)
+        self.assertEqual(status, 200)
+
+        # Expire the session directly in the throwaway database.
+        conn = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"), timeout=10)
+        try:
+            conn.execute("UPDATE sessions SET expires_at = 0")
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, _ = self.request("GET", "/api/me", token=token)
+        self.assertEqual(status, 401)
+
+    def test_30_bounded_request_intake(self):
+        # A body larger than the maximum is rejected without being read.
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        s.sendall(
+            b"POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Length: 999999999\r\n\r\n"
+        )
+        data = s.recv(4096).decode("latin1", "replace")
+        s.close()
+        self.assertIn("413", data)
+
+        # A request that stalls before completing its body times out.
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        s.sendall(
+            b"POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\npartial"
+        )
+        data = s.recv(4096).decode("latin1", "replace")
+        s.close()
+        self.assertIn("408", data)
 
 
 if __name__ == "__main__":

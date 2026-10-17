@@ -38,7 +38,9 @@ std::string content_type_for(const std::string& filepath) {
 }
 
 void serve_static_file(int client_fd, const std::string& filepath) {
-    int file_fd = open(filepath.c_str(), O_RDONLY);
+    // An empty path means the request was rejected by path confinement; return
+    // 404 with no body so we never disclose whether the target file exists.
+    int file_fd = filepath.empty() ? -1 : open(filepath.c_str(), O_RDONLY);
     if (file_fd < 0) {
         const char *not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
         send(client_fd, not_found, strlen(not_found), 0);
@@ -83,6 +85,7 @@ inline auto init_db() {
                                    make_column("id", &User::id, primary_key().autoincrement()),
                                    make_column("username", &User::username),
                                    make_column("password_hash", &User::password_hash),
+                                   make_column("password_salt", &User::password_salt),
                                    make_column("role_id", &User::role_id),
                                    make_column("email", &User::email),
                                    make_column("created_at", &User::created_at)),
@@ -93,8 +96,11 @@ inline auto init_db() {
                                    make_column("user_id", &Application::user_id),
                                    make_column("created_at", &Application::created_at)),
                         make_table("sessions",
-                                   make_column("token", &Session::token, primary_key()),
-                                   make_column("user_id", &Session::user_id)),
+                                   // The physical column keeps its original name
+                                   // ("token") but now stores a hash of the token.
+                                   make_column("token", &Session::token_hash, primary_key()),
+                                   make_column("user_id", &Session::user_id),
+                                   make_column("expires_at", &Session::expires_at)),
                         make_table("password_resets",
                                    make_column("id", &PasswordReset::id, primary_key().autoincrement()),
                                    make_column("user_id", &PasswordReset::user_id),
@@ -156,20 +162,36 @@ void worker_process(int server_fd) {
             continue;
         }
         
+        // Bound how long a client may take to send a request (Task 7.2): a
+        // stalled peer makes read() return EAGAIN/EWOULDBLOCK instead of
+        // blocking a worker forever.
+        struct timeval recv_timeout;
+        recv_timeout.tv_sec = api::read_timeout_seconds();
+        recv_timeout.tv_usec = 0;
+        setsockopt(new_socket, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout));
+
         // Read the complete HTTP request. A single read() is not enough: the
         // client (and the network) may deliver the headers and the body in
         // separate segments, which used to leave the body empty for POSTs.
+        // Both the header block and the body are size-bounded (Task 7.1).
         char buffer[4096];
         std::string request;
         bool headers_complete = false;
         bool have_content_length = false;
+        bool too_large = false;
         size_t header_end = std::string::npos;
         size_t header_delim = 4; // "\r\n\r\n"
         size_t content_length = 0;
+        const size_t max_header = api::max_header_bytes();
+        const size_t max_body = api::max_body_bytes();
 
         while (true) {
             ssize_t n = read(new_socket, buffer, sizeof(buffer));
-            if (n <= 0) break;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break; // timeout (EAGAIN/EWOULDBLOCK) or error: handled below
+            }
+            if (n == 0) break; // peer closed before the request was complete
             request.append(buffer, static_cast<size_t>(n));
 
             if (!headers_complete) {
@@ -191,14 +213,49 @@ void worker_process(int server_fd) {
                         content_length = static_cast<size_t>(strtoul(val.c_str(), nullptr, 10));
                         have_content_length = true;
                     }
+                } else if (request.size() > max_header) {
+                    too_large = true;
+                    break;
                 }
             }
 
             if (headers_complete) {
-                size_t body_have = request.size() - (header_end + header_delim);
+                if (have_content_length && content_length > max_body) {
+                    too_large = true;
+                    break;
+                }
+                size_t body_have = request.size() >= (header_end + header_delim)
+                                       ? request.size() - (header_end + header_delim)
+                                       : 0;
                 if (!have_content_length || body_have >= content_length) break;
+                if (body_have > max_body) {
+                    too_large = true;
+                    break;
+                }
             }
-            if (request.size() > (1u << 20)) break; // 1 MiB safety cap
+        }
+
+        if (too_large) {
+            api::error(new_socket, 413, "request too large");
+            close(new_socket);
+            continue;
+        }
+
+        // A request that never completed (headers or body) is either a stalled
+        // client or one that hung up early: respond 408 and close (Task 7.2).
+        bool incomplete = false;
+        if (!headers_complete) {
+            incomplete = true;
+        } else if (have_content_length) {
+            size_t body_have = request.size() >= (header_end + header_delim)
+                                   ? request.size() - (header_end + header_delim)
+                                   : 0;
+            if (body_have < content_length) incomplete = true;
+        }
+        if (incomplete) {
+            api::error(new_socket, 408, "request timeout");
+            close(new_socket);
+            continue;
         }
 
         if (!request.empty()) {
@@ -254,14 +311,13 @@ void worker_process(int server_fd) {
                 deploy::handle_deploy(new_socket, request, body, output_root);
             } else if (path.find("/api/applications") == 0) {
                 auto db = init_db();
-                auto sessions = db.get_all<Session>(sqlite_orm::where(sqlite_orm::c(&Session::token) == auth_token));
-                if (sessions.empty()) {
+                User app_user{};
+                if (!routes::auth_user(db, auth_token, app_user)) {
                     std::string res = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
                     send(new_socket, res.c_str(), res.length(), 0);
                 } else {
-                    int user_id = sessions.front().user_id;
-                    auto user = db.get<User>(user_id);
-                    auto role = db.get<Role>(user.role_id);
+                    int user_id = app_user.id;
+                    auto role = db.get<Role>(app_user.role_id);
                     bool is_admin = (role.name == "admin");
 
                     if (method == "GET") {
@@ -323,12 +379,13 @@ void worker_process(int server_fd) {
                     const char* not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
                     send(new_socket, not_found, strlen(not_found), 0);
                 } else {
-                    serve_static_file(new_socket, engine_dir + "/output/" + domain + sub);
+                    std::string resolved = api::safe_join(engine_dir + "/output", domain + sub);
+                    serve_static_file(new_socket, resolved);
                 }
             } else if (path.find("/admin") == 0) {
                 if (path == "/admin") path = "/admin/index.html";
                 std::string rel_path = path.substr(6); // remove /admin
-                serve_static_file(new_socket, admin_dir + rel_path);
+                serve_static_file(new_socket, api::safe_join(admin_dir, rel_path));
             } else {
                 std::string host;
                 size_t host_pos = request.find("Host: ");
@@ -361,10 +418,12 @@ void worker_process(int server_fd) {
                 }
 
                 std::string base_dir = engine_dir.empty()
-                    ? std::string("/tmp/superserver_deploy/current/ai-landing-engine/output/")
-                    : engine_dir + "/output/";
-                std::string asset_path = base_dir + serve_domain + path;
-                serve_static_file(new_socket, asset_path);
+                    ? std::string("/tmp/superserver_deploy/current/ai-landing-engine/output")
+                    : engine_dir + "/output";
+                std::string resolved = serve_domain.empty()
+                    ? std::string("")
+                    : api::safe_join(base_dir, serve_domain + path);
+                serve_static_file(new_socket, resolved);
             }
         }
         
@@ -409,7 +468,9 @@ int main() {
         auto users = db.get_all<User>(sqlite_orm::where(sqlite_orm::c(&User::username) == std::string(admin_user)));
         if (users.empty()) {
             std::cout << "Seeding super user: " << admin_user << std::endl;
-            User u{-1, admin_user, hash_password(admin_pass), admin_role_id, "", api::now_string()};
+            std::string admin_salt = api::random_salt();
+            User u{-1, admin_user, hash_password(admin_pass, admin_salt), admin_salt, admin_role_id, "",
+                   api::now_string()};
             db.insert(u);
         } else {
             // Optional: update password if it changed?
