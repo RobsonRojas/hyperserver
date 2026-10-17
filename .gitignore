@@ -8,3 +8,5 @@ edge-host/Makefile
 edge-host/*.a
 *.sqlite
 .env
+__pycache__/
+*.pyc
