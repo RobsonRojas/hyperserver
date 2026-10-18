@@ -236,7 +236,7 @@ void handle_login(Storage& db, int sock, const json& payload) {
 
     // Transparently upgrade accounts still on the legacy shared salt: we now
     // have the plaintext password, so re-hash it with a fresh per-account salt.
-    if (user.password_salt.empty()) {
+    if (!user.password_salt.has_value()) {
         std::string salt = api::random_salt();
         user.password_hash = hash_password(password, salt);
         user.password_salt = salt;

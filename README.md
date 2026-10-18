@@ -5,7 +5,7 @@ Projeto de hospedagem multi-tenant com um Micro-Host Edge (C++) e um AI Landing 
 ## Componentes
 
 - **edge-host**: Servidor HTTP multi-tenant otimizado para alta densidade. Implementa roteamento por SNI, entrega de arquivos estáticos e endpoints de administração.
-- **ai-landing-engine**: Motor de geração de sites via IA. Fornece templates prontos (landing-page, imobiliária, salão), renderização server-side com geração de páginas estáticas (incluindo páginas por item de catálogo) e um agente de customização que edita o código/dados embutidos e re-renderiza.
+- **ai-landing-engine**: Motor de geração de sites via IA. Fornece templates prontos (landing-page, imobiliária, salão), renderização server-side com geração de páginas estáticas (incluindo páginas por item de catálogo) e um agente de customização com interpretação real por LLM (Claude Haiku 4.5, fallback determinístico por regex). Veja [ai-landing-engine/LLM_SETUP.md](ai-landing-engine/LLM_SETUP.md) para configurar, integrar e testar a IA.
 
 ## Requisitos
 
@@ -131,3 +131,4 @@ Também há scripts auxiliares na raiz para cenários de integração com múlti
 - Os sites gerados são **HTML estático** com dados embutidos inline. Não há lógica server-side no edge em tempo de requisição; a renderização acontece na geração (no engine).
 - Cada item de catálogo tem **URL própria** (`/imovel/<id>`).
 - O agente faz **re-render seletivo**: páginas afetadas são re-renderizadas; edições free-form preservam conteúdo não relacionado.
+- O customizador é **determinístico primeiro**: instruções simples são resolvidas por regex (custo zero); instruções fora do alcance do regex são interpretadas por um LLM com catálogo fechado de ferramentas (sem chave ou com `LLM_ENABLED=false`, o comportamento é 100% o determinístico). Ver [ai-landing-engine/LLM_SETUP.md](ai-landing-engine/LLM_SETUP.md).

@@ -10,6 +10,12 @@ allows free-form edits to markup, styles and scripts for requests beyond the
 data model. After each change it validates the embedded data and rolls back on
 failure, then reports the files it modified.
 
+Instructions the deterministic interpreter cannot understand are resolved by
+``llm_adapter`` (an LLM with a closed tool catalog, see
+ESPECIFICACAO_LLM_CUSTOMIZADOR.md) and executed through the same mutation
+pipeline; when the LLM is disabled, unconfigured or unavailable the agent
+behaves exactly as before.
+
 See openspec/changes/add-site-templates-ai-agent (capability: ai-site-customizer).
 """
 
@@ -27,6 +33,7 @@ if ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 
 import site_render  # noqa: E402
+import llm_adapter  # noqa: E402
 
 
 class CustomizationError(Exception):
@@ -208,12 +215,44 @@ def set_item_field(site_dir: str, item_id: str, field: str, value: str) -> dict:
     return update_item(site_dir, item_id, {field: value})
 
 
+def _sanitize_href(href: str) -> str:
+    href = (href or "").strip()
+    if href.startswith("/") and not href.startswith("//"):
+        return href
+    if re.match(r"^https?://", href, re.IGNORECASE):
+        return href
+    raise CustomizationError(f"invalid menu href: {href!r}")
+
+
+def add_menu_entry(site_dir: str, label: str, href: str) -> dict:
+    label = (label or "").strip()
+    if not label:
+        raise CustomizationError("menu entry label is empty")
+    safe_href = _sanitize_href(href)
+
+    def mut(data):
+        data["site"].setdefault("menu", []).append({"label": label, "href": safe_href})
+
+    return _apply_structured(site_dir, mut, f"entrada '{label}' adicionada ao menu")
+
+
+def remove_menu_entry(site_dir: str, href: str) -> dict:
+    def mut(data):
+        menu = data["site"].get("menu") or []
+        kept = [entry for entry in menu if entry.get("href") != href]
+        if len(kept) == len(menu):
+            raise CustomizationError(f"menu entry not found: {href!r}")
+        data["site"]["menu"] = kept
+
+    return _apply_structured(site_dir, mut, f"entrada do menu {href} removida")
+
+
 # --------------------------------------------------------------------------- #
 # Free-form edits (beyond the data model)
 # --------------------------------------------------------------------------- #
 def edit_file(site_dir: str, relpath: str, content: str) -> dict:
     """Overwrite a site file directly (free-form customization)."""
-    path = os.path.join(site_dir, relpath.lstrip("/"))
+    path = _safe_path(site_dir, relpath)
     if not os.path.isfile(path):
         raise CustomizationError(f"file not found: {relpath}")
     with open(path, "w", encoding="utf-8") as fh:
@@ -221,9 +260,18 @@ def edit_file(site_dir: str, relpath: str, content: str) -> dict:
     return {"files": [relpath], "summary": f"arquivo {relpath} editado"}
 
 
+def _safe_path(site_dir: str, relpath: str) -> str:
+    """Resolve relpath inside site_dir, rejecting traversal out of the site."""
+    root = os.path.realpath(site_dir)
+    path = os.path.realpath(os.path.join(root, relpath.lstrip("/")))
+    if path != root and not path.startswith(root + os.sep):
+        raise CustomizationError(f"path escapes site directory: {relpath!r}")
+    return path
+
+
 def replace_in_file(site_dir: str, relpath: str, old: str, new: str, count: int = 1) -> dict:
     """Apply a targeted replacement inside a site file, preserving the rest."""
-    path = os.path.join(site_dir, relpath.lstrip("/"))
+    path = _safe_path(site_dir, relpath)
     if not os.path.isfile(path):
         raise CustomizationError(f"file not found: {relpath}")
     with open(path, encoding="utf-8") as fh:
@@ -273,13 +321,9 @@ def _extract_after(text: str, markers: list[str]) -> str | None:
     return None
 
 
-def apply_instruction(site_dir: str, instruction: str) -> dict:
-    """Interpret a natural-language instruction and apply it to the site."""
-    text = (instruction or "").strip()
+def _apply_deterministic(site_dir: str, text: str) -> dict:
+    """Original regex/keyword interpreter (unchanged behavior)."""
     low = text.lower()
-    if not text:
-        raise CustomizationError("empty instruction")
-
     mentions_header = any(k in low for k in ("cabeçalho", "cabecalho", "header"))
 
     if mentions_header and ("cor" in low or "color" in low):
@@ -301,7 +345,82 @@ def apply_instruction(site_dir: str, instruction: str) -> dict:
             f"could not determine field/value for item {item_id!r}"
         )
 
-    raise CustomizationError(f"instruction not understood: {instruction!r}")
+    raise CustomizationError(f"instruction not understood: {text!r}")
+
+
+# --------------------------------------------------------------------------- #
+# LLM-backed interpretation (closed tool catalog; see llm_adapter.py)
+# --------------------------------------------------------------------------- #
+def _execute_tool(site_dir: str, tool: str, args: dict) -> dict:
+    """Execute a validated tool call through the existing mutation pipeline.
+
+    Arguments coming from the LLM receive exactly the same validation as
+    user-provided arguments (normalize_color, item existence, literal-match
+    replacement, href sanitizing, path confinement).
+    """
+    if tool == "change_header_color":
+        return change_header_color(site_dir, args["color"])
+    if tool == "change_header_text":
+        return change_header_text(site_dir, args["text"])
+    if tool == "set_text":
+        return change_text(site_dir, args["key"], args["value"])
+    if tool == "update_item":
+        return update_item(site_dir, args["item_id"], args["fields"])
+    if tool == "add_menu_entry":
+        return add_menu_entry(site_dir, args["label"], args["href"])
+    if tool == "remove_menu_entry":
+        return remove_menu_entry(site_dir, args["href"])
+    if tool == "replace_in_file":
+        return replace_in_file(site_dir, args["relpath"], args["old"], args["new"])
+    raise CustomizationError(f"tool not executable by agent: {tool!r}")
+
+
+def _apply_llm(site_dir: str, text: str) -> dict:
+    inventory = llm_adapter.build_inventory(site_dir)
+    result = llm_adapter.interpret(text, inventory, site_dir=site_dir)
+    tool = result["tool"]
+    args = result["args"]
+    if tool == "noop":
+        reason = (args.get("reason") or "").strip()
+        raise CustomizationError(
+            f"não entendi a instrução: {reason or 'instrução ambígua ou fora de escopo'}"
+        )
+    applied = _execute_tool(site_dir, tool, args)
+    return {
+        **applied,
+        "summary": f"{applied.get('summary', '')} (interpretado por IA)",
+    }
+
+
+def apply_instruction(site_dir: str, instruction: str) -> dict:
+    """Interpret a natural-language instruction and apply it to the site.
+
+    Deterministic interpreter first (no cost, no latency); the LLM is only
+    consulted when the deterministic interpreter cannot understand the
+    instruction, and only when enabled and configured. Any LLM failure
+    degrades to the pre-LLM error behavior.
+    """
+    text = (instruction or "").strip()
+    if not text:
+        raise CustomizationError("empty instruction")
+
+    try:
+        return _apply_deterministic(site_dir, text)
+    except CustomizationError as deterministic_error:
+        if not llm_adapter.is_enabled():
+            # Kill switch: never even build the inventory.
+            raise deterministic_error
+        try:
+            return _apply_llm(site_dir, text)
+        except llm_adapter.LLMUnavailable:
+            # Disabled, unconfigured, over budget or provider down: behave
+            # exactly like the pre-LLM agent.
+            raise deterministic_error
+        except llm_adapter.LLMInterpretError as exc:
+            # Schema reject: nothing was applied; keep the error contract.
+            raise CustomizationError(
+                f"instruction not understood: {instruction!r}"
+            ) from exc
 
 
 # Alias: the customization entry point.
