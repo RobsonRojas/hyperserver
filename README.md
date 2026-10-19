@@ -4,7 +4,7 @@ Projeto de hospedagem multi-tenant com um Micro-Host Edge (C++) e um AI Landing 
 
 ## Componentes
 
-- **edge-host**: Servidor HTTP multi-tenant otimizado para alta densidade. Implementa roteamento por SNI, entrega de arquivos estáticos e endpoints de administração.
+- **edge-host**: Servidor HTTP multi-tenant otimizado para alta densidade. Implementa roteamento por SNI, entrega de arquivos estáticos, endpoints de administração e integração com terminador TLS (Caddy) na frente em produção.
 - **ai-landing-engine**: Motor de geração de sites via IA. Fornece templates prontos (landing-page, imobiliária, salão), renderização server-side com geração de páginas estáticas (incluindo páginas por item de catálogo) e um agente de customização com interpretação real por LLM (Claude Haiku 4.5, fallback determinístico por regex). Veja [ai-landing-engine/LLM_SETUP.md](ai-landing-engine/LLM_SETUP.md) para configurar, integrar e testar a IA.
 
 ## Requisitos
@@ -126,9 +126,17 @@ python3 -m unittest discover -s tests -v
 
 Também há scripts auxiliares na raiz para cenários de integração com múltiplos domínios (`create_test_pages.sh`, `test_integration.sh`, `test_e2e.sh`).
 
+## Operação
+
+- **CI/CD**: [ci.yml](.github/workflows/ci.yml) compila o `edge-host` (Release) e roda toda a suíte em push/PR; [release.yml](.github/workflows/release.yml) publica artefatos versionados por tag (`v*`) com checksum. Detalhes em [ops/TLS.md](ops/TLS.md).
+- **TLS (HTTPS)**: Caddy como terminador nativo (sem Docker), com ACME automático e HTTP→HTTPS. Ver [ops/TLS.md](ops/TLS.md). Configure `EDGE_BIND=127.0.0.1` atrás do proxy e exponha Caddy em 80/443.
+- **Logs de acesso/observabilidade**: configure `ACCESS_LOG_PATH` no `.env` para registrar cada requisição como uma linha JSON (`ts`, `method`, `path`, `status`, `bytes`, `latency_ms`, `host` — sem tokens/credenciais). `/healthz` (liveness) e `/metrics` (JSON: uptime, total de requests, contadores por classe e liveness dos workers) são internos e ficam fora do Caddyfile. Rotação sem perda via [ops/logrotate-superserver](ops/logrotate-superserver): o log é aberto por escrita, então não precisa de sinal/reload.
+- **Backup**: [ops/backup-sqlite.sh](ops/backup-sqlite.sh) com retenção por `BACKUP_KEEP`; timers systemd [ops/superserver-backup.*](ops/) (diário) e verificação semanal via `superserver-backup-verify.*`.
+- **E-mail transacional**: [ai-landing-engine/mailer.py](ai-landing-engine/mailer.py) via SMTP (`SMTP_*` no `.env`); recuperar senha usa e-mail em produção e mantém ack uniforme. Veja [ops/EMAIL.md](ops/EMAIL.md). Em dev, `EDGE_DEV_MODE=1` retorna o token na resposta.
+
 ## Notas
 
 - Os sites gerados são **HTML estático** com dados embutidos inline. Não há lógica server-side no edge em tempo de requisição; a renderização acontece na geração (no engine).
 - Cada item de catálogo tem **URL própria** (`/imovel/<id>`).
-- O agente faz **re-render seletivo**: páginas afetadas são re-renderizadas; edições free-form preservam conteúdo não relacionado.
+- O agente faz **re-render seletivo**: páginas afetadas são re-renderizadas; edições free-form preservam conteúdo não relacionada.
 - O customizador é **determinístico primeiro**: instruções simples são resolvidas por regex (custo zero); instruções fora do alcance do regex são interpretadas por um LLM com catálogo fechado de ferramentas (sem chave ou com `LLM_ENABLED=false`, o comportamento é 100% o determinístico). Ver [ai-landing-engine/LLM_SETUP.md](ai-landing-engine/LLM_SETUP.md).

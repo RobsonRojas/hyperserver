@@ -1,0 +1,10 @@
+[Unit]
+Description=Superserver SQLite backup
+After=network.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/superserver-backup
+WorkingDirectory=/var/lib/superserver
+ExecStart=/usr/local/sbin/backup-sqlite.sh
+OnFailure=journalctl -xe

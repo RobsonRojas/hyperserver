@@ -1,0 +1,14 @@
+# Rotate the edge-host access log.
+#
+# The access log is opened per write (single O_APPEND write, then close), so
+# rotation needs no reopen signal and no `copytruncate`: after logrotate
+# renames the file, the very next request recreates it by path. This keeps
+# every record intact and avoids bouncing the worker processes.
+/var/log/superserver/*.jsonl {
+    daily
+    missingok
+    rotate 14
+    compress
+    delaycompress
+    notifempty
+}

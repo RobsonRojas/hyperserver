@@ -273,16 +273,39 @@ void handle_password_recovery(Storage& db, int sock, const json& payload) {
     db.insert(PasswordReset{-1, user.id, token, api::now_epoch() + RESET_TOKEN_TTL_SECONDS, 0,
                             api::now_string()});
 
-    // Out-of-band delivery: no mailer is configured, so log the token for the
-    // operator instead of returning it. Returning it in the response is only
-    // permitted when development mode is explicitly enabled.
-    std::cerr << "[password-reset] user=" << user.username << " token=" << token << std::endl;
-
     json response = {{"message", generic}};
+    const std::string reset_path = "/admin/index.html#/reset/" + token;
+
     if (api::dev_mode()) {
         response["token"] = token;
-        response["reset_path"] = "/admin/index.html#/reset/" + token;
+        response["reset_path"] = reset_path;
+    } else {
+        // Try to send recovery email via SMTP if the account has an email address.
+        // Never leak the token in logs or response. Failures are logged generically.
+        if (!user.email.empty()) {
+            std::string engine = api::engine_dir();
+            if (!engine.empty()) {
+                std::string mailer = engine + "/mailer.py";
+                std::string body = "Use o link abaixo para redefinir sua senha (válido por 1 hora):\n"
+                                   + reset_path + "\n\nSe você não solicitou esta recuperação, ignore este e-mail.";
+                std::string cmd = "timeout 10s python3 " + api::shell_quote(mailer) +
+                                  " --to " + api::shell_quote(user.email) +
+                                  " --subject " + api::shell_quote("Recuperação de senha") +
+                                  " --body " + api::shell_quote(body);
+                int rc = -1;
+                api::run_command(cmd, rc);
+                if (rc != 0) {
+                    std::cerr << "password recovery email delivery failed (code " << rc << ")" << std::endl;
+                }
+            } else {
+                std::cerr << "password recovery email delivery failed (engine dir unavailable)" << std::endl;
+            }
+        } else {
+            // No email configured on the account; cannot deliver out-of-band.
+            std::cerr << "password recovery email delivery skipped (no email for user)" << std::endl;
+        }
     }
+
     api::ok_json(sock, response);
 }
 

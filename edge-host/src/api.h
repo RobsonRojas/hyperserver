@@ -12,15 +12,19 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <limits.h>
 #include <map>
 #include <mutex>
 #include <random>
+#include <signal.h>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -32,6 +36,35 @@ namespace api {
 using json = nlohmann::json;
 
 // --------------------------------------------------------------------------- //
+// Response state (access logging)
+//
+// State of the response just sent to the current client. Workers are
+// single-threaded processes, so a plain global is safe.
+// --------------------------------------------------------------------------- //
+struct ResponseState {
+    int status = 0;
+    size_t bytes = 0;
+};
+
+inline ResponseState& last_response() {
+    static ResponseState s;
+    return s;
+}
+
+// Records the status/body size of a response sent through the raw send()
+// paths (static files, /healthz, /metrics, legacy routes). Responses sent via
+// send_raw()/send_json()/error() are recorded automatically.
+inline void record_raw_response(int status, size_t body_bytes) {
+    last_response().status = status;
+    last_response().bytes = body_bytes;
+}
+
+inline void reset_response() {
+    last_response().status = 0;
+    last_response().bytes = 0;
+}
+
+// --------------------------------------------------------------------------- //
 // HTTP responses
 // --------------------------------------------------------------------------- //
 inline void send_raw(int fd, const std::string& status, const std::string& body,
@@ -39,6 +72,7 @@ inline void send_raw(int fd, const std::string& status, const std::string& body,
     std::string res = "HTTP/1.1 " + status + "\r\nContent-Type: " + content_type +
                       "\r\nContent-Length: " + std::to_string(body.size()) +
                       "\r\nConnection: close\r\n\r\n" + body;
+    record_raw_response(status.empty() ? 0 : std::atoi(status.c_str()), body.size());
     send(fd, res.c_str(), res.length(), 0);
 }
 
@@ -211,11 +245,21 @@ inline size_t env_size(const char* name, size_t fallback) {
     return static_cast<size_t>(parsed);
 }
 
+inline std::string env_string(const char* name, const std::string& fallback) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    return std::string(v);
+}
+
 // Development mode: enables affordances that must never be on in production
 // (for example returning a password-reset token in the HTTP response).
 inline bool dev_mode() {
     const char* v = std::getenv("EDGE_DEV_MODE");
     return v && std::string(v) == "1";
+}
+
+inline std::string access_log_path() {
+    return env_string("ACCESS_LOG_PATH", "");
 }
 
 inline size_t max_header_bytes() {
@@ -408,6 +452,169 @@ inline std::string slugify(const std::string& s) {
     if (out.empty()) out = "site";
     if (out.size() > 40) out.resize(40);
     return out;
+}
+
+// --------------------------------------------------------------------------- //
+// Access logging
+//
+// Each request is logged as one JSON line: ts, method, path, status, bytes,
+// latency_ms and host. Credentials never appear: the query string is dropped
+// by the caller, the Authorization header is not part of any field, and paths
+// are length-capped. Records are appended with a single write() on an
+// O_APPEND fd, so concurrent workers cannot interleave partial lines and
+// logrotate can rename the file between requests without loss (the file is
+// opened per write; no persistent fd, no signal needed).
+// --------------------------------------------------------------------------- //
+inline std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\\' || c == '"') {
+            out += '\\';
+            out += c;
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            out += ' ';
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+inline size_t access_log_max_record() {
+    return env_size("ACCESS_LOG_MAX_RECORD_BYTES", 4096);
+}
+
+inline void log_access(const std::string& method, const std::string& path,
+                       const std::string& host, long latency_ms) {
+    std::string file = access_log_path();
+    if (file.empty()) return;
+    const ResponseState& r = last_response();
+    if (r.status == 0) return; // no response was produced; nothing to log
+
+    std::string m = method.empty() ? "-" : method;
+    std::string p = path.empty() ? "-" : path;
+    if (p.size() > 256) p = p.substr(0, 256);
+
+    std::string line = "{\"ts\":" + std::to_string(now_epoch()) +
+                       ",\"method\":\"" + json_escape(m) +
+                       "\",\"path\":\"" + json_escape(p) +
+                       "\",\"status\":" + std::to_string(r.status) +
+                       ",\"bytes\":" + std::to_string(r.bytes) +
+                       ",\"latency_ms\":" + std::to_string(latency_ms) +
+                       ",\"host\":\"" + json_escape(host) + "\"}";
+
+    size_t max_record = access_log_max_record();
+    if (line.size() + 1 > max_record) {
+        // Oversized record: keep every required field (method, path, status,
+        // bytes, latency, host), tighten the path/host, and mark truncation.
+        line = "{\"ts\":" + std::to_string(now_epoch()) +
+               ",\"method\":\"" + json_escape(m.substr(0, 16)) +
+               "\",\"path\":\"" + json_escape(p.substr(0, 64)) +
+               "\",\"status\":" + std::to_string(r.status) +
+               ",\"bytes\":" + std::to_string(r.bytes) +
+               ",\"latency_ms\":" + std::to_string(latency_ms) +
+               ",\"host\":\"" + json_escape(host.substr(0, 64)) +
+               "\",\"truncated\":true}";
+    }
+    line += "\n";
+
+    int fd = open(file.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (fd < 0) return;
+    ssize_t ignored = write(fd, line.c_str(), line.size());
+    (void)ignored;
+    close(fd);
+}
+
+// --------------------------------------------------------------------------- //
+// Metrics (shared counters, master + workers)
+//
+// The master allocates one MAP_SHARED|MAP_ANONYMOUS segment before forking,
+// so every worker increments the same counters (relaxed atomics — lost
+// updates under extreme concurrency are acceptable for monitoring). Worker
+// liveness is reported by pid slots: each worker stores its pid on start, the
+// master updates the slot when it respawns a dead worker.
+// --------------------------------------------------------------------------- //
+constexpr int kMetricsWorkerSlots = 16;
+
+struct MetricsShared {
+    long start_epoch;
+    unsigned long long total_requests;
+    unsigned long long status_2xx;
+    unsigned long long status_3xx;
+    unsigned long long status_4xx;
+    unsigned long long status_5xx;
+    unsigned long long status_other;
+    unsigned long long worker_restarts;
+    pid_t workers[kMetricsWorkerSlots];
+};
+
+inline MetricsShared* metrics_create() {
+    void* mem = mmap(nullptr, sizeof(MetricsShared), PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return nullptr;
+    auto* m = static_cast<MetricsShared*>(mem);
+    std::memset(m, 0, sizeof(MetricsShared));
+    m->start_epoch = now_epoch();
+    return m;
+}
+
+inline MetricsShared* g_metrics = nullptr;
+
+inline void metrics_bind(MetricsShared* m) { g_metrics = m; }
+
+inline void metrics_set_worker(int slot, pid_t pid) {
+    if (!g_metrics || slot < 0 || slot >= kMetricsWorkerSlots) return;
+    __atomic_store_n(&g_metrics->workers[slot], pid, __ATOMIC_RELAXED);
+}
+
+inline void metrics_record(int status) {
+    if (!g_metrics || status <= 0) return;
+    __atomic_add_fetch(&g_metrics->total_requests, 1ULL, __ATOMIC_RELAXED);
+    if (status >= 200 && status < 300)
+        __atomic_add_fetch(&g_metrics->status_2xx, 1ULL, __ATOMIC_RELAXED);
+    else if (status >= 300 && status < 400)
+        __atomic_add_fetch(&g_metrics->status_3xx, 1ULL, __ATOMIC_RELAXED);
+    else if (status >= 400 && status < 500)
+        __atomic_add_fetch(&g_metrics->status_4xx, 1ULL, __ATOMIC_RELAXED);
+    else if (status >= 500)
+        __atomic_add_fetch(&g_metrics->status_5xx, 1ULL, __ATOMIC_RELAXED);
+    else
+        __atomic_add_fetch(&g_metrics->status_other, 1ULL, __ATOMIC_RELAXED);
+}
+
+inline std::string metrics_json() {
+    json m = json::object();
+    if (!g_metrics) {
+        m["uptime_seconds"] = 0;
+        m["total_requests"] = 0;
+        m["status_by_class"] = json{{"2xx", 0}, {"3xx", 0}, {"4xx", 0}, {"5xx", 0}};
+        m["workers_total"] = 0;
+        m["workers_alive"] = 0;
+        m["worker_restarts"] = 0;
+        return m.dump();
+    }
+    m["uptime_seconds"] = static_cast<long long>(now_epoch() - g_metrics->start_epoch);
+    m["total_requests"] = g_metrics->total_requests;
+    json by_class = json::object();
+    by_class["2xx"] = g_metrics->status_2xx;
+    by_class["3xx"] = g_metrics->status_3xx;
+    by_class["4xx"] = g_metrics->status_4xx;
+    by_class["5xx"] = g_metrics->status_5xx;
+    m["status_by_class"] = by_class;
+
+    int total = 0;
+    int alive = 0;
+    for (int i = 0; i < kMetricsWorkerSlots; ++i) {
+        pid_t pid = __atomic_load_n(&g_metrics->workers[i], __ATOMIC_RELAXED);
+        if (pid <= 0) continue;
+        ++total;
+        if (::kill(pid, 0) == 0) ++alive;
+    }
+    m["workers_total"] = total;
+    m["workers_alive"] = alive;
+    m["worker_restarts"] = g_metrics->worker_restarts;
+    return m.dump();
 }
 
 } // namespace api

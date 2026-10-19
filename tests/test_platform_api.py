@@ -12,12 +12,14 @@ Run from the repository root after building edge-host:
 from __future__ import annotations
 
 import contextlib
+import email
 import hashlib
 import hmac
 import http.client
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -54,6 +57,70 @@ def build_tar(entries) -> bytes:
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
+
+
+class FakeSMTP:
+    """Minimal single-message SMTP sink (stdlib only, no STARTTLS).
+
+    Lets the email-reset end-to-end test assert delivery over real SMTP
+    without depending on an external staging server.
+    """
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(1)
+        self.port = self.sock.getsockname()[1]
+        self.messages: list[str] = []
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        try:
+            conn, _ = self.sock.accept()
+        except OSError:
+            return
+        with conn:
+            stream = conn.makefile("rwb")
+            stream.write(b"220 fake ESMTP ready\r\n")
+            stream.flush()
+            in_data = False
+            data_lines: list[bytes] = []
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                if in_data:
+                    if line.rstrip(b"\r\n") == b".":
+                        in_data = False
+                        self.messages.append(
+                            b"\r\n".join(data_lines).decode("utf-8", "replace")
+                        )
+                        stream.write(b"250 OK\r\n")
+                    else:
+                        data_lines.append(line.rstrip(b"\r\n"))
+                    stream.flush()
+                    continue
+                command = line.strip().upper()
+                if command.startswith(b"EHLO") or command.startswith(b"HELO"):
+                    stream.write(b"250-fake\r\n250 8BITMIME\r\n")
+                elif command.startswith(b"DATA"):
+                    in_data = True
+                    stream.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                elif command.startswith(b"QUIT"):
+                    stream.write(b"221 Bye\r\n")
+                    stream.flush()
+                    break
+                else:
+                    stream.write(b"250 OK\r\n")
+                stream.flush()
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 @contextlib.contextmanager
@@ -748,6 +815,177 @@ class PlatformCase(unittest.TestCase):
         data = s.recv(4096).decode("latin1", "replace")
         s.close()
         self.assertIn("408", data)
+
+
+        self.assertIn("408", data)
+
+
+    # ------------------------------------------------- observability (Task 2)
+    def access_log_path(self):
+        return os.path.join(tempfile.gettempdir(), "superserver-access-%s.log" % uuid.uuid4().hex)
+
+    def read_access_log(self, path):
+        """Poll for access-log records (writes are asynchronous to the client)."""
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    lines = [json.loads(line) for line in fh if line.strip()]
+                if lines:
+                    return lines
+            time.sleep(0.1)
+        return []
+
+    def test_31_healthz_and_metrics(self):
+        with extra_server({}, PORT + 3) as port:
+            status, data = self.request("GET", "/healthz", port=port)
+            self.assertEqual(status, 200)
+            self.assertEqual(data, "ok")
+
+            # Move the counters with ordinary requests, then read them back.
+            self.request("GET", "/api/me", port=port)
+            self.request("GET", "/api/me", port=port)
+            status, metrics = self.request("GET", "/metrics", port=port)
+            self.assertEqual(status, 200)
+            self.assertIsInstance(metrics, dict)
+            for key in ("uptime_seconds", "total_requests", "workers_alive",
+                        "workers_total", "worker_restarts", "status_by_class"):
+                self.assertIn(key, metrics)
+            # Liveness: every worker slot reports a live pid.
+            self.assertGreaterEqual(metrics["workers_total"], 1)
+            self.assertEqual(metrics["workers_alive"], metrics["workers_total"])
+            # Counters include at least the two 401s above (and the startup probe).
+            self.assertGreaterEqual(metrics["total_requests"], 3)
+            classes = metrics["status_by_class"]
+            self.assertGreaterEqual(classes.get("4xx", 0), 2)
+            self.assertLessEqual(sum(classes.values()), metrics["total_requests"])
+
+    def test_32_access_log_records_and_redacts(self):
+        log_path = self.access_log_path()
+        try:
+            with extra_server(
+                {"ACCESS_LOG_PATH": log_path, "EDGE_MAX_BODY_BYTES": "1024",
+                 "ACCESS_LOG_MAX_RECORD_BYTES": "200"}, PORT + 4
+            ) as port:
+                # An ordinary request (unauthenticated: 401).
+                self.request("GET", "/api/me", port=port)
+                # A request carrying a secret in the Authorization header and a
+                # sensitive query string; neither may reach the log.
+                secret = "s3cr3t-" + uuid.uuid4().hex
+                self.request(
+                    "GET", "/api/me?access_token=" + secret, token=secret, port=port
+                )
+                # An oversized record is written compactly, with a marker.
+                self.request("GET", "/" + "a" * 500, port=port)
+                # A body over the limit is rejected with 413 and still logged.
+                s = socket.create_connection(("127.0.0.1", port), timeout=10)
+                s.sendall(
+                    b"POST /api/login HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: 999999999\r\n\r\n"
+                )
+                data = s.recv(4096).decode("latin1", "replace")
+                s.close()
+                self.assertIn("413", data)
+
+                records = self.read_access_log(log_path)
+                self.assertTrue(records, "the access log must receive records")
+                for record in records:
+                    for key in ("ts", "method", "path", "status", "bytes",
+                                "latency_ms", "host"):
+                        self.assertIn(key, record)
+                paths = [r["path"] for r in records]
+                statuses = [r["status"] for r in records]
+                self.assertIn("/api/me", paths)
+                self.assertIn(401, statuses)
+                self.assertIn(413, statuses)
+                self.assertTrue(
+                    any(r.get("truncated") for r in records),
+                    "oversized records must be marked as truncated",
+                )
+
+                with open(log_path, "r", encoding="utf-8") as fh:
+                    raw = fh.read()
+                self.assertNotIn(secret, raw, "credentials must not be logged")
+                self.assertNotIn("Authorization", raw)
+                self.assertNotIn("Bearer", raw)
+                self.assertNotIn("access_token", raw, "query strings must be dropped")
+        finally:
+            if os.path.exists(log_path):
+                os.remove(log_path)
+
+    def test_33_password_reset_email_end_to_end(self):
+        """Full reset flow: recovery -> SMTP delivery → reset → login.
+
+        Runs a local SMTP sink so the flow is exercised end to end without an
+        external staging server, and asserts the token never leaks into the
+        HTTP response or the access log.
+        """
+        smtp = FakeSMTP()
+        log_path = self.access_log_path()
+        try:
+            with extra_server(
+                {
+                    "ACCESS_LOG_PATH": log_path,
+                    "SMTP_HOST": "127.0.0.1",
+                    "SMTP_PORT": str(smtp.port),
+                    "SMTP_FROM_EMAIL": "no-reply@example.com",
+                    "SMTP_TLS": "none",
+                },
+                PORT + 5,
+            ) as port:
+                username = self.unique_username()
+                user_email = f"{username}@example.com"
+                status, data = self.request(
+                    "POST", "/api/register",
+                    {"username": username, "password": "supersecret1",
+                     "email": user_email, "consent": True},
+                    port=port,
+                )
+                self.assertEqual(status, 201, data)
+
+                # Recovery: production mode replies uniformly, without the token.
+                status, ack = self.request(
+                    "POST", "/api/password/recovery", {"username": username}, port=port
+                )
+                self.assertEqual(status, 200, ack)
+                self.assertNotIn("token", ack)
+
+                # The token must arrive out-of-band, over SMTP.
+                deadline = time.time() + 10
+                while time.time() < deadline and not smtp.messages:
+                    time.sleep(0.05)
+                self.assertTrue(smtp.messages, "the reset email must be delivered")
+                message = email.message_from_string(smtp.messages[0])
+                body = ""
+                for part in message.walk():
+                    if part.get_content_type() == "text/plain":
+                        payload = part.get_payload(decode=True)
+                        if payload:
+                            body += payload.decode("utf-8", "replace")
+                match = re.search(r"rst_[0-9a-fA-F]+", body)
+                self.assertIsNotNone(match, body)
+                token = match.group(0)
+
+                # The token must never appear in the access log.
+                self.read_access_log(log_path)
+                with open(log_path, "r", encoding="utf-8") as fh:
+                    self.assertNotIn(token, fh.read())
+
+                # Reset using the emailed token, then log in with the new password.
+                status, data = self.request(
+                    "POST", "/api/password/reset",
+                    {"token": token, "password": "brandnewpass1"}, port=port,
+                )
+                self.assertEqual(status, 200, data)
+                status, data = self.request(
+                    "POST", "/api/login",
+                    {"username": username, "password": "brandnewpass1"}, port=port,
+                )
+                self.assertEqual(status, 200, data)
+        finally:
+            smtp.close()
+            if os.path.exists(log_path):
+                os.remove(log_path)
 
 
 if __name__ == "__main__":

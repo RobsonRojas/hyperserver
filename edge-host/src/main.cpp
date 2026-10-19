@@ -8,11 +8,22 @@
 #include <cstdlib>
 #include <cctype>
 #include <cstring>
+#include <chrono>
 
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <string>
+
+#include "migrations.h"
+#include "dotenv.h"
+#include "models.h"
+#include "api.h"
+#include "routes.h"
+#include "auth.h"
+#include "deploy.h"
+#include "../vendor/nlohmann/json.hpp"
+#include <sqlite_orm/sqlite_orm.h>
 
 #define PORT 8080
 #define NUM_WORKERS 4
@@ -43,6 +54,7 @@ void serve_static_file(int client_fd, const std::string& filepath) {
     int file_fd = filepath.empty() ? -1 : open(filepath.c_str(), O_RDONLY);
     if (file_fd < 0) {
         const char *not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
+        api::record_raw_response(404, 0);
         send(client_fd, not_found, strlen(not_found), 0);
         return;
     }
@@ -52,22 +64,13 @@ void serve_static_file(int client_fd, const std::string& filepath) {
 
     std::string header = "HTTP/1.1 200 OK\nContent-Type: " + content_type_for(filepath) +
                          "\nContent-Length: " + std::to_string(stat_buf.st_size) + "\n\n";
+    api::record_raw_response(200, static_cast<size_t>(stat_buf.st_size));
     send(client_fd, header.c_str(), header.length(), 0);
 
     off_t offset = 0;
     sendfile(client_fd, file_fd, &offset, stat_buf.st_size);
     close(file_fd);
 }
-
-#include "migrations.h"
-#include "dotenv.h"
-#include "models.h"
-#include "api.h"
-#include "routes.h"
-#include "auth.h"
-#include "deploy.h"
-#include "../vendor/nlohmann/json.hpp"
-#include <sqlite_orm/sqlite_orm.h>
 
 using json = nlohmann::json;
 
@@ -130,7 +133,30 @@ inline auto init_db() {
                                    make_column("created_at", &CustomDomain::created_at)));
 }
 
-void worker_process(int server_fd) {
+using json = nlohmann::json;
+
+// Best-effort extraction of method and path from a full or partial request
+// line, used for access logging even when the request was rejected before
+// parsing (413/408). The query string is dropped so query tokens never reach
+// the log.
+inline void best_effort_request_line(const std::string& request,
+                                     std::string& method, std::string& path) {
+    size_t sp = request.find(' ');
+    if (sp == std::string::npos || sp == 0 || sp > 16) return;
+    std::string m = request.substr(0, sp);
+    if (m.find_first_of("\r\n") != std::string::npos) return;
+    method = m;
+    size_t sp2 = request.find(' ', sp + 1);
+    if (sp2 == std::string::npos) return;
+    std::string p = request.substr(sp + 1, sp2 - (sp + 1));
+    size_t q = p.find('?');
+    if (q != std::string::npos) p = p.substr(0, q);
+    path = p;
+}
+
+void worker_process(int server_fd, int worker_slot) {
+
+    api::metrics_set_worker(worker_slot, getpid());
 
     // Basic sigaltstack setup for crash handling (Task 2.1 prep)
     stack_t ss;
@@ -161,6 +187,11 @@ void worker_process(int server_fd) {
         if (new_socket < 0) {
             continue;
         }
+        api::reset_response();
+        // Latency is measured from the moment the connection is accepted to the
+        // moment the response has been sent — not from the previous loop turn,
+        // so idle wait in accept() is not counted.
+        auto req_start = std::chrono::steady_clock::now();
         
         // Bound how long a client may take to send a request (Task 7.2): a
         // stalled peer makes read() return EAGAIN/EWOULDBLOCK instead of
@@ -237,6 +268,12 @@ void worker_process(int server_fd) {
 
         if (too_large) {
             api::error(new_socket, 413, "request too large");
+            std::string m, p;
+            best_effort_request_line(request, m, p);
+            long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - req_start).count();
+            api::log_access(m, p, "", ms);
+            api::metrics_record(413);
             close(new_socket);
             continue;
         }
@@ -254,6 +291,12 @@ void worker_process(int server_fd) {
         }
         if (incomplete) {
             api::error(new_socket, 408, "request timeout");
+            std::string m, p;
+            best_effort_request_line(request, m, p);
+            long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - req_start).count();
+            api::log_access(m, p, "", ms);
+            api::metrics_record(408);
             close(new_socket);
             continue;
         }
@@ -297,6 +340,17 @@ void worker_process(int server_fd) {
                     user_agent = request.substr(ua_pos + 12, ua_end - (ua_pos + 12));
                 }
             }
+            std::string host_hdr;
+            size_t host_pos_hdr = request.find("Host: ");
+            if (host_pos_hdr != std::string::npos) {
+                size_t host_end_hdr = request.find("\r\n", host_pos_hdr);
+                if (host_end_hdr != std::string::npos) {
+                    host_hdr = request.substr(host_pos_hdr + 6, host_end_hdr - (host_pos_hdr + 6));
+                    size_t cpos = host_hdr.find(':');
+                    if (cpos != std::string::npos) host_hdr = host_hdr.substr(0, cpos);
+                    for (char& c : host_hdr) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+                }
+            }
 
             std::string engine_dir = api::engine_dir();
             std::string admin_dir = api::admin_dir();
@@ -309,11 +363,21 @@ void worker_process(int server_fd) {
             if (path == "/deploy" && method == "POST") {
                 std::string output_root = engine_dir.empty() ? "" : engine_dir + "/output";
                 deploy::handle_deploy(new_socket, request, body, output_root);
+            } else if (path == "/healthz") {
+                const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nok";
+                api::record_raw_response(200, 2);
+                send(new_socket, ok, strlen(ok), 0);
+            } else if (path == "/metrics") {
+                std::string body = api::metrics_json();
+                std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.length()) + "\r\n\r\n" + body;
+                api::record_raw_response(200, body.length());
+                send(new_socket, res.c_str(), res.length(), 0);
             } else if (path.find("/api/applications") == 0) {
                 auto db = init_db();
                 User app_user{};
                 if (!routes::auth_user(db, auth_token, app_user)) {
                     std::string res = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+                    api::record_raw_response(401, 0);
                     send(new_socket, res.c_str(), res.length(), 0);
                 } else {
                     int user_id = app_user.id;
@@ -331,6 +395,7 @@ void worker_process(int server_fd) {
                         }
                         std::string res_body = j_apps.dump();
                         std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(res_body.length()) + "\r\n\r\n" + res_body;
+                        api::record_raw_response(200, res_body.length());
                         send(new_socket, res.c_str(), res.length(), 0);
                     } else if (method == "POST") {
                         try {
@@ -339,9 +404,11 @@ void worker_process(int server_fd) {
                             int app_id = db.insert(app);
                             std::string res_body = json{{"id", app_id}}.dump();
                             std::string res = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(res_body.length()) + "\r\n\r\n" + res_body;
+                            api::record_raw_response(201, res_body.length());
                             send(new_socket, res.c_str(), res.length(), 0);
                         } catch(...) {
                             std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+                            api::record_raw_response(400, 0);
                             send(new_socket, res.c_str(), res.length(), 0);
                         }
                     } else if (method == "DELETE") {
@@ -357,9 +424,11 @@ void worker_process(int server_fd) {
                                 }
                             }
                             std::string res = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                            api::record_raw_response(200, 0);
                             send(new_socket, res.c_str(), res.length(), 0);
                         } catch(...) {
                             std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+                            api::record_raw_response(400, 0);
                             send(new_socket, res.c_str(), res.length(), 0);
                         }
                     }
@@ -377,6 +446,7 @@ void worker_process(int server_fd) {
                 std::string sub = (slash == std::string::npos) ? "/index.html" : rest.substr(slash);
                 if (engine_dir.empty() || !api::valid_domain(domain)) {
                     const char* not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
+                    api::record_raw_response(404, 0);
                     send(new_socket, not_found, strlen(not_found), 0);
                 } else {
                     std::string resolved = api::safe_join(engine_dir + "/output", domain + sub);
@@ -425,6 +495,11 @@ void worker_process(int server_fd) {
                     : api::safe_join(base_dir, serve_domain + path);
                 serve_static_file(new_socket, resolved);
             }
+
+            long latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - req_start).count();
+            api::log_access(method, path, host_hdr, latency_ms);
+            api::metrics_record(api::last_response().status);
         }
         
         close(new_socket);
@@ -500,8 +575,21 @@ int main() {
         if (parsed > 0 && parsed < 65536) listen_port = parsed;
     }
 
+    // Allow bind address to be configured (default 0.0.0.0 for transition; use
+    // 127.0.0.1 behind TLS terminator). Task 5.1 (ops-foundation).
+    std::string bind_addr = "0.0.0.0";
+    if (const char* env_bind = getenv("EDGE_BIND")) {
+        if (env_bind && env_bind[0] != '\0') {
+            bind_addr = env_bind;
+        }
+    }
+
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = INADDR_ANY;
+    if (bind_addr == "127.0.0.1" || bind_addr == "localhost") {
+        address.sin_addr.s_addr = inet_addr("127.0.0.1");
+    } else {
+        address.sin_addr.s_addr = INADDR_ANY;
+    }
     address.sin_port = htons(listen_port);
 
     if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
@@ -516,12 +604,19 @@ int main() {
 
     std::cout << "Master listening on port " << listen_port << std::endl;
 
+    // Shared metrics segment (Task 2.4): allocated before the fork so the
+    // workers inherit the same mapping and increment the same counters.
+    api::MetricsShared* metrics = api::metrics_create();
+    api::metrics_bind(metrics);
+
+    pid_t worker_pids[NUM_WORKERS];
     for (int i = 0; i < NUM_WORKERS; ++i) {
         pid_t pid = fork();
         if (pid == 0) {
-            worker_process(server_fd);
+            worker_process(server_fd, i);
             exit(0);
         }
+        worker_pids[i] = pid;
     }
 
     while (true) {
@@ -529,11 +624,18 @@ int main() {
         pid_t wpid = waitpid(-1, &status, 0);
         if (wpid > 0) {
             std::cerr << "Worker " << wpid << " crashed/exited. Spawning new worker..." << std::endl;
+            int slot = 0;
+            for (int i = 0; i < NUM_WORKERS; ++i) {
+                if (worker_pids[i] == wpid) { slot = i; break; }
+            }
+            api::metrics_set_worker(slot, 0);
+            __atomic_add_fetch(&metrics->worker_restarts, 1ULL, __ATOMIC_RELAXED);
             pid_t pid = fork();
             if (pid == 0) {
-                worker_process(server_fd);
+                worker_process(server_fd, slot);
                 exit(0);
             }
+            worker_pids[slot] = pid;
         }
     }
 

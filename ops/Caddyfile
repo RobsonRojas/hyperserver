@@ -1,0 +1,41 @@
+# Superserver — Caddy reverse proxy (terminador TLS nativo, sem Docker)
+#
+# 443 -> proxy para edge-host local na porta 8080 (bind interno recomendado)
+# 80  -> redirect para HTTPS preservando caminho e query
+# ACME automático: Let's Encrypt (staging/teste: use https://acme-staging-v02.api.letsencrypt.org/directory no Caddyfile de teste)
+#
+# /healthz e /metrics não devem ser expostos publicamente. Se necessário acessá-los
+# internamente, use curl direto para 127.0.0.1:8080 (edge_host com EDGE_BIND=127.0.0.1).
+# Recomenda-se manter o host em 127.0.0.1 e rotear via Caddy no 0.0.0.0/0.
+
+{
+  email admin@your-domain.example
+  # Para testes locais, descomente a linha abaixo (certificados autoassinados não funcionam bem com ACME challenge em staging
+  # se não for o Let's Encrypt; normalmente use produção/staging real)
+  # acme_ca https://acme-staging-v02.api.letsencrypt.org/directory
+}
+
+# Exemplo de domínio (substitua pelo seu domínio real)
+your-domain.example, www.your-domain.example {
+  encode gzip
+  log {
+    output file /var/log/caddy/superserver.access.log
+    format json
+  }
+
+  @not_internal {
+    not path /healthz /metrics
+  }
+
+  reverse_proxy @not_internal 127.0.0.1:8080 {
+    header_up X-Forwarded-Proto https
+    header_up X-Forwarded-For {remote_host}
+  }
+
+  # Redirecionar raiz/paths desconhecidos apenas via HTTPS já tratado; 80 tratado globalmente
+}
+
+# Redirecionamento global HTTP->HTTPS (preserva path e query)
+http:// {
+  redir https://{host}{uri} permanent
+}
