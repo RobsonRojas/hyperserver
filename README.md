@@ -140,3 +140,7 @@ Também há scripts auxiliares na raiz para cenários de integração com múlti
 - Cada item de catálogo tem **URL própria** (`/imovel/<id>`).
 - O agente faz **re-render seletivo**: páginas afetadas são re-renderizadas; edições free-form preservam conteúdo não relacionada.
 - O customizador é **determinístico primeiro**: instruções simples são resolvidas por regex (custo zero); instruções fora do alcance do regex são interpretadas por um LLM com catálogo fechado de ferramentas (sem chave ou com `LLM_ENABLED=false`, o comportamento é 100% o determinístico). Ver [ai-landing-engine/LLM_SETUP.md](ai-landing-engine/LLM_SETUP.md).
+
+## Domínios customizados
+
+Um domínio só é servido depois que o dono publica um registro TXT `_superserver.<domínio>` com o token retornado pela API (`GET /api/domains`) e o verifica. Ver [ops/DOMAINS.md](ops/DOMAINS.md) para o fluxo, a carência dos domínios antigos e o rollout. Segredos e variáveis de ambiente: [ops/SECRETS.md](ops/SECRETS.md).

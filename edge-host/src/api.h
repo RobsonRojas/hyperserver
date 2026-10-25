@@ -4,6 +4,7 @@
 // resolution, tokens, time and running the Python engine CLI.
 //
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -17,6 +18,7 @@
 #include <limits.h>
 #include <map>
 #include <mutex>
+#include <poll.h>
 #include <random>
 #include <signal.h>
 #include <stdexcept>
@@ -67,13 +69,107 @@ inline void reset_response() {
 // --------------------------------------------------------------------------- //
 // HTTP responses
 // --------------------------------------------------------------------------- //
+// Boolean environment flag: "1/true/yes/on" and "0/false/no/off" (any case).
+// Anything else, or an unset variable, yields `default_value`.
+inline bool env_flag(const char* name, bool default_value) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return default_value;
+    std::string s;
+    for (const char* p = v; *p; ++p) s += static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    if (s == "1" || s == "true" || s == "yes" || s == "on") return true;
+    if (s == "0" || s == "false" || s == "no" || s == "off") return false;
+    return default_value;
+}
+
+// Whether the request currently being answered arrived over HTTPS. Each worker
+// handles one request at a time, so a process-wide flag is set per request.
+inline bool& request_is_https() {
+    static bool https = false;
+    return https;
+}
+inline void set_request_is_https(bool value) { request_is_https() = value; }
+
+// Whether the request being answered is for the admin panel (/admin). The panel
+// loads its libraries from a CDN and compiles templates at runtime, so it gets a
+// wider CSP than the rest of the edge; see security_header_lines.
+inline bool& request_is_panel() {
+    static bool panel = false;
+    return panel;
+}
+inline void set_request_is_panel(bool value) { request_is_panel() = value; }
+
+// True when the request reached us over HTTPS. TLS_TERMINATED=true declares
+// that a TLS terminator sits in front of us. X-Forwarded-Proto is honoured only
+// when the edge listens on loopback, which means only a local terminator can
+// reach it and set that header.
+inline bool forwarded_proto_is_https(const std::string& raw_request) {
+    if (env_flag("TLS_TERMINATED", false)) return true;
+    const char* bind = std::getenv("EDGE_BIND");
+    bool loopback = bind && (std::strcmp(bind, "127.0.0.1") == 0 || std::strcmp(bind, "localhost") == 0);
+    if (!loopback) return false;
+    std::string lower;
+    lower.reserve(raw_request.size());
+    for (char c : raw_request) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    size_t pos = lower.find("\nx-forwarded-proto:");
+    if (pos == std::string::npos) return false;
+    size_t start = pos + 19;
+    size_t end = lower.find('\n', start);
+    std::string value = lower.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    while (!value.empty() && (value.back() == '\r' || value.back() == ' ' || value.back() == '\t')) value.pop_back();
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.erase(value.begin());
+    return value == "https";
+}
+
+// Security headers applied to every response (add-harden-edge-security-p0,
+// tasks 3.1–3.4). SECURITY_HEADERS_ENABLED=false turns them all off. CSP_ENFORCE
+// selects enforcing CSP; by default it is sent as Report-Only during rollout.
+// HSTS is sent only over HTTPS and never with `preload`.
+inline std::string security_header_lines() {
+    if (!env_flag("SECURITY_HEADERS_ENABLED", true)) return "";
+    // Generated sites and the API: no external origins at all.
+    static const char* csp =
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; "
+        "frame-ancestors 'self'";
+    // Admin panel: Vue (global build, runtime template compilation, hence
+    // 'unsafe-eval') and the Tailwind play CDN, both from the allowlisted hosts.
+    static const char* csp_panel =
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' "
+        "https://cdn.tailwindcss.com https://unpkg.com; "
+        "style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; "
+        "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; "
+        "form-action 'self'; frame-ancestors 'self'";
+    std::string out =
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: SAMEORIGIN\r\n"
+        "Referrer-Policy: strict-origin-when-cross-origin\r\n"
+        "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n";
+    out += env_flag("CSP_ENFORCE", false) ? "Content-Security-Policy: " : "Content-Security-Policy-Report-Only: ";
+    out += request_is_panel() ? csp_panel : csp;
+    out += "\r\n";
+    if (request_is_https()) out += "Strict-Transport-Security: max-age=15552000\r\n";
+    return out;
+}
+
+// Single write path for every HTTP response. Inserts the security headers after
+// the status line, so it works for CRLF and LF responses alike.
+inline void send_response(int fd, const std::string& response) {
+    std::string out = response;
+    std::string lines = security_header_lines();
+    if (!lines.empty()) {
+        size_t status_end = out.find('\n');
+        if (status_end != std::string::npos) out.insert(status_end + 1, lines);
+    }
+    send(fd, out.data(), out.size(), 0);
+}
+
 inline void send_raw(int fd, const std::string& status, const std::string& body,
                      const std::string& content_type = "application/json") {
     std::string res = "HTTP/1.1 " + status + "\r\nContent-Type: " + content_type +
                       "\r\nContent-Length: " + std::to_string(body.size()) +
                       "\r\nConnection: close\r\n\r\n" + body;
     record_raw_response(status.empty() ? 0 : std::atoi(status.c_str()), body.size());
-    send(fd, res.c_str(), res.length(), 0);
+    send_response(fd, res);
 }
 
 inline void send_json(int fd, const std::string& status, const json& body) {
@@ -365,29 +461,85 @@ inline std::string safe_join(const std::string& root, const std::string& rel) {
 // --------------------------------------------------------------------------- //
 // Running the Python engine CLI
 // --------------------------------------------------------------------------- //
-inline std::string shell_quote(const std::string& s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
-    }
-    out += "'";
-    return out;
-}
+// Runs a program directly, without a shell: `argv[0]` is looked up on PATH and
+// every other element is passed as one literal argument, so user-controlled
+// values can never inject additional commands. stdout and stderr are captured
+// combined, up to `max_output` bytes. The child is killed after
+// `timeout_seconds`. `rc` receives the exit status, or -1 when the program
+// could not be started, timed out, was killed or exceeded the output limit.
+// The command line is never returned to callers.
+inline std::string run_process(const std::vector<std::string>& argv, int timeout_seconds, int& rc,
+                               size_t max_output = 256 * 1024) {
+    rc = -1;
+    if (argv.empty()) return "failed to start command";
 
-// Runs a shell command capturing stdout+stderr combined. Returns the captured
-// text; `rc` receives the process exit status (-1 when it could not be run).
-inline std::string run_command(const std::string& cmd, int& rc) {
-    std::array<char, 4096> buf{};
-    std::string out;
-    FILE* pipe = popen((cmd + " 2>&1").c_str(), "r");
-    if (!pipe) {
-        rc = -1;
+    // Build the C argument vector before fork() so the child does no allocation.
+    std::vector<char*> args;
+    args.reserve(argv.size() + 1);
+    for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+    args.push_back(nullptr);
+
+    int pipe_fd[2];
+    if (pipe(pipe_fd) != 0) return "failed to start command";
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipe_fd[0]);
+        close(pipe_fd[1]);
         return "failed to start command";
     }
-    while (fgets(buf.data(), static_cast<int>(buf.size()), pipe)) out += buf.data();
-    int status = pclose(pipe);
-    rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (pid == 0) {
+        // Child: wire stdout/stderr to the pipe, drop every other inherited
+        // descriptor (listening and client sockets, sqlite handles), then exec.
+        dup2(pipe_fd[1], STDOUT_FILENO);
+        dup2(pipe_fd[1], STDERR_FILENO);
+        long open_max = sysconf(_SC_OPEN_MAX);
+        int limit = static_cast<int>(open_max > 0 && open_max < 4096 ? open_max : 4096);
+        for (int fd = STDERR_FILENO + 1; fd < limit; ++fd) close(fd);
+        execvp(args[0], args.data());
+        _exit(127);
+    }
+
+    close(pipe_fd[1]);
+    std::string out;
+    std::array<char, 4096> buf{};
+    bool timed_out = false;
+    bool truncated = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
+    while (true) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) {
+            timed_out = true;
+            break;
+        }
+        struct pollfd pfd{pipe_fd[0], POLLIN, 0};
+        int ready = poll(&pfd, 1, static_cast<int>(left));
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ready == 0) continue;
+        ssize_t n = read(pipe_fd[0], buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break; // EOF: the child closed its end of the pipe
+        out.append(buf.data(), static_cast<size_t>(n));
+        if (out.size() > max_output) {
+            truncated = true;
+            break;
+        }
+    }
+    close(pipe_fd[0]);
+
+    if (timed_out || truncated) kill(pid, SIGKILL);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    rc = (!timed_out && !truncated && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+    if (out.size() > max_output) out.resize(max_output);
     while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
     return out;
 }

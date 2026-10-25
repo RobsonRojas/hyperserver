@@ -39,14 +39,18 @@ struct Session {
     std::optional<long> expires_at; // unix epoch seconds
 };
 
-// Password recovery (LGPD: token is single-use and expires quickly).
+// Password recovery (LGPD: token is single-use and expires quickly). Only the
+// SHA-256 hex of the token is stored; the plaintext goes to the user and is
+// never persisted or logged. `token` is a legacy column kept empty.
 struct PasswordReset {
     int id;
     int user_id;
-    std::string token;
-    long expires_at; // unix epoch seconds
+    std::string token;       // legacy plaintext column: always "" now
+    std::string token_hash;  // SHA-256 hex of the token
+    long expires_at;         // unix epoch seconds
     int used;
     std::string created_at;
+    std::string used_at;     // "" until consumed
 };
 
 // A site created by a user from a template.
@@ -75,5 +79,21 @@ struct CustomDomain {
     int user_id;
     int site_id;
     std::string domain;
+    std::string created_at;
+    std::string verification_status;  // pending | verified | failed (domain_verify.h)
+    std::string verification_token;   // published as TXT at _superserver.<domain>
+    std::string verification_method;  // dns_txt | admin
+    std::string verified_at;          // "" until verified
+    std::string last_checked_at;      // "" until first check
+    long grace_until;                 // legacy bindings only; 0 otherwise
+};
+
+// Audit record for administrative actions on a domain (task 1.7).
+struct DomainAudit {
+    int id;
+    std::string domain;
+    std::string action;  // verify_override | revoke | dns_verified | dns_failed | ...
+    int actor_user_id;
+    std::string reason;
     std::string created_at;
 };

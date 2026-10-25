@@ -2,44 +2,50 @@
 #include <string>
 #include <unistd.h>
 #include <crypt.h>
+#include <openssl/sha.h>
 #include <stdexcept>
 
-// Password storage uses SHA-512 crypt(3). Each account gets its own random salt
-// (generated with the CSPRNG in api.h and persisted in `users.password_salt`);
-// the salt is also embedded in the stored hash's crypt setting, so verification
-// only needs the stored hash. Two accounts with the same password therefore
-// never share a stored hash.
+#include "password_hash.h"
+
+// Password storage uses SHA-512 crypt(3) through password_hash.h. Each account
+// gets its own random salt (generated with the CSPRNG in api.h and persisted in
+// `users.password_salt`); the salt is also embedded in the stored hash's crypt
+// setting, so verification only needs the stored hash. Two accounts with the
+// same password therefore never share a stored hash.
 namespace auth_detail {
 
-// Fixed, non-secret settings string used to derive the crypt salt from the
-// account's stored salt. The salt itself is what makes the hash unique.
-inline std::string setting_for(const std::string& salt_hex) {
-    std::string salt = salt_hex.substr(0, 16); // crypt(3) salts are at most 16 chars
-    return "$6$rounds=5000$" + salt + "$";
-}
+// Fixed, non-secret settings string used to derive the crypt salt for session
+// tokens. The token itself is 256 random bits, so the hash needs no cost.
+inline std::string token_setting() { return "$6$rounds=5000$superservertoken$"; }
 
 } // namespace auth_detail
 
+// Hash a new password with the configured cost (see password_hash.h).
 inline std::string hash_password(const std::string& password, const std::string& salt_hex) {
-    if (salt_hex.empty()) {
-        throw std::runtime_error("hash_password requires a per-account salt");
-    }
-    std::string setting = auth_detail::setting_for(salt_hex);
-    char* hash = crypt(password.c_str(), setting.c_str());
-    if (!hash) {
-        throw std::runtime_error("crypt() failed to hash password");
-    }
-    return std::string(hash);
+    return password_hash::hash(password, salt_hex);
 }
 
-// Verifies `password` against a stored hash. The crypt setting (including the
-// salt) is read back out of `hash`, so this works for both current per-account
-// hashes and legacy shared-salt hashes.
+// Verifies `password` against a stored hash, for the legacy callers that do not
+// need the rehash signal. Login uses password_hash::verify_and_needs_rehash.
 inline bool verify_password(const std::string& password, const std::string& hash) {
-    if (hash.empty()) return false;
-    char* check = crypt(password.c_str(), hash.c_str());
-    if (!check) return false;
-    return std::string(check) == hash;
+    bool needs_rehash = false;
+    return password_hash::verify_and_needs_rehash(password, hash, needs_rehash);
+}
+
+// SHA-256 of a password-reset token, as lowercase hex. The token carries 256
+// random bits, so a plain digest is enough: nothing can be brute-forced and no
+// server secret needs to be rotated with it.
+inline std::string hash_reset_token(const std::string& token) {
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(token.data()), token.size(), digest);
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(SHA256_DIGEST_LENGTH * 2);
+    for (unsigned char b : digest) {
+        out += hex[b >> 4];
+        out += hex[b & 0x0f];
+    }
+    return out;
 }
 
 // Hash a high-entropy session token for storage. A fixed, non-secret settings
@@ -47,7 +53,7 @@ inline bool verify_password(const std::string& password, const std::string& hash
 // bits, so there is nothing to brute-force.
 inline std::string hash_session_token(const std::string& token) {
     if (token.empty()) return "";
-    char* hash = crypt(token.c_str(), "$6$rounds=5000$superservertoken$");
+    char* hash = crypt(token.c_str(), auth_detail::token_setting().c_str());
     if (!hash) {
         throw std::runtime_error("crypt() failed to hash session token");
     }

@@ -25,4 +25,4 @@ endif()
 
 add_executable(edge_host src/main.cpp)
 
-target_link_libraries(edge_host PRIVATE sqlite_orm SQLite3 crypt OpenSSL::Crypto)
+target_link_libraries(edge_host PRIVATE sqlite_orm SQLite3 crypt OpenSSL::Crypto resolv)

@@ -15,19 +15,21 @@
 
 #include "api.h"
 #include "auth.h"
+#include "domain_verify.h"
 #include "models.h"
 
 namespace routes {
 
 using api::json;
 
-constexpr long RESET_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
+constexpr long RESET_TOKEN_TTL_SECONDS = 15 * 60; // 15 minutes (task 2.3)
 constexpr long SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 
 // A valid-looking crypt string used to equalise the work done on a failed login
 // when the account does not exist, so login timing does not reveal existence.
-inline const char* dummy_password_hash() {
-    return "$6$rounds=5000$dummyunknownaccount$"
+// It uses the configured cost, so it takes as long as a real verification.
+inline std::string dummy_password_hash() {
+    return "$6$rounds=" + std::to_string(password_hash::configured_rounds()) + "$dummyunknownaccount$"
            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 }
 
@@ -147,11 +149,21 @@ inline json dns_targets_json() {
 }
 
 inline json custom_domain_json(const CustomDomain& d, const std::string& site_domain) {
+    // The TXT record the owner must publish, and the verification state.
+    json verification{{"status", d.verification_status},
+                      {"method", d.verification_method},
+                      {"verified_at", d.verified_at},
+                      {"last_checked_at", d.last_checked_at},
+                      {"record", {{"name", domain_verify::record_name(d.domain)},
+                                  {"type", "TXT"},
+                                  {"value", d.verification_token}}}};
     return json{{"id", d.id},
                 {"domain", d.domain},
                 {"site_id", d.site_id},
                 {"site_domain", site_domain},
-                {"created_at", d.created_at}};
+                {"created_at", d.created_at},
+                {"served", domain_verify::servable(d.verification_status, d.grace_until, api::now_epoch())},
+                {"verification", verification}};
 }
 
 // --------------------------------------------------------------------------- //
@@ -229,7 +241,8 @@ void handle_login(Storage& db, int sock, const json& payload) {
         api::error(sock, 401, "invalid credentials");
         return;
     }
-    if (!verify_password(password, user.password_hash)) {
+    bool needs_rehash = false;
+    if (!password_hash::verify_and_needs_rehash(password, user.password_hash, needs_rehash)) {
         api::error(sock, 401, "invalid credentials");
         return;
     }
@@ -240,6 +253,12 @@ void handle_login(Storage& db, int sock, const json& payload) {
         std::string salt = api::random_salt();
         user.password_hash = hash_password(password, salt);
         user.password_salt = salt;
+        db.update(user);
+    } else if (needs_rehash) {
+        // Task 2.2: the password was right but the hash was made with fewer
+        // rounds than configured. Store the stronger hash now, while the
+        // plaintext is at hand. Done once per account, on success only.
+        user.password_hash = hash_password(password, *user.password_salt);
         db.update(user);
     }
 
@@ -270,8 +289,22 @@ void handle_password_recovery(Storage& db, int sock, const json& payload) {
     }
 
     std::string token = api::random_token("rst_");
-    db.insert(PasswordReset{-1, user.id, token, api::now_epoch() + RESET_TOKEN_TTL_SECONDS, 0,
-                            api::now_string()});
+
+    // Issuing a new token invalidates every earlier unused token for the account,
+    // so only the most recent link works (task 2.3).
+    auto outstanding = db.template get_all<PasswordReset>(
+        sqlite_orm::where(sqlite_orm::c(&PasswordReset::user_id) == user.id &&
+                          sqlite_orm::c(&PasswordReset::used) == 0));
+    for (auto& old : outstanding) {
+        old.used = 1;
+        old.used_at = api::now_string();
+        db.update(old);
+    }
+
+    // Only the hash of the token is persisted; the plaintext leaves this function
+    // through the mailer or the dev-mode response and nowhere else.
+    db.insert(PasswordReset{-1, user.id, "", hash_reset_token(token), api::now_epoch() + RESET_TOKEN_TTL_SECONDS,
+                            0, api::now_string(), ""});
 
     json response = {{"message", generic}};
     const std::string reset_path = "/admin/index.html#/reset/" + token;
@@ -286,14 +319,12 @@ void handle_password_recovery(Storage& db, int sock, const json& payload) {
             std::string engine = api::engine_dir();
             if (!engine.empty()) {
                 std::string mailer = engine + "/mailer.py";
-                std::string body = "Use o link abaixo para redefinir sua senha (válido por 1 hora):\n"
+                std::string body = "Use o link abaixo para redefinir sua senha (válido por 15 minutos):\n"
                                    + reset_path + "\n\nSe você não solicitou esta recuperação, ignore este e-mail.";
-                std::string cmd = "timeout 10s python3 " + api::shell_quote(mailer) +
-                                  " --to " + api::shell_quote(user.email) +
-                                  " --subject " + api::shell_quote("Recuperação de senha") +
-                                  " --body " + api::shell_quote(body);
                 int rc = -1;
-                api::run_command(cmd, rc);
+                api::run_process({"python3", mailer, "--to", user.email,
+                                  "--subject", "Recuperação de senha", "--body", body},
+                                 10, rc);
                 if (rc != 0) {
                     std::cerr << "password recovery email delivery failed (code " << rc << ")" << std::endl;
                 }
@@ -317,31 +348,48 @@ void handle_password_reset(Storage& db, int sock, const json& payload) {
         api::error(sock, 400, "token and a password of at least 8 characters are required");
         return;
     }
+    // Unknown, expired and already-used tokens get the same answer, so the reply
+    // does not reveal which case applied (task 2.5).
+    const char* rejected = "invalid or expired recovery token";
     auto resets = db.template get_all<PasswordReset>(
-        sqlite_orm::where(sqlite_orm::c(&PasswordReset::token) == token));
+        sqlite_orm::where(sqlite_orm::c(&PasswordReset::token_hash) == hash_reset_token(token)));
     if (resets.empty()) {
-        api::error(sock, 400, "invalid recovery token");
+        api::error(sock, 400, rejected);
         return;
     }
     PasswordReset reset = resets.front();
     if (reset.used || reset.expires_at < api::now_epoch()) {
-        api::error(sock, 400, "recovery token expired or already used");
+        api::error(sock, 400, rejected);
         return;
     }
     User user{};
     try {
         user = db.template get<User>(reset.user_id);
     } catch (...) {
-        api::error(sock, 400, "invalid recovery token");
+        api::error(sock, 400, rejected);
         return;
     }
+
+    // Spend the token atomically. The UPDATE only matches while the token is
+    // unused, and it records a unique claim value. Two concurrent requests may
+    // both run the UPDATE, but only one claim value ends up stored, so only the
+    // request whose claim is in the row proceeds.
+    const std::string claim = api::now_string() + " " + api::random_salt();
+    db.template update_all(
+        sqlite_orm::set(sqlite_orm::c(&PasswordReset::used) = 1,
+                        sqlite_orm::c(&PasswordReset::used_at) = claim),
+        sqlite_orm::where(sqlite_orm::c(&PasswordReset::id) == reset.id &&
+                          sqlite_orm::c(&PasswordReset::used) == 0));
+    PasswordReset claimed = db.template get<PasswordReset>(reset.id);
+    if (claimed.used_at != claim) {
+        api::error(sock, 400, rejected);
+        return;
+    }
+
     std::string new_salt = api::random_salt();
     user.password_hash = hash_password(password, new_salt);
     user.password_salt = new_salt;
     db.update(user);
-
-    reset.used = 1;
-    db.update(reset);
 
     // Invalidate every existing session for that account.
     db.template remove_all<Session>(sqlite_orm::where(sqlite_orm::c(&Session::user_id) == reset.user_id));
@@ -468,12 +516,11 @@ void handle_create_site(Storage& db, int sock, const User& user, const json& pay
         domain = base + "-" + std::to_string(i);
     }
 
-    std::string cmd = "python3 " + api::shell_quote(engine + "/site_render.py") +
-                      " instantiate --template " + api::shell_quote(tpl) +
-                      " --domain " + api::shell_quote(domain) +
-                      " --output " + api::shell_quote(engine + "/output");
     int rc = -1;
-    std::string out = api::run_command(cmd, rc);
+    std::string out = api::run_process({"python3", engine + "/site_render.py", "instantiate",
+                                        "--template", tpl, "--domain", domain,
+                                        "--output", engine + "/output"},
+                                       60, rc);
     if (rc != 0 || !std::filesystem::exists(engine + "/output/" + domain + "/index.html")) {
         api::error(sock, 500, "failed to instantiate template: " + out);
         return;
@@ -559,7 +606,20 @@ void handle_domain_create(Storage& db, int sock, const User& user, const json& p
         return;
     }
 
-    CustomDomain binding{-1, user.id, site.id, domain, api::now_string()};
+    // A new binding is pending until the owner publishes the TXT token. It is not
+    // served before that, whatever DNS says (task 1.2).
+    CustomDomain binding{};
+    binding.id = -1;
+    binding.user_id = user.id;
+    binding.site_id = site.id;
+    binding.domain = domain;
+    binding.created_at = api::now_string();
+    binding.verification_status = domain_verify::kStatusPending;
+    binding.verification_token = api::random_token("");
+    binding.verification_method = "dns_txt";
+    binding.verified_at = "";
+    binding.last_checked_at = "";
+    binding.grace_until = 0;
     binding.id = db.insert(binding);
     api::send_json(sock, "201 Created",
                    json{{"domain", custom_domain_json(binding, site.domain)}});
@@ -582,6 +642,148 @@ void handle_domain_delete(Storage& db, int sock, const User& user, const std::st
     }
     db.template remove<CustomDomain>(binding.id);
     api::ok_json(sock, json{{"message", "domain removed"}});
+}
+
+// --------------------------------------------------------------------------- //
+// Domain ownership verification (domain_verify.h)
+// --------------------------------------------------------------------------- //
+template <class Storage>
+void record_domain_audit(Storage& db, const std::string& domain, const std::string& action,
+                         int actor_user_id, const std::string& reason) {
+    db.insert(DomainAudit{-1, domain, action, actor_user_id, reason, api::now_string()});
+}
+
+// Runs one TXT check and applies the outcome to the binding. A verified domain
+// whose record disappears becomes failed (lost ownership). A pending domain stays
+// pending until the record appears. A DNS failure keeps the previous state.
+// Returns the coarse result for the caller: published, missing or unavailable.
+template <class Storage>
+std::string apply_dns_check(Storage& db, CustomDomain& d) {
+    d.last_checked_at = api::now_string();
+    domain_verify::Check result = domain_verify::check_token(d.domain, d.verification_token);
+    std::string outcome;
+    switch (result) {
+        case domain_verify::Check::Published:
+            outcome = "published";
+            if (d.verification_status != domain_verify::kStatusVerified) {
+                d.verification_status = domain_verify::kStatusVerified;
+                d.verification_method = "dns_txt";
+                d.verified_at = api::now_string();
+                record_domain_audit(db, d.domain, "dns_verified", 0, "");
+            }
+            break;
+        case domain_verify::Check::Missing:
+            outcome = "missing";
+            if (d.verification_status == domain_verify::kStatusVerified) {
+                d.verification_status = domain_verify::kStatusFailed;
+                record_domain_audit(db, d.domain, "dns_lost", 0, "token no longer published");
+            }
+            break;
+        case domain_verify::Check::Unavailable:
+            outcome = "unavailable";
+            break;
+    }
+    db.update(d);
+    return outcome;
+}
+
+// POST /api/domains/{domain}/verify — the owner (or an admin) asks for an
+// immediate check. Answered with 202 and the current state; the lookup itself is
+// bounded by the resolver timeout and rate-limited per domain.
+template <class Storage>
+void handle_domain_verify(Storage& db, int sock, const User& user, const std::string& raw_domain) {
+    std::string domain = lowercase(raw_domain);
+    auto bindings = db.template get_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+    if (bindings.empty()) {
+        api::error(sock, 404, "domain not found");
+        return;
+    }
+    CustomDomain d = bindings.front();
+    if (d.user_id != user.id && !user_is_admin(db, user)) {
+        api::error(sock, 403, "you do not own this domain");
+        return;
+    }
+    if (!api::rate_limit_allow("domain-verify:" + domain)) {
+        api::send_json(sock, "429 Too Many Requests", json{{"error", "too many verification attempts"}});
+        return;
+    }
+    std::string outcome = apply_dns_check(db, d);
+    std::string site_domain;
+    try {
+        site_domain = db.template get<UserSite>(d.site_id).domain;
+    } catch (...) {
+    }
+    api::send_json(sock, "202 Accepted",
+                   json{{"result", outcome}, {"domain", custom_domain_json(d, site_domain)}});
+}
+
+// POST /api/admin/domains/{domain}/verify|revoke — administrative override. A
+// reason is required and every override is written to the audit trail. The
+// one-site-per-domain rule still holds: the binding itself is not changed.
+template <class Storage>
+void handle_domain_override(Storage& db, int sock, const User& user, const std::string& raw_domain,
+                            const std::string& action, const json& payload) {
+    if (!user_is_admin(db, user)) {
+        api::error(sock, 403, "administrator required");
+        return;
+    }
+    std::string reason = payload.value("reason", "");
+    if (reason.empty()) {
+        api::error(sock, 400, "reason is required");
+        return;
+    }
+    std::string domain = lowercase(raw_domain);
+    auto bindings = db.template get_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+    if (bindings.empty()) {
+        api::error(sock, 404, "domain not found");
+        return;
+    }
+    CustomDomain d = bindings.front();
+    d.verification_method = "admin";
+    if (action == "verify") {
+        d.verification_status = domain_verify::kStatusVerified;
+        d.verified_at = api::now_string();
+        record_domain_audit(db, domain, "verify_override", user.id, reason);
+    } else {
+        d.verification_status = domain_verify::kStatusFailed;
+        record_domain_audit(db, domain, "revoke", user.id, reason);
+    }
+    db.update(d);
+    std::string site_domain;
+    try {
+        site_domain = db.template get<UserSite>(d.site_id).domain;
+    } catch (...) {
+    }
+    api::ok_json(sock, json{{"domain", custom_domain_json(d, site_domain)}});
+}
+
+// Periodic re-check of verified domains, run by the master (task 1.5). Only
+// verified bindings are touched; a missing record marks them failed.
+template <class Storage>
+int recheck_verified_domains(Storage& db) {
+    auto verified = db.template get_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::verification_status) == domain_verify::kStatusVerified));
+    int checked = 0;
+    for (auto& d : verified) {
+        apply_dns_check(db, d);
+        ++checked;
+    }
+    return checked;
+}
+
+// Gives legacy bindings (sentinel grace_until = 1, set by migration 012) their
+// real deadline. Runs at boot, so the grace period is measured from this deploy.
+template <class Storage>
+void start_legacy_grace(Storage& db) {
+    auto legacy = db.template get_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::grace_until) == 1));
+    long deadline = api::now_epoch() + domain_verify::grace_seconds();
+    for (auto& d : legacy) {
+        d.grace_until = deadline;
+        db.update(d);
+    }
 }
 
 template <class Storage>
@@ -608,11 +810,10 @@ void handle_agent(Storage& db, int sock, const User& user, const json& payload) 
         return;
     }
     std::string site_dir = engine + "/output/" + site.domain;
-    std::string cmd = "python3 " + api::shell_quote(engine + "/site_agent.py") +
-                      " apply --site-dir " + api::shell_quote(site_dir) +
-                      " --instruction " + api::shell_quote(instruction);
     int rc = -1;
-    std::string out = api::run_command(cmd, rc);
+    std::string out = api::run_process({"python3", engine + "/site_agent.py", "apply",
+                                        "--site-dir", site_dir, "--instruction", instruction},
+                                       60, rc);
     if (out.empty()) {
         api::error(sock, 500, "agent produced no output");
         return;
@@ -819,6 +1020,23 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     if (path.rfind("/api/domains/", 0) == 0 && method == "DELETE") {
         handle_domain_delete(db, sock, user, path.substr(13));
         return true;
+    }
+    if (path.rfind("/api/domains/", 0) == 0 && method == "POST" &&
+        path.size() > 7 && path.compare(path.size() - 7, 7, "/verify") == 0) {
+        handle_domain_verify(db, sock, user, path.substr(13, path.size() - 13 - 7));
+        return true;
+    }
+    if (path.rfind("/api/admin/domains/", 0) == 0 && method == "POST") {
+        // Path: /api/admin/domains/{domain}/{verify|revoke}
+        std::string rest = path.substr(19);
+        size_t slash = rest.rfind('/');
+        if (slash != std::string::npos) {
+            std::string action = rest.substr(slash + 1);
+            if (action == "verify" || action == "revoke") {
+                handle_domain_override(db, sock, user, rest.substr(0, slash), action, payload);
+                return true;
+            }
+        }
     }
     if (path == "/api/agent" && method == "POST") {
         handle_agent(db, sock, user, payload);

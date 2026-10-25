@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstring>
 #include <chrono>
+#include <thread>
 
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -19,6 +20,7 @@
 #include "dotenv.h"
 #include "models.h"
 #include "api.h"
+#include "http_request.h"
 #include "routes.h"
 #include "auth.h"
 #include "deploy.h"
@@ -55,7 +57,7 @@ void serve_static_file(int client_fd, const std::string& filepath) {
     if (file_fd < 0) {
         const char *not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
         api::record_raw_response(404, 0);
-        send(client_fd, not_found, strlen(not_found), 0);
+        api::send_response(client_fd, not_found);
         return;
     }
 
@@ -65,7 +67,7 @@ void serve_static_file(int client_fd, const std::string& filepath) {
     std::string header = "HTTP/1.1 200 OK\nContent-Type: " + content_type_for(filepath) +
                          "\nContent-Length: " + std::to_string(stat_buf.st_size) + "\n\n";
     api::record_raw_response(200, static_cast<size_t>(stat_buf.st_size));
-    send(client_fd, header.c_str(), header.length(), 0);
+    api::send_response(client_fd, header);
 
     off_t offset = 0;
     sendfile(client_fd, file_fd, &offset, stat_buf.st_size);
@@ -108,9 +110,11 @@ inline auto init_db() {
                                    make_column("id", &PasswordReset::id, primary_key().autoincrement()),
                                    make_column("user_id", &PasswordReset::user_id),
                                    make_column("token", &PasswordReset::token),
+                                   make_column("token_hash", &PasswordReset::token_hash),
                                    make_column("expires_at", &PasswordReset::expires_at),
                                    make_column("used", &PasswordReset::used),
-                                   make_column("created_at", &PasswordReset::created_at)),
+                                   make_column("created_at", &PasswordReset::created_at),
+                                   make_column("used_at", &PasswordReset::used_at)),
                         make_table("user_sites",
                                    make_column("id", &UserSite::id, primary_key().autoincrement()),
                                    make_column("user_id", &UserSite::user_id),
@@ -130,7 +134,20 @@ inline auto init_db() {
                                    make_column("user_id", &CustomDomain::user_id),
                                    make_column("site_id", &CustomDomain::site_id),
                                    make_column("domain", &CustomDomain::domain, unique()),
-                                   make_column("created_at", &CustomDomain::created_at)));
+                                   make_column("created_at", &CustomDomain::created_at),
+                                   make_column("verification_status", &CustomDomain::verification_status),
+                                   make_column("verification_token", &CustomDomain::verification_token),
+                                   make_column("verification_method", &CustomDomain::verification_method),
+                                   make_column("verified_at", &CustomDomain::verified_at),
+                                   make_column("last_checked_at", &CustomDomain::last_checked_at),
+                                   make_column("grace_until", &CustomDomain::grace_until)),
+                        make_table("domain_audit",
+                                   make_column("id", &DomainAudit::id, primary_key().autoincrement()),
+                                   make_column("domain", &DomainAudit::domain),
+                                   make_column("action", &DomainAudit::action),
+                                   make_column("actor_user_id", &DomainAudit::actor_user_id),
+                                   make_column("reason", &DomainAudit::reason),
+                                   make_column("created_at", &DomainAudit::created_at)));
 }
 
 using json = nlohmann::json;
@@ -203,16 +220,12 @@ void worker_process(int server_fd, int worker_slot) {
 
         // Read the complete HTTP request. A single read() is not enough: the
         // client (and the network) may deliver the headers and the body in
-        // separate segments, which used to leave the body empty for POSTs.
-        // Both the header block and the body are size-bounded (Task 7.1).
+        // separate segments. The parser decides when the header block and the
+        // declared body have fully arrived. Both are size-bounded (Task 7.1).
         char buffer[4096];
         std::string request;
-        bool headers_complete = false;
-        bool have_content_length = false;
-        bool too_large = false;
-        size_t header_end = std::string::npos;
-        size_t header_delim = 4; // "\r\n\r\n"
-        size_t content_length = 0;
+        http::Request req;
+        http::ParseStatus status = http::ParseStatus::Incomplete;
         const size_t max_header = api::max_header_bytes();
         const size_t max_body = api::max_body_bytes();
 
@@ -224,133 +237,65 @@ void worker_process(int server_fd, int worker_slot) {
             }
             if (n == 0) break; // peer closed before the request was complete
             request.append(buffer, static_cast<size_t>(n));
-
-            if (!headers_complete) {
-                header_end = request.find("\r\n\r\n");
-                header_delim = 4;
-                if (header_end == std::string::npos) {
-                    header_end = request.find("\n\n");
-                    header_delim = 2;
-                }
-                if (header_end != std::string::npos) {
-                    headers_complete = true;
-                    std::string head = request.substr(0, header_end);
-                    for (char& c : head) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-                    size_t cl = head.find("content-length:");
-                    if (cl != std::string::npos) {
-                        size_t line_end = head.find('\n', cl);
-                        std::string val = head.substr(
-                            cl + 15, line_end == std::string::npos ? std::string::npos : line_end - (cl + 15));
-                        content_length = static_cast<size_t>(strtoul(val.c_str(), nullptr, 10));
-                        have_content_length = true;
-                    }
-                } else if (request.size() > max_header) {
-                    too_large = true;
-                    break;
-                }
-            }
-
-            if (headers_complete) {
-                if (have_content_length && content_length > max_body) {
-                    too_large = true;
-                    break;
-                }
-                size_t body_have = request.size() >= (header_end + header_delim)
-                                       ? request.size() - (header_end + header_delim)
-                                       : 0;
-                if (!have_content_length || body_have >= content_length) break;
-                if (body_have > max_body) {
-                    too_large = true;
-                    break;
-                }
-            }
+            status = http::parse(request, req, max_header, max_body);
+            if (status != http::ParseStatus::Incomplete) break;
         }
 
-        if (too_large) {
-            api::error(new_socket, 413, "request too large");
+        // HSTS is decided per request, from the raw bytes, so rejected requests
+        // over HTTPS still get the policy.
+        api::set_request_is_https(api::forwarded_proto_is_https(request));
+        // Rejected requests keep the strict CSP; only parsed /admin requests get the panel policy.
+        api::set_request_is_panel(false);
+
+        // Rejected requests are logged with a best-effort method and path,
+        // because they never parsed. The query string is dropped by the helper.
+        auto reject = [&](int code, const char* message) {
+            api::error(new_socket, code, message);
             std::string m, p;
             best_effort_request_line(request, m, p);
             long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - req_start).count();
             api::log_access(m, p, "", ms);
-            api::metrics_record(413);
+            api::metrics_record(code);
             close(new_socket);
+        };
+        if (status == http::ParseStatus::TooLarge) {
+            reject(413, "request too large");
             continue;
         }
-
+        // Syntactically invalid request line or header block: 400, worker keeps serving.
+        if (status == http::ParseStatus::Malformed) {
+            reject(400, "malformed request");
+            continue;
+        }
         // A request that never completed (headers or body) is either a stalled
         // client or one that hung up early: respond 408 and close (Task 7.2).
-        bool incomplete = false;
-        if (!headers_complete) {
-            incomplete = true;
-        } else if (have_content_length) {
-            size_t body_have = request.size() >= (header_end + header_delim)
-                                   ? request.size() - (header_end + header_delim)
-                                   : 0;
-            if (body_have < content_length) incomplete = true;
-        }
-        if (incomplete) {
-            api::error(new_socket, 408, "request timeout");
-            std::string m, p;
-            best_effort_request_line(request, m, p);
-            long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - req_start).count();
-            api::log_access(m, p, "", ms);
-            api::metrics_record(408);
-            close(new_socket);
+        if (status == http::ParseStatus::Incomplete) {
+            reject(408, "request timeout");
             continue;
         }
 
-        if (!request.empty()) {
-            
-            std::string method, raw_path, body;
-            size_t first_space = request.find(" ");
-            if (first_space != std::string::npos) {
-                method = request.substr(0, first_space);
-                size_t second_space = request.find(" ", first_space + 1);
-                if (second_space != std::string::npos) {
-                    raw_path = request.substr(first_space + 1, second_space - (first_space + 1));
-                }
-            }
-            size_t body_pos = request.find("\r\n\r\n");
-            if (body_pos != std::string::npos) {
-                body = request.substr(body_pos + 4);
-            }
-
-            // Drop any query string; routes only care about the path.
-            std::string path = raw_path;
-            size_t query_pos = path.find('?');
-            if (query_pos != std::string::npos) path = path.substr(0, query_pos);
+        if (status == http::ParseStatus::Ok) {
+            std::string method = req.method;
+            std::string path = req.path;   // query already dropped by the parser
+            api::set_request_is_panel(path == "/admin" || path.rfind("/admin/", 0) == 0);
+            std::string body = req.body;
 
             std::string auth_token;
-            size_t auth_pos = request.find("Authorization: Bearer ");
-            if (auth_pos != std::string::npos) {
-                size_t auth_end = request.find("\r\n", auth_pos);
-                if (auth_end != std::string::npos) {
-                    auth_token = request.substr(auth_pos + 22, auth_end - (auth_pos + 22));
-                }
+            std::string authorization = req.header("authorization");
+            if (authorization.size() > 7 &&
+                http::detail::to_lower(authorization.substr(0, 7)) == "bearer ") {
+                auth_token = http::detail::trim(authorization.substr(7));
             }
 
             std::string client_ip = inet_ntoa(address.sin_addr);
-            std::string user_agent;
-            size_t ua_pos = request.find("User-Agent: ");
-            if (ua_pos != std::string::npos) {
-                size_t ua_end = request.find("\r\n", ua_pos);
-                if (ua_end != std::string::npos) {
-                    user_agent = request.substr(ua_pos + 12, ua_end - (ua_pos + 12));
-                }
-            }
-            std::string host_hdr;
-            size_t host_pos_hdr = request.find("Host: ");
-            if (host_pos_hdr != std::string::npos) {
-                size_t host_end_hdr = request.find("\r\n", host_pos_hdr);
-                if (host_end_hdr != std::string::npos) {
-                    host_hdr = request.substr(host_pos_hdr + 6, host_end_hdr - (host_pos_hdr + 6));
-                    size_t cpos = host_hdr.find(':');
-                    if (cpos != std::string::npos) host_hdr = host_hdr.substr(0, cpos);
-                    for (char& c : host_hdr) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-                }
-            }
+            std::string user_agent = req.header("user-agent");
+
+            // Host without port, lower case: domains are stored lower case.
+            std::string host_hdr = req.header("host");
+            size_t cpos = host_hdr.find(':');
+            if (cpos != std::string::npos) host_hdr = host_hdr.substr(0, cpos);
+            for (char& c : host_hdr) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
 
             std::string engine_dir = api::engine_dir();
             std::string admin_dir = api::admin_dir();
@@ -366,19 +311,19 @@ void worker_process(int server_fd, int worker_slot) {
             } else if (path == "/healthz") {
                 const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nok";
                 api::record_raw_response(200, 2);
-                send(new_socket, ok, strlen(ok), 0);
+                api::send_response(new_socket, ok);
             } else if (path == "/metrics") {
                 std::string body = api::metrics_json();
                 std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.length()) + "\r\n\r\n" + body;
                 api::record_raw_response(200, body.length());
-                send(new_socket, res.c_str(), res.length(), 0);
+                api::send_response(new_socket, res);
             } else if (path.find("/api/applications") == 0) {
                 auto db = init_db();
                 User app_user{};
                 if (!routes::auth_user(db, auth_token, app_user)) {
                     std::string res = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
                     api::record_raw_response(401, 0);
-                    send(new_socket, res.c_str(), res.length(), 0);
+                    api::send_response(new_socket, res);
                 } else {
                     int user_id = app_user.id;
                     auto role = db.get<Role>(app_user.role_id);
@@ -396,7 +341,7 @@ void worker_process(int server_fd, int worker_slot) {
                         std::string res_body = j_apps.dump();
                         std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(res_body.length()) + "\r\n\r\n" + res_body;
                         api::record_raw_response(200, res_body.length());
-                        send(new_socket, res.c_str(), res.length(), 0);
+                        api::send_response(new_socket, res);
                     } else if (method == "POST") {
                         try {
                             auto payload = json::parse(body);
@@ -405,11 +350,11 @@ void worker_process(int server_fd, int worker_slot) {
                             std::string res_body = json{{"id", app_id}}.dump();
                             std::string res = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(res_body.length()) + "\r\n\r\n" + res_body;
                             api::record_raw_response(201, res_body.length());
-                            send(new_socket, res.c_str(), res.length(), 0);
+                            api::send_response(new_socket, res);
                         } catch(...) {
                             std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
                             api::record_raw_response(400, 0);
-                            send(new_socket, res.c_str(), res.length(), 0);
+                            api::send_response(new_socket, res);
                         }
                     } else if (method == "DELETE") {
                         // Very simple path parsing for id: /api/applications/123
@@ -425,11 +370,11 @@ void worker_process(int server_fd, int worker_slot) {
                             }
                             std::string res = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
                             api::record_raw_response(200, 0);
-                            send(new_socket, res.c_str(), res.length(), 0);
+                            api::send_response(new_socket, res);
                         } catch(...) {
                             std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
                             api::record_raw_response(400, 0);
-                            send(new_socket, res.c_str(), res.length(), 0);
+                            api::send_response(new_socket, res);
                         }
                     }
                 }
@@ -447,7 +392,7 @@ void worker_process(int server_fd, int worker_slot) {
                 if (engine_dir.empty() || !api::valid_domain(domain)) {
                     const char* not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
                     api::record_raw_response(404, 0);
-                    send(new_socket, not_found, strlen(not_found), 0);
+                    api::send_response(new_socket, not_found);
                 } else {
                     std::string resolved = api::safe_join(engine_dir + "/output", domain + sub);
                     serve_static_file(new_socket, resolved);
@@ -457,32 +402,29 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string rel_path = path.substr(6); // remove /admin
                 serve_static_file(new_socket, api::safe_join(admin_dir, rel_path));
             } else {
-                std::string host;
-                size_t host_pos = request.find("Host: ");
-                if (host_pos != std::string::npos) {
-                    size_t host_end = request.find("\r\n", host_pos);
-                    if (host_end != std::string::npos) {
-                        host = request.substr(host_pos + 6, host_end - (host_pos + 6));
-                    }
-                }
-                
+                // Host was normalized above: no port, lower case, header name
+                // matched case-insensitively by the parser.
+                std::string host = host_hdr;
+
                 if (path == "/") path = "/index.html";
-                size_t colon_pos = host.find(":");
-                if (colon_pos != std::string::npos) {
-                    host = host.substr(0, colon_pos);
-                }
-                // Domains are stored lower case; normalize the Host header too.
-                for (char& c : host) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
 
                 // Resolve a user-bound custom domain to its site's generated output.
+                // A bound domain is served only when it is verified, or is a legacy
+                // binding still inside its grace period (task 1.6). Anything else gets
+                // the same neutral 404 as an unknown host.
                 std::string serve_domain = host;
                 if (!host.empty()) {
                     auto bindings = db.get_all<CustomDomain>(
                         sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == host));
                     if (!bindings.empty()) {
-                        try {
-                            serve_domain = db.get<UserSite>(bindings.front().site_id).domain;
-                        } catch (...) {
+                        const CustomDomain& bound = bindings.front();
+                        serve_domain = "";
+                        if (domain_verify::servable(bound.verification_status, bound.grace_until,
+                                                    api::now_epoch())) {
+                            try {
+                                serve_domain = db.get<UserSite>(bound.site_id).domain;
+                            } catch (...) {
+                            }
                         }
                     }
                 }
@@ -526,11 +468,19 @@ int main() {
 
     // LGPD retention: purge expired single-use password reset tokens.
     routes::run_retention(db);
+
+    // Domain verification grace period for bindings that predate it (task 1.6).
+    routes::start_legacy_grace(db);
     
-    // Task 3.2: Implement super user seeding logic
+    // Task 3.2: Implement super user seeding logic.
+    // Task 6.2: credentials come only from the environment and there is no
+    // default password. Missing or weak values fail closed: no admin is created.
     const char* admin_user = getenv("ADMIN_USERNAME");
     const char* admin_pass = getenv("ADMIN_PASSWORD");
-    if (admin_user && admin_pass) {
+    if (!admin_user || !admin_pass || !api::valid_username(admin_user) || !api::valid_password(admin_pass)) {
+        std::cerr << "super user not seeded: set ADMIN_USERNAME (3-32 chars) and ADMIN_PASSWORD (at least 8 chars)"
+                  << std::endl;
+    } else {
         // Ensure 'admin' role exists
         auto roles = db.get_all<Role>(sqlite_orm::where(sqlite_orm::c(&Role::name) == "admin"));
         int admin_role_id = -1;
@@ -618,6 +568,26 @@ int main() {
         }
         worker_pids[i] = pid;
     }
+
+    // Periodic ownership re-check of verified domains (task 1.5). It runs in a
+    // thread of the master, started after the fork so workers do not inherit it.
+    // Each pass opens its own storage handle and resolver state.
+    std::thread([]() {
+        while (true) {
+            long interval = domain_verify::recheck_interval_seconds();
+            // Up to 10% jitter so restarts do not align every deployment's checks.
+            long jitter = static_cast<long>(std::chrono::steady_clock::now().time_since_epoch().count() %
+                                            (interval / 10 + 1));
+            std::this_thread::sleep_for(std::chrono::seconds(interval + jitter));
+            try {
+                auto recheck_db = init_db();
+                int checked = routes::recheck_verified_domains(recheck_db);
+                std::cout << "domain re-check: " << checked << " verified domain(s) checked" << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << "domain re-check failed: " << e.what() << std::endl;
+            }
+        }
+    }).detach();
 
     while (true) {
         int status;

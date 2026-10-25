@@ -95,16 +95,29 @@ inline long deploy_window_seconds() {
     return parsed;
 }
 
-// A timestamp is a decimal epoch-seconds value inside the replay window.
+// Largest amount a signed timestamp may run ahead of the server clock, in
+// seconds. Clock skew is small; a future timestamp widens the replay window.
+inline int64_t deploy_max_future_skew_seconds() {
+    const char* value = std::getenv("DEPLOY_MAX_FUTURE_SKEW");
+    if (!value) return 60;
+    char* end = nullptr;
+    long parsed = std::strtol(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < 0) return 60;
+    return parsed;
+}
+
+// A timestamp is a decimal epoch-seconds value inside the replay window. It may
+// lag the server clock by up to DEPLOY_WINDOW_SECONDS, but may lead it by no
+// more than DEPLOY_MAX_FUTURE_SKEW.
 inline bool timestamp_within_window(const std::string& timestamp) {
     if (timestamp.empty() || timestamp.size() > 20) return false;
     for (char c : timestamp) {
         if (!std::isdigit(static_cast<unsigned char>(c))) return false;
     }
-    long value = std::strtol(timestamp.c_str(), nullptr, 10);
-    long now = api::now_epoch();
-    long diff = value > now ? value - now : now - value;
-    return diff <= deploy_window_seconds();
+    int64_t value = std::strtoll(timestamp.c_str(), nullptr, 10);
+    int64_t now = static_cast<int64_t>(api::now_epoch());
+    if (value > now) return value - now <= deploy_max_future_skew_seconds();
+    return now - value <= deploy_window_seconds();
 }
 
 // --------------------------------------------------------------------------- //

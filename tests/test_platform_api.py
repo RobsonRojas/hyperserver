@@ -39,7 +39,12 @@ ENGINE_OUTPUT = os.path.join(REPO_ROOT, "ai-landing-engine", "output")
 PORT = int(os.environ.get("TEST_EDGE_PORT", "18089"))
 
 # Shared secret the test edge_host is started with; used to sign deploys.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fake_dns import FakeDNS  # noqa: E402
+
 DEPLOY_SECRET = "test-deploy-secret"
+ADMIN_USERNAME = "siteadmin"
+ADMIN_PASSWORD = "adminpass123"
 
 
 def sign_deploy(timestamp: str, body: bytes, secret: str = DEPLOY_SECRET) -> str:
@@ -195,6 +200,14 @@ class PlatformCase(unittest.TestCase):
         env["EDGE_DEV_MODE"] = "1"
         # Keep the stalled-request test (test_30) quick.
         env["EDGE_READ_TIMEOUT_SECONDS"] = "2"
+        # Domain verification resolves TXT records through a fake nameserver the
+        # tests control, and re-checks verified domains every 2 s.
+        cls.dns = FakeDNS().start()
+        env["DOMAIN_VERIFY_NAMESERVER"] = f"127.0.0.1:{cls.dns.port}"
+        env["DOMAIN_RECHECK_INTERVAL_SECONDS"] = "2"
+        # A super user for the administrative domain override (test_45).
+        env["ADMIN_USERNAME"] = ADMIN_USERNAME
+        env["ADMIN_PASSWORD"] = ADMIN_PASSWORD
         cls.server = subprocess.Popen(
             [BINARY],
             cwd=cls.workdir,
@@ -217,6 +230,8 @@ class PlatformCase(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if getattr(cls, "dns", None):
+            cls.dns.stop()
         if cls.server and cls.server.poll() is None:
             try:
                 os.killpg(os.getpgid(cls.server.pid), signal.SIGTERM)
@@ -598,7 +613,12 @@ class PlatformCase(unittest.TestCase):
         )
         self.assertEqual(status, 201, data)
 
-        # A request for the bound domain is served from the owner's site output.
+        # A new binding is pending: not served until the owner publishes the token.
+        status, _ = self.request("GET", "/index.html", headers={"Host": custom})
+        self.assertEqual(status, 404)
+
+        # Once the TXT record is published and verified, the owner's site is served.
+        self.publish_and_verify(token, custom, data)
         status, page = self.request("GET", "/index.html", headers={"Host": custom})
         self.assertEqual(status, 200)
         self.assertIn("<html", page.lower())
@@ -606,6 +626,127 @@ class PlatformCase(unittest.TestCase):
         # An unbound host still 404s.
         status, _ = self.request("GET", "/index.html", headers={"Host": "nobody.example.com"})
         self.assertEqual(status, 404)
+
+    # ------------------------------------------- domain ownership verification
+    def bind_domain(self, token, site_domain=None):
+        """Creates a site and binds a fresh domain to it; returns (domain, response)."""
+        site = site_domain or self.create_site(token, name="Verify Site", template="salon")
+        domain = f"verify-{uuid.uuid4().hex[:8]}.example.com"
+        status, data = self.request("POST", "/api/domains",
+                                    {"site_domain": site, "domain": domain}, token=token)
+        self.assertEqual(status, 201, data)
+        return domain, data
+
+    def txt_value(self, data):
+        return data["domain"]["verification"]["record"]["value"]
+
+    def publish_and_verify(self, token, domain, data):
+        self.dns.set_txt(f"_superserver.{domain}", [self.txt_value(data)])
+        self.addCleanup(self.dns.clear, f"_superserver.{domain}")
+        status, body = self.request("POST", f"/api/domains/{domain}/verify", token=token)
+        self.assertEqual(status, 202, body)
+        self.assertEqual(body["result"], "published", body)
+        return body
+
+    def test_40_new_binding_is_pending_and_shows_txt_record(self):
+        _, _, _, token = self.register()
+        domain, data = self.bind_domain(token)
+        verification = data["domain"]["verification"]
+        self.assertEqual(verification["status"], "pending")
+        self.assertEqual(verification["record"]["name"], f"_superserver.{domain}")
+        self.assertEqual(verification["record"]["type"], "TXT")
+        self.assertGreaterEqual(len(verification["record"]["value"]), 60)
+        self.assertFalse(data["domain"]["served"])
+
+    def test_41_wrong_token_keeps_domain_pending(self):
+        _, _, _, token = self.register()
+        domain, data = self.bind_domain(token)
+        self.dns.set_txt(f"_superserver.{domain}", ["not-the-token"])
+        self.addCleanup(self.dns.clear, f"_superserver.{domain}")
+        status, body = self.request("POST", f"/api/domains/{domain}/verify", token=token)
+        self.assertEqual(status, 202, body)
+        self.assertEqual(body["result"], "missing")
+        self.assertEqual(body["domain"]["verification"]["status"], "pending")
+        status, _ = self.request("GET", "/index.html", headers={"Host": domain})
+        self.assertEqual(status, 404)
+
+    def test_42_dns_failure_preserves_verified_state(self):
+        _, _, _, token = self.register()
+        domain, data = self.bind_domain(token)
+        self.publish_and_verify(token, domain, data)
+        self.dns.set_failure(f"_superserver.{domain}")
+        self.addCleanup(self.dns.clear_failure, f"_superserver.{domain}")
+        status, body = self.request("POST", f"/api/domains/{domain}/verify", token=token)
+        self.assertEqual(status, 202, body)
+        self.assertEqual(body["result"], "unavailable")
+        self.assertEqual(body["domain"]["verification"]["status"], "verified")
+        status, _ = self.request("GET", "/index.html", headers={"Host": domain})
+        self.assertEqual(status, 200)
+
+    def test_43_other_users_cannot_verify_a_domain(self):
+        _, _, _, owner_token = self.register()
+        _, _, _, other_token = self.register()
+        domain, _ = self.bind_domain(owner_token)
+        status, _ = self.request("POST", f"/api/domains/{domain}/verify", token=other_token)
+        self.assertEqual(status, 403)
+
+    def test_44_lost_ownership_is_detected_by_recheck(self):
+        _, _, _, token = self.register()
+        domain, data = self.bind_domain(token)
+        self.publish_and_verify(token, domain, data)
+        # The owner removes the TXT record; the periodic re-check (every 2 s here)
+        # must notice and stop serving the site.
+        self.dns.clear(f"_superserver.{domain}")
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            status, _ = self.request("GET", "/index.html", headers={"Host": domain})
+            if status == 404:
+                break
+            time.sleep(0.5)
+        self.assertEqual(status, 404)
+        status, listing = self.request("GET", "/api/domains", token=token)
+        mine = [d for d in listing["domains"] if d["domain"] == domain][0]
+        self.assertEqual(mine["verification"]["status"], "failed")
+
+    def admin_token(self):
+        status, data = self.request("POST", "/api/login",
+                                    {"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD})
+        self.assertEqual(status, 200, data)
+        return data["token"]
+
+    def test_45_admin_override_is_audited_and_requires_reason(self):
+        _, _, _, token = self.register()
+        domain, _ = self.bind_domain(token)
+        admin = self.admin_token()
+        status, _ = self.request("POST", f"/api/admin/domains/{domain}/verify",
+                                 {"reason": "approved by phone"}, token=token)
+        self.assertEqual(status, 403)
+        status, _ = self.request("POST", f"/api/admin/domains/{domain}/verify", {}, token=admin)
+        self.assertEqual(status, 400)
+        status, data = self.request("POST", f"/api/admin/domains/{domain}/verify",
+                                    {"reason": "approved by phone"}, token=admin)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["domain"]["verification"]["status"], "verified")
+        self.assertEqual(data["domain"]["verification"]["method"], "admin")
+        status, _ = self.request("GET", "/index.html", headers={"Host": domain})
+        self.assertEqual(status, 200)
+
+        status, data = self.request("POST", f"/api/admin/domains/{domain}/revoke",
+                                    {"reason": "abuse report"}, token=admin)
+        self.assertEqual(status, 200, data)
+        status, _ = self.request("GET", "/index.html", headers={"Host": domain})
+        self.assertEqual(status, 404)
+
+        db = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
+        try:
+            actions = [row[0] for row in db.execute(
+                "SELECT action FROM domain_audit WHERE domain = ? ORDER BY id", (domain,))]
+            reasons = [row[0] for row in db.execute(
+                "SELECT reason FROM domain_audit WHERE domain = ? ORDER BY id", (domain,))]
+        finally:
+            db.close()
+        self.assertEqual(actions, ["verify_override", "revoke"])
+        self.assertEqual(reasons, ["approved by phone", "abuse report"])
 
     # --------------------------------------------------- signed deploy
     def _deploy_domain(self):
