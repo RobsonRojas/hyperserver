@@ -1,0 +1,22 @@
+# systemd unit for the production edge host (openspec: add-auto-deploy-on-main).
+# Install on the server as /etc/systemd/system/superserver-edge.service, then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now superserver-edge
+# The deploy script switches /opt/superserver/current and restarts this unit.
+[Unit]
+Description=Superserver edge host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=deploy
+Group=deploy
+# The database and the generated sites live in shared storage, not in the release.
+WorkingDirectory=/opt/superserver/shared
+EnvironmentFile=/etc/superserver/edge.env
+ExecStart=/opt/superserver/current/edge-host/edge_host
+Restart=on-failure
+RestartSec=2
+# Health is checked by the deploy script through /healthz, not by systemd.
+
+[Install]
+WantedBy=multi-user.target

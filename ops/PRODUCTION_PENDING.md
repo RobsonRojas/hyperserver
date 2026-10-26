@@ -92,3 +92,16 @@ seguro da mudança em produção.
 | Domínio pendente não é servido | `curl -H "Host: <dominio-pendente>" http://127.0.0.1:8080/` retorna 404 sem corpo |
 | Reset não vaza token | `grep -c "rst_" <log>` retorna 0 após um pedido de reset |
 | Super usuário criado | log sem `super user not seeded` no primeiro boot |
+
+## Deploy automático da `main` (add-auto-deploy-on-main)
+
+Itens manuais no servidor, antes do primeiro deploy automático. Detalhes em `ops/DEPLOY.md`.
+
+- [ ] Criar o usuário `deploy` sem login interativo e a estrutura `/opt/superserver/{releases,shared/output,shared/logs,shared/state}` com dono `deploy`.
+- [ ] Mover o banco atual para `/opt/superserver/shared/hosting_admin.sqlite` e criar `shared/deploy.conf` com `HEALTH_PORT=8080`.
+- [ ] Instalar `ops/superserver-edge.service` em `/etc/systemd/system/` e habilitar o serviço (depois do primeiro deploy, quando `current` existir).
+- [ ] Regra de `sudoers` para o usuário `deploy`: apenas `systemctl start|stop|restart|status superserver-edge`, sem senha.
+- [ ] Instalar o runner self-hosted do GitHub como usuário `deploy`, com a label `superserver-prod`, restrito a este repositório.
+- [ ] Primeiro deploy manual via `workflow_dispatch` na janela combinada (22h), com o rollback verificado.
+- [ ] Push de teste na `main` confirmando o deploy automático; push que quebra o boot confirmando o rollback automático.
+

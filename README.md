@@ -164,3 +164,7 @@ API: `GET /api/sites/<dominio>/content`, `PUT /api/sites/<dominio>/content` (com
 - `cd ai-landing-engine && python3 -m unittest tests.test_content_contract tests.test_content_api`: engine (contrato do descritor, validação, re-render seletivo).
 - `bash tests/browser/run.sh`: painel em Chrome headless (criação de site e editor). Precisa de Chrome (`CHROME_BIN`) e Node 22 ou superior. É o mesmo job de navegador da CI.
 
+## Deploy automático
+
+Cada push ou merge na `main` que passa na CI é implantado no servidor de produção, por um runner instalado no próprio servidor. O script `ops/deploy-release.sh` compila, valida o candidato no `/healthz`, troca a release e faz rollback sozinho se a nova versão não responder. Detalhes, layout e rollback manual em [ops/DEPLOY.md](ops/DEPLOY.md).
+

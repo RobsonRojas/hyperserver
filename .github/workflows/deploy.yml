@@ -1,0 +1,55 @@
+name: deploy
+
+# Deploys the main branch to production after the CI run for it succeeds
+# (openspec: add-auto-deploy-on-main). The job runs on the self-hosted runner that
+# lives on the production server, so no SSH access and no deploy secret are needed.
+# The server-side script builds, verifies and switches the release, and rolls back
+# automatically if the new version does not answer /healthz.
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit to deploy (defaults to the tip of main)"
+        required: false
+        default: ""
+
+# One production deploy at a time. A newer push replaces a waiting deploy, and a
+# running deploy is never cancelled.
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Gate: set the repository variable DEPLOY_ENABLED=true only in the agreed window.
+    if: >-
+      vars.DEPLOY_ENABLED == 'true' && (
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main'))
+    runs-on: [self-hosted, superserver-prod]
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit to deploy
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.event.inputs.sha || github.sha }}
+          fetch-depth: 1
+
+      - name: Deploy release
+        run: bash ops/deploy-release.sh "$(git rev-parse HEAD)"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Production deploy"
+            echo ""
+            echo "- Commit: \`$(git rev-parse --short HEAD)\`"
+            echo "- Result: \`${{ job.status }}\`"
+            echo ""
+            echo "Last lines of the deploy log on the server are in \`/opt/superserver/shared/logs/deploy.log\`."
+          } >> "$GITHUB_STEP_SUMMARY"

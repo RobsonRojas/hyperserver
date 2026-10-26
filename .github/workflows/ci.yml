@@ -35,6 +35,11 @@ jobs:
       - name: Platform E2E tests
         run: python3 -m unittest discover -s tests -v
 
+      - name: Deploy script and workflow tests (no root, no systemd)
+        run: |
+          pip install pyyaml
+          python3 -m unittest discover -s tests/deploy -v
+
       - name: Engine unit tests (offline, mocked providers)
         run: python3 -m unittest discover -s ai-landing-engine/tests -v
 
