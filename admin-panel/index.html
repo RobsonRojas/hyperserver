@@ -585,8 +585,9 @@ createApp({
             await loadMe()
             if (head === 'profile') view.value = 'profile'
             else if (head === 'password') view.value = 'password'
+            // '#/sites/create' must be checked before the 'sites' list branch, which matches on the first segment only
+            else if (hash === 'sites/create' || head === 'create') { view.value = 'create'; await loadTemplates() }
             else if (head === 'sites') { view.value = 'sites'; await loadSites() }
-            else if (head === 'create') { view.value = 'create'; await loadTemplates() }
             else if (head === 'site') { await loadSites(); await openSiteByDomain(param) }
             else if (head === 'lgpd') { view.value = 'lgpd'; await loadConsents() }
             else view.value = 'dashboard'
