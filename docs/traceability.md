@@ -1,0 +1,38 @@
+# Rastreabilidade: requirements, código e testes
+
+Cada requirement de `openspec/specs/**` que é criado ou alterado por uma mudança precisa de
+uma linha nesta tabela. A checagem roda em `ops/check_traceability.py`, na CI, e falha se
+faltar entrada.
+
+## Processo
+
+1. Ao criar ou alterar um requirement, adicione uma linha abaixo com o nome exato do
+   requirement, a mudança que o introduziu, o código principal e os testes que o cobrem.
+2. Rode `python3 ops/check_traceability.py HEAD~1` localmente antes do commit.
+3. No release, a checagem é repetida e registrada no log da CI. Requirement sem teste
+   correspondente impede o release.
+
+## Tabela
+
+| Requirement | Mudança | Código | Testes |
+| --- | --- | --- | --- |
+| Host Routing and TLS Termination | harden-edge-security-p0 (corrigido em productionize-runtime-p1) | `edge-host/src/main.cpp` | `tests/test_platform_api.py` |
+| Security Response Headers | harden-edge-security-p0 | `edge-host/src/api.h` (`send_response`) | `tests/test_edge_hardening.py` |
+| HTTP Request Parsing Compatibility | harden-edge-security-p0 | `edge-host/src/http_request.h` | `edge-host/tests/test_http_request.cpp`, `tests/test_edge_hardening.py` |
+| Shell-Free Engine Execution | harden-edge-security-p0 | `edge-host/src/api.h` (`run_process`) | `edge-host/tests/test_run_process.cpp` |
+| Signed Deploy Webhook | harden-edge-security-p0 | `edge-host/src/deploy.h` | `tests/test_platform_api.py`, `tests/test_edge_hardening.py` |
+| Domain Ownership Verification | harden-edge-security-p0 | `edge-host/src/domain_verify.h`, `edge-host/src/routes.h` | `tests/test_platform_api.py`, `edge-host/tests/test_domain_verify.cpp` |
+| Administrative Verification Override | harden-edge-security-p0 | `edge-host/src/routes.h` | `tests/test_platform_api.py` |
+| Structured Content Editing | add-site-content-editor | `ai-landing-engine/content_api.py`, `edge-host/src/routes.h` | `tests/test_content_editor.py`, `ai-landing-engine/tests/test_content_api.py`, `tests/browser/` |
+| Field-Level Validation and Error Reporting | add-site-content-editor | `ai-landing-engine/content_api.py` | `ai-landing-engine/tests/test_content_api.py` |
+| Preview and Selective Re-render | add-site-content-editor | `ai-landing-engine/content_api.py` (`affected_pages`) | `ai-landing-engine/tests/test_content_contract.py`, `tests/test_content_editor.py` |
+| Concurrent Edit Protection | add-site-content-editor | `edge-host/src/routes.h` (`handle_content_put`) | `tests/test_content_editor.py` |
+| Content Change Audit Trail | add-site-content-editor | `edge-host/src/routes.h` | `tests/test_content_editor.py` |
+| Editor Works Without the AI Agent | add-site-content-editor | `edge-host/src/routes.h` | `tests/test_content_editor.py` (LLM_ENABLED=false) |
+| Create Site Flow | fix-create-site-route | `admin-panel/index.html` (`route`) | `tests/browser/create_site_check.mjs` |
+| Verified Activation | add-auto-deploy-on-main | `ops/deploy-release.sh` | `tests/deploy/test_deploy_release.py` |
+| Rollback | add-auto-deploy-on-main | `ops/rollback.sh`, `ops/deploy-release.sh` | `tests/deploy/test_deploy_release.py` |
+| Deploy On Main | add-auto-deploy-on-main | `.github/workflows/deploy.yml` | `tests/deploy/test_workflow.py` |
+| Single Deploy At A Time | add-auto-deploy-on-main | `.github/workflows/deploy.yml` (`concurrency`) | `tests/deploy/test_workflow.py` |
+| Secrets Stay On The Server | add-auto-deploy-on-main | `ops/deploy-release.sh` | `tests/deploy/test_deploy_release.py` |
+| JSON Schema Validation | productionize-runtime-p1 (corrigido) | `ai-landing-engine/content_api.py`, `ai-landing-engine/site_agent.py` | `ai-landing-engine/tests/test_content_api.py` |

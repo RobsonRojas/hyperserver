@@ -1,14 +1,14 @@
 # ai-landing-engine Specification
 
 ## Purpose
-Generates highly optimized, semantic static HTML landing pages from user prompts via an external LLM pipeline using strict JSON schemas.
+Generates static HTML sites from templates and structured site data, validated against a strict data schema. An optional LLM customizer (see `ai-site-customizer`) turns free-text instructions into calls from a closed tool catalog; the deterministic path works without it.
 ## Requirements
 ### Requirement: JSON Schema Validation
-The system MUST validate LLM outputs against a predefined JSON schema containing `domain`, `seo`, `branding`, and `sections` before compiling the site.
+The system MUST validate site data against the predefined data schema before rendering, and MUST validate every tool call proposed by the LLM against the tool contract before executing it.
 
 #### Scenario: Invalid LLM output
-- **WHEN** the LLM generates a response missing the `seo.schema_type` property
-- **THEN** the validation fails and the engine retries or aborts the generation process.
+- **WHEN** the LLM proposes a tool call with an unknown tool name or invalid arguments
+- **THEN** the call is rejected, the site stays unchanged, and the request reports no change
 
 ### Requirement: Static Site Assembly
 The system SHALL compile the validated JSON into semantic HTML5 and inline atomic CSS (under 12 KB).

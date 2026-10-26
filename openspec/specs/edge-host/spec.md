@@ -1,7 +1,7 @@
 # edge-host Specification
 
 ## Purpose
-Provides a highly resilient, multi-tenant HTTP edge server with low memory footprint and dynamic SNI support.
+Provides a highly resilient, multi-tenant HTTP edge server with low memory footprint. Requests are routed by the `Host` header; TLS is terminated by Caddy in front of it.
 ## Requirements
 ### Requirement: Process Isolation and Crash Recovery
 The system SHALL isolate worker processes from the supervisor. If a worker crashes, the supervisor SHALL spawn a replacement worker and continue accepting connections without affecting other in-flight requests.
@@ -10,7 +10,7 @@ The system SHALL isolate worker processes from the supervisor. If a worker crash
 - **WHEN** a worker process encounters a segmentation fault
 - **THEN** it logs to stderr, exits cleanly, and the supervisor spawns a replacement worker that continues serving requests
 
-### Requirement: Dynamic SNI and TLS Certificates
+### Requirement: Host Routing and TLS Termination
 The system SHALL route incoming HTTP requests by the `Host` header. TLS/HTTPS termination is provided by a front-end terminator that maps the requested SNI name to the edge host; the edge host itself serves HTTP. Inline certificate issuance (ACME HTTP-01) is out of scope for the current release.
 
 #### Scenario: Routing a mapped host
