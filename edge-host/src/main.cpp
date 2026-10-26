@@ -55,7 +55,7 @@ void serve_static_file(int client_fd, const std::string& filepath) {
     // 404 with no body so we never disclose whether the target file exists.
     int file_fd = filepath.empty() ? -1 : open(filepath.c_str(), O_RDONLY);
     if (file_fd < 0) {
-        const char *not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
+        const char *not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         api::record_raw_response(404, 0);
         api::send_response(client_fd, not_found);
         return;
@@ -64,8 +64,8 @@ void serve_static_file(int client_fd, const std::string& filepath) {
     struct stat stat_buf;
     fstat(file_fd, &stat_buf);
 
-    std::string header = "HTTP/1.1 200 OK\nContent-Type: " + content_type_for(filepath) +
-                         "\nContent-Length: " + std::to_string(stat_buf.st_size) + "\n\n";
+    std::string header = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type_for(filepath) +
+                         "\r\nContent-Length: " + std::to_string(stat_buf.st_size) + "\r\n\r\n";
     api::record_raw_response(200, static_cast<size_t>(stat_buf.st_size));
     api::send_response(client_fd, header);
 
@@ -121,7 +121,8 @@ inline auto init_db() {
                                    make_column("name", &UserSite::name),
                                    make_column("domain", &UserSite::domain),
                                    make_column("template", &UserSite::template_name),
-                                   make_column("created_at", &UserSite::created_at)),
+                                   make_column("created_at", &UserSite::created_at),
+                                   make_column("content_version", &UserSite::content_version)),
                         make_table("consents",
                                    make_column("id", &Consent::id, primary_key().autoincrement()),
                                    make_column("user_id", &Consent::user_id),
@@ -141,6 +142,14 @@ inline auto init_db() {
                                    make_column("verified_at", &CustomDomain::verified_at),
                                    make_column("last_checked_at", &CustomDomain::last_checked_at),
                                    make_column("grace_until", &CustomDomain::grace_until)),
+                        make_table("content_audit",
+                                   make_column("id", &ContentAudit::id, primary_key().autoincrement()),
+                                   make_column("site_id", &ContentAudit::site_id),
+                                   make_column("actor_id", &ContentAudit::actor_id),
+                                   make_column("fields_json", &ContentAudit::fields_json),
+                                   make_column("version", &ContentAudit::version),
+                                   make_column("source", &ContentAudit::source),
+                                   make_column("created_at", &ContentAudit::created_at)),
                         make_table("domain_audit",
                                    make_column("id", &DomainAudit::id, primary_key().autoincrement()),
                                    make_column("domain", &DomainAudit::domain),
@@ -382,6 +391,18 @@ void worker_process(int server_fd, int worker_slot) {
                 // handled by the API router
             } else if (path == "/privacy") {
                 serve_static_file(new_socket, admin_dir + "/privacy.html");
+            } else if (path.rfind("/site-preview/", 0) == 0) {
+                // Unsaved content preview (task 2.1): the token is the capability, and it expires.
+                std::string rest = path.substr(14);
+                size_t slash = rest.find('/');
+                std::string token = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+                std::string sub = (slash == std::string::npos) ? "/index.html" : rest.substr(slash);
+                std::string dir = routes::live_preview_dir(token);
+                if (dir.empty()) {
+                    serve_static_file(new_socket, "");
+                } else {
+                    serve_static_file(new_socket, api::safe_join(dir + "/site", sub));
+                }
             } else if (path.rfind("/site/", 0) == 0) {
                 // Serve a generated user site by path (/site/<domain>/<rest>) so
                 // it can be embedded in the dashboard iframe without Host tricks.
@@ -390,7 +411,7 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string domain = (slash == std::string::npos) ? rest : rest.substr(0, slash);
                 std::string sub = (slash == std::string::npos) ? "/index.html" : rest.substr(slash);
                 if (engine_dir.empty() || !api::valid_domain(domain)) {
-                    const char* not_found = "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n";
+                    const char* not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
                     api::record_raw_response(404, 0);
                     api::send_response(new_socket, not_found);
                 } else {
@@ -450,6 +471,8 @@ void worker_process(int server_fd, int worker_slot) {
 
 
 int main() {
+    // A child process that exits before reading its stdin must not kill the server with SIGPIPE.
+    signal(SIGPIPE, SIG_IGN);
     load_dotenv("../../.env");
 
     // Task 1.2: Establish initial SQLite connection

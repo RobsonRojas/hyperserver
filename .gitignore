@@ -10,3 +10,7 @@ edge-host/*.a
 .env
 __pycache__/
 *.pyc
+
+# Runtime state of the content editor (locks and live previews), not site content
+ai-landing-engine/output/.locks/
+ai-landing-engine/output/.previews/

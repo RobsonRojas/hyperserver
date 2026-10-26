@@ -469,7 +469,7 @@ inline std::string safe_join(const std::string& root, const std::string& rel) {
 // could not be started, timed out, was killed or exceeded the output limit.
 // The command line is never returned to callers.
 inline std::string run_process(const std::vector<std::string>& argv, int timeout_seconds, int& rc,
-                               size_t max_output = 256 * 1024) {
+                               size_t max_output = 256 * 1024, const std::string& input = "") {
     rc = -1;
     if (argv.empty()) return "failed to start command";
 
@@ -481,6 +481,13 @@ inline std::string run_process(const std::vector<std::string>& argv, int timeout
 
     int pipe_fd[2];
     if (pipe(pipe_fd) != 0) return "failed to start command";
+    // stdin carries the payload, never argv: user text must not appear in the process table.
+    int stdin_fd[2];
+    if (pipe(stdin_fd) != 0) {
+        close(pipe_fd[0]);
+        close(pipe_fd[1]);
+        return "failed to start command";
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -491,6 +498,7 @@ inline std::string run_process(const std::vector<std::string>& argv, int timeout
     if (pid == 0) {
         // Child: wire stdout/stderr to the pipe, drop every other inherited
         // descriptor (listening and client sockets, sqlite handles), then exec.
+        dup2(stdin_fd[0], STDIN_FILENO);
         dup2(pipe_fd[1], STDOUT_FILENO);
         dup2(pipe_fd[1], STDERR_FILENO);
         long open_max = sysconf(_SC_OPEN_MAX);
@@ -501,6 +509,17 @@ inline std::string run_process(const std::vector<std::string>& argv, int timeout
     }
 
     close(pipe_fd[1]);
+    close(stdin_fd[0]);
+    // The child reads its whole input before producing output, so this write cannot
+    // deadlock on the pipe buffer. A child that died gets EPIPE, not a signal (SIGPIPE is ignored).
+    size_t written = 0;
+    while (written < input.size()) {
+        ssize_t n = write(stdin_fd[1], input.data() + written, input.size() - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        written += static_cast<size_t>(n);
+    }
+    close(stdin_fd[1]);
     std::string out;
     std::array<char, 4096> buf{};
     bool timed_out = false;

@@ -61,6 +61,18 @@ struct UserSite {
     std::string domain;
     std::string template_name; // column name: "template"
     std::string created_at;
+    long content_version;      // optimistic-concurrency token for the content editor
+};
+
+// Audit entry for an accepted content change (field names and version only).
+struct ContentAudit {
+    int id;
+    int site_id;
+    int actor_id;
+    std::string fields_json;
+    long version;
+    std::string source;
+    std::string created_at;
 };
 
 // Recorded LGPD/GDPR consent.

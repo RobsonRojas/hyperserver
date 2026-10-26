@@ -175,11 +175,107 @@
                             <p class="text-gray-500 text-sm">{{ site.template }} · {{ site.domain }}</p>
                         </div>
                         <div class="flex gap-3">
+                            <a :href="'#/editor/' + site.domain" class="text-blue-600 hover:underline text-sm">Editar conteúdo</a>
                             <a :href="'#/site/' + site.domain" class="text-blue-600 hover:underline text-sm">Abrir</a>
                             <button @click="deleteSite(site)" class="text-red-600 hover:underline text-sm">Excluir</button>
                         </div>
                     </li>
                 </ul>
+            </section>
+
+            <!-- Content editor (add-site-content-editor) -->
+            <section v-else-if="view === 'editor'">
+                <div class="flex justify-between items-center mb-4">
+                    <div>
+                        <h2 class="text-2xl font-bold">Editar conteúdo</h2>
+                        <p class="text-gray-500 text-sm" v-if="editor">{{ editor.domain }} · versão {{ editor.version }}</p>
+                    </div>
+                    <div class="flex gap-3 text-sm">
+                        <a v-if="editor" :href="'#/site/' + editor.domain" class="text-gray-600 hover:underline">Voltar ao site</a>
+                    </div>
+                </div>
+                <div v-if="!editor" class="text-gray-600">Carregando…</div>
+                <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <form @submit.prevent="saveEditor" class="space-y-6" novalidate>
+                        <div v-if="editorDirty" class="text-amber-700 text-sm">Há alterações não salvas.</div>
+                        <div v-if="editor.conflict" class="border border-red-300 bg-red-50 text-red-800 rounded p-3 text-sm">
+                            Este conteúdo foi alterado em outra sessão. Recarregue para ver a versão atual antes de salvar.
+                            <button type="button" @click="reloadEditor" class="underline ml-2">Recarregar</button>
+                        </div>
+                        <div v-if="editor.formError" class="border border-red-300 bg-red-50 text-red-800 rounded p-3 text-sm">{{ editor.formError }}</div>
+
+                        <fieldset class="border rounded p-4 space-y-3">
+                            <legend class="font-bold px-1">Configuração</legend>
+                            <div v-for="f in editorFields('site')" :key="f.path">
+                                <label class="block text-gray-700 font-bold mb-1">{{ f.label }}</label>
+                                <input :value="getByPath(editor.model, f.path)" @input="setByPath(editor.model, f.path, $event.target.value); clearError(f.path)" type="text" class="shadow border rounded w-full py-2 px-3"
+                                       :class="editorError(f.path) ? 'border-red-500' : ''" :aria-invalid="editorError(f.path) ? 'true' : 'false'">
+                                <p v-if="editorError(f.path)" class="text-red-600 text-sm mt-1">{{ editorError(f.path) }}</p>
+                            </div>
+                        </fieldset>
+
+                        <fieldset class="border rounded p-4 space-y-3" v-if="editor.model.site.texts && Object.keys(editor.model.site.texts).length">
+                            <legend class="font-bold px-1">Textos</legend>
+                            <div v-for="key in Object.keys(editor.model.site.texts)" :key="key">
+                                <label class="block text-gray-700 font-bold mb-1" :for="'t-' + key">{{ key }}</label>
+                                <textarea v-if="typeof editor.model.site.texts[key] === 'string'" :id="'t-' + key" v-model="editor.model.site.texts[key]" @input="clearError('site.texts.' + key)" rows="3"
+                                          class="shadow border rounded w-full py-2 px-3" :class="editorError('site.texts.' + key) ? 'border-red-500' : ''"></textarea>
+                                <p v-else class="text-gray-500 text-sm">Conteúdo com estrutura (lista): não editável aqui.</p>
+                                <p v-if="editorError('site.texts.' + key)" class="text-red-600 text-sm mt-1">{{ editorError('site.texts.' + key) }}</p>
+                            </div>
+                        </fieldset>
+
+                        <fieldset class="border rounded p-4 space-y-3">
+                            <legend class="font-bold px-1">Menu</legend>
+                            <div v-for="(entry, i) in editor.model.site.menu" :key="'m' + i" class="flex flex-wrap gap-2 items-start">
+                                <div class="flex-1 min-w-[10rem]">
+                                    <label class="block text-gray-700 text-sm mb-1" :for="'ml-' + i">Rótulo</label>
+                                    <input :id="'ml-' + i" v-model="entry.label" @input="clearError('site.menu[' + i + '].label')" type="text" class="shadow border rounded w-full py-2 px-3">
+                                    <p v-if="editorError('site.menu[' + i + '].label')" class="text-red-600 text-sm">{{ editorError('site.menu[' + i + '].label') }}</p>
+                                </div>
+                                <div class="flex-1 min-w-[10rem]">
+                                    <label class="block text-gray-700 text-sm mb-1" :for="'mh-' + i">Endereço</label>
+                                    <input :id="'mh-' + i" v-model="entry.href" @input="clearError('site.menu[' + i + '].href')" type="text" class="shadow border rounded w-full py-2 px-3">
+                                    <p v-if="editorError('site.menu[' + i + '].href')" class="text-red-600 text-sm">{{ editorError('site.menu[' + i + '].href') }}</p>
+                                </div>
+                                <button type="button" @click="removeMenuEntry(i)" class="text-red-600 hover:underline text-sm mt-6">Remover</button>
+                            </div>
+                            <button type="button" @click="addMenuEntry" class="text-blue-600 hover:underline text-sm">+ Adicionar item de menu</button>
+                        </fieldset>
+
+                        <fieldset class="border rounded p-4 space-y-4" v-if="editor.descriptor.sections.find(x => x.id === 'items')">
+                            <legend class="font-bold px-1">Catálogo</legend>
+                            <p v-if="!editor.model.items.length" class="text-gray-600 text-sm">Nenhum item ainda.</p>
+                            <div v-for="(item, i) in editor.model.items" :key="'it' + i" class="border rounded p-3 space-y-2">
+                                <div class="flex justify-between items-center">
+                                    <span class="font-semibold text-sm">Item {{ i + 1 }}</span>
+                                    <span class="flex gap-3 text-sm">
+                                        <button type="button" :disabled="i === 0" @click="moveItem(i, -1)" class="text-blue-600 hover:underline disabled:opacity-40">Subir</button>
+                                        <button type="button" :disabled="i === editor.model.items.length - 1" @click="moveItem(i, 1)" class="text-blue-600 hover:underline disabled:opacity-40">Descer</button>
+                                        <button type="button" @click="removeItem(i)" class="text-red-600 hover:underline">Remover</button>
+                                    </span>
+                                </div>
+                                <div v-for="f in itemFields()" :key="f.name">
+                                    <label class="block text-gray-700 text-sm mb-1" :for="'i' + i + f.name">{{ f.name }}</label>
+                                    <input :id="'i' + i + f.name" v-model="item[f.name]" @input="clearError('items[' + i + '].' + f.name)" type="text" class="shadow border rounded w-full py-2 px-3">
+                                    <p v-if="editorError('items[' + i + '].' + f.name)" class="text-red-600 text-sm">{{ editorError('items[' + i + '].' + f.name) }}</p>
+                                </div>
+                            </div>
+                            <button type="button" @click="addItem" class="text-blue-600 hover:underline text-sm">+ Adicionar item</button>
+                        </fieldset>
+
+                        <div class="flex gap-3">
+                            <button type="button" @click="previewEditor" :disabled="editor.busy" class="bg-gray-200 hover:bg-gray-300 font-bold py-2 px-4 rounded disabled:opacity-50">Pré-visualizar</button>
+                            <button type="submit" :disabled="editor.busy || !editorDirty" class="bg-green-500 hover:bg-green-700 disabled:opacity-50 text-white font-bold py-2 px-4 rounded">Salvar</button>
+                        </div>
+                    </form>
+
+                    <div class="border rounded overflow-hidden bg-white">
+                        <p class="text-sm text-gray-600 p-2 border-b">Pré-visualização (não publicada)</p>
+                        <iframe v-if="editor.previewUrl" :key="editor.previewUrl" :src="editor.previewUrl" class="w-full" style="height: 70vh"></iframe>
+                        <p v-else class="text-gray-500 p-4 text-sm">Clique em “Pré-visualizar” para ver as alterações antes de salvar.</p>
+                    </div>
+                </div>
             </section>
 
             <!-- Create site -->
@@ -213,6 +309,7 @@
                     </div>
                     <div class="flex gap-3 text-sm">
                         <a :href="'/site/' + currentSite.domain + '/index.html'" target="_blank" class="text-blue-600 hover:underline">Abrir em nova aba</a>
+                        <a :href="'#/editor/' + currentSite.domain" class="text-blue-600 hover:underline">Editar conteúdo</a>
                         <a href="#/sites" class="text-gray-600 hover:underline">Voltar aos sites</a>
                     </div>
                 </div>
@@ -509,6 +606,79 @@ createApp({
             else handleFailure(result)
         }
 
+        // ---------------- content editor (add-site-content-editor) ----------------
+        const editor = ref(null)
+        const editorDirty = computed(() => !!editor.value && JSON.stringify(editor.value.model) !== editor.value.original)
+        const getByPath = (obj, path) => path.replace(/\[(\d+)\]/g, '.$1').split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj)
+        const setByPath = (obj, path, value) => {
+            const keys = path.replace(/\[(\d+)\]/g, '.$1').split('.')
+            const last = keys.pop()
+            const target = keys.reduce((o, k) => o[k], obj)
+            target[last] = value
+        }
+        const editorError = (path) => (editor.value && editor.value.errors[path]) || ''
+        const clearError = (path) => { if (editor.value) delete editor.value.errors[path] }
+        const editorFields = (sectionId) => {
+            const section = editor.value.descriptor.sections.find(x => x.id === sectionId)
+            const labels = { 'site.title': 'Título do site', 'site.header.content': 'Texto do cabeçalho', 'site.header.color': 'Cor do cabeçalho (ex.: #7c3aed)' }
+            return (section ? section.fields : []).map(f => ({ ...f, label: labels[f.path] || f.path }))
+        }
+        const itemFields = () => {
+            const section = editor.value.descriptor.sections.find(x => x.id === 'items')
+            return section ? section.fields.filter(f => f.name !== 'id') : []
+        }
+        const loadEditor = async (domain) => {
+            const result = await api('/api/sites/' + encodeURIComponent(domain) + '/content')
+            if (!result.ok) { handleFailure(result); if (result.status === 404) view.value = 'sites'; return }
+            const model = JSON.parse(JSON.stringify(result.data.content))
+            editor.value = { domain, version: result.data.version, descriptor: result.data.descriptor, model,
+                             original: JSON.stringify(model), errors: {}, formError: '', conflict: false, previewUrl: '', busy: false }
+        }
+        const reloadEditor = async () => { if (editor.value) await loadEditor(editor.value.domain) }
+        const addMenuEntry = () => { editor.value.model.site.menu.push({ label: '', href: '/' }) }
+        const removeMenuEntry = (i) => { editor.value.model.site.menu.splice(i, 1); editor.value.errors = {} }
+        const addItem = () => {
+            const item = { id: '' }
+            itemFields().forEach(f => { item[f.name] = '' })
+            editor.value.model.items.push(item)
+        }
+        const removeItem = (i) => { editor.value.model.items.splice(i, 1); editor.value.errors = {} }
+        const moveItem = (i, delta) => {
+            const items = editor.value.model.items
+            const j = i + delta
+            if (j < 0 || j >= items.length) return
+            ;[items[i], items[j]] = [items[j], items[i]]
+            editor.value.errors = {}
+        }
+        const editorPayload = () => ({ version: editor.value.version, content: editor.value.model })
+        const applyEditorErrors = (errors) => { editor.value.errors = { ...errors }; editor.value.formError = 'Corrija os campos destacados antes de salvar.' }
+        const previewEditor = async () => {
+            editor.value.busy = true
+            const result = await api('/api/sites/' + encodeURIComponent(editor.value.domain) + '/content/preview',
+                                     { method: 'POST', body: JSON.stringify(editorPayload()) })
+            editor.value.busy = false
+            if (result.ok) { editor.value.previewUrl = result.data.url; editor.value.formError = ''; editor.value.errors = {}; return }
+            if (result.status === 422) return applyEditorErrors(result.data.errors)
+            if (result.status === 409) { editor.value.conflict = true; return }
+            editor.value.formError = (result.data && result.data.error) || 'Não foi possível gerar a pré-visualização.'
+        }
+        const saveEditor = async () => {
+            editor.value.busy = true
+            const result = await api('/api/sites/' + encodeURIComponent(editor.value.domain) + '/content',
+                                     { method: 'PUT', body: JSON.stringify(editorPayload()) })
+            editor.value.busy = false
+            if (result.ok) {
+                editor.value.version = result.data.version
+                editor.value.original = JSON.stringify(editor.value.model)
+                editor.value.errors = {}; editor.value.formError = ''; editor.value.conflict = false
+                notify(result.data.changed.length ? 'Conteúdo salvo (versão ' + result.data.version + ').' : 'Nenhuma alteração para salvar.')
+                return
+            }
+            if (result.status === 422) return applyEditorErrors(result.data.errors)
+            if (result.status === 409) { editor.value.conflict = true; editor.value.formError = ''; return }
+            editor.value.formError = (result.data && result.data.error) || 'Não foi possível salvar.'
+        }
+
         const openSite = async (site) => {
             currentSite.value = site
             agentResult.value = null
@@ -574,6 +744,12 @@ createApp({
         }
 
         const route = async () => {
+            if (view.value === 'editor' && editor.value && editorDirty.value && editor.value.domain !== (window.location.hash.split('/')[2] || '')) {
+                if (!window.confirm('Há alterações não salvas neste conteúdo. Sair mesmo assim?')) {
+                    window.history.replaceState(null, '', '#/editor/' + editor.value.domain)
+                    return
+                }
+            }
             const hash = window.location.hash.replace(/^#\/?/, '')
             const [head, param] = [hash.split('/')[0], hash.split('/').slice(1).join('/')]
             if (!token.value) {
@@ -588,6 +764,7 @@ createApp({
             // '#/sites/create' must be checked before the 'sites' list branch, which matches on the first segment only
             else if (hash === 'sites/create' || head === 'create') { view.value = 'create'; await loadTemplates() }
             else if (head === 'sites') { view.value = 'sites'; await loadSites() }
+            else if (head === 'editor') { view.value = 'editor'; await loadEditor(param) }
             else if (head === 'site') { await loadSites(); await openSiteByDomain(param) }
             else if (head === 'lgpd') { view.value = 'lgpd'; await loadConsents() }
             else view.value = 'dashboard'
@@ -595,6 +772,7 @@ createApp({
         }
 
         onMounted(() => {
+            window.addEventListener('beforeunload', (e) => { if (editorDirty.value) { e.preventDefault(); e.returnValue = '' } })
             if (token.value) {
                 if (!window.location.hash || window.location.hash === '#/login') window.location.hash = '#/dashboard'
                 route()
@@ -610,7 +788,9 @@ createApp({
             loading, flash, flashType, recoveryToken, selectedTemplate,
             loginForm, registerForm, recoveryForm, resetForm, profileForm, passwordForm, siteForm, agentForm, domainForm,
             login, register, requestRecovery, resetPassword, logout, saveProfile, changePassword,
-            loadSites, loadDomains, addDomain, removeDomain, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount
+            loadSites, loadDomains, addDomain, removeDomain, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount,
+            editor, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
+            addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
         }
     }
 }).mount('#app')

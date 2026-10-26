@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include <sys/file.h>
+#include <fstream>
 #include <sqlite_orm/sqlite_orm.h>
 
 #include "api.h"
@@ -526,7 +528,7 @@ void handle_create_site(Storage& db, int sock, const User& user, const json& pay
         return;
     }
 
-    UserSite site{-1, user.id, name, domain, tpl, api::now_string()};
+    UserSite site{-1, user.id, name, domain, tpl, api::now_string(), 1};
     int site_id = db.insert(site);
     site.id = site_id;
 
@@ -786,6 +788,273 @@ void start_legacy_grace(Storage& db) {
     }
 }
 
+// --------------------------------------------------------------------------- //
+// Structured content editor (openspec: add-site-content-editor)
+// --------------------------------------------------------------------------- //
+// Engine call for the editor: argv is fixed, the payload travels on stdin.
+inline int content_engine_timeout_seconds() { return 60; }
+
+// Owner (or admin) check shared by both editor endpoints. Returns false after
+// writing the error response.
+template <class Storage>
+bool content_site_for(Storage& db, int sock, const User& user, const std::string& domain, UserSite& site) {
+    if (!find_site(db, domain, site)) {
+        api::error(sock, 404, "site not found");
+        return false;
+    }
+    if (site.user_id != user.id && !user_is_admin(db, user)) {
+        api::error(sock, 403, "you do not own this site");
+        return false;
+    }
+    return true;
+}
+
+template <class Storage>
+void handle_content_get(Storage& db, int sock, const User& user, const std::string& domain) {
+    UserSite site{};
+    if (!content_site_for(db, sock, user, domain, site)) return;
+    std::string engine = api::engine_dir();
+    if (engine.empty()) {
+        api::error(sock, 500, "site engine is not available");
+        return;
+    }
+    int rc = -1;
+    std::string out = api::run_process({"python3", engine + "/content_api.py", "read",
+                                        engine + "/output/" + site.domain},
+                                       content_engine_timeout_seconds(), rc);
+    json result;
+    try {
+        result = json::parse(out);
+    } catch (...) {
+        rc = -1;
+    }
+    if (rc != 0) {
+        api::error(sock, 500, "content is not available");
+        return;
+    }
+    result["version"] = site.content_version;
+    api::ok_json(sock, result);
+}
+
+// PUT /api/sites/{domain}/content  body: {"version": N, "content": {...}}
+// The save is applied only when N is the current version (otherwise 409). The
+// per-site lock serialises it with other writers and with the agent.
+template <class Storage>
+void handle_content_put(Storage& db, int sock, const User& user, const std::string& domain,
+                        const json& payload) {
+    if (!payload.contains("version") || !payload["version"].is_number_integer()) {
+        api::error(sock, 400, "version is required");
+        return;
+    }
+    long expected = payload["version"].get<long>();
+    if (!payload.contains("content") || !payload["content"].is_object()) {
+        api::error(sock, 400, "content is required");
+        return;
+    }
+    UserSite site{};
+    if (!content_site_for(db, sock, user, domain, site)) return;
+    if (!api::rate_limit_allow("content-write:" + std::to_string(user.id))) {
+        api::send_json(sock, "429 Too Many Requests", json{{"error", "too many content changes, slow down"}});
+        return;
+    }
+
+    std::string engine = api::engine_dir();
+    if (engine.empty()) {
+        api::error(sock, 500, "site engine is not available");
+        return;
+    }
+
+    // Serialise writers for this site. The lock file lives outside the site directory.
+    std::string lock_dir = engine + "/output/.locks";
+    std::error_code ec;
+    std::filesystem::create_directories(lock_dir, ec);
+    int lock_fd = open((lock_dir + "/" + site.domain + ".lock").c_str(), O_CREAT | O_RDWR, 0600);
+    if (lock_fd < 0) {
+        api::error(sock, 500, "content update failed");
+        return;
+    }
+    bool locked = false;
+    for (int attempt = 0; attempt < 100 && !locked; ++attempt) {
+        locked = flock(lock_fd, LOCK_EX | LOCK_NB) == 0;
+        if (!locked) usleep(50 * 1000);
+    }
+    if (!locked) {
+        close(lock_fd);
+        api::send_json(sock, "409 Conflict", json{{"error", "site is being updated, try again"}});
+        return;
+    }
+
+    // Re-read the version under the lock: another writer may have finished first.
+    UserSite current{};
+    if (!content_site_for(db, sock, user, domain, current)) {
+        close(lock_fd);
+        return;
+    }
+    if (current.content_version != expected) {
+        close(lock_fd);
+        api::send_json(sock, "409 Conflict",
+                       json{{"error", "content changed since you loaded it; reload and try again"},
+                            {"current_version", current.content_version}});
+        return;
+    }
+
+    int rc = -1;
+    std::string out = api::run_process({"python3", engine + "/content_api.py", "apply",
+                                        engine + "/output/" + current.domain},
+                                       content_engine_timeout_seconds(), rc, 256 * 1024,
+                                       json{{"content", payload["content"]}}.dump());
+    close(lock_fd);  // releases the flock
+
+    json result;
+    try {
+        result = json::parse(out);
+    } catch (...) {
+        result = json::object();
+    }
+    if (rc == 2 && result.contains("errors")) {
+        api::send_json(sock, "422 Unprocessable Entity", json{{"errors", result["errors"]}});
+        return;
+    }
+    if (rc != 0) {
+        api::error(sock, 500, "content update failed");
+        return;
+    }
+
+    json changed = result.value("changed", json::array());
+    if (changed.empty()) {
+        // Nothing differed from the stored content: no new version, nothing audited.
+        api::ok_json(sock, json{{"version", current.content_version}, {"changed", changed}, {"files", json::array()}});
+        return;
+    }
+    current.content_version += 1;
+    db.update(current);
+    db.insert(ContentAudit{-1, current.id, user.id, changed.dump(), current.content_version,
+                           "editor", api::now_string()});
+    api::ok_json(sock, json{{"version", current.content_version}, {"changed", changed},
+                            {"files", result.value("files", json::array())}});
+}
+
+// --------------------------------------------------------------------------- //
+// Preview of unsaved content (openspec: add-site-content-editor, task 2.1)
+// --------------------------------------------------------------------------- //
+// The change is applied to a private copy of the site, which is served under an
+// unguessable token for a short time. The public site is never touched. The token
+// is the capability: an iframe cannot send the Bearer header, and the owner is the
+// only user who receives the URL.
+constexpr long CONTENT_PREVIEW_TTL_SECONDS = 10 * 60;
+
+inline std::string previews_root() {
+    std::string engine = api::engine_dir();
+    return engine.empty() ? std::string() : engine + "/output/.previews";
+}
+
+inline bool valid_preview_token(const std::string& token) {
+    if (token.size() != 64) return false;
+    for (char c : token) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+    }
+    return true;
+}
+
+// Removes preview copies whose time is up. Called on every preview request.
+inline void sweep_expired_previews() {
+    std::string root = previews_root();
+    std::error_code ec;
+    if (root.empty() || !std::filesystem::is_directory(root, ec)) return;
+    long now = api::now_epoch();
+    for (auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        std::ifstream meta(entry.path() / ".expires");
+        long expires = 0;
+        if (!(meta >> expires) || expires < now) std::filesystem::remove_all(entry.path(), ec);
+    }
+}
+
+// Returns the directory of a live preview, or "" when the token is unknown or expired.
+inline std::string live_preview_dir(const std::string& token) {
+    if (!valid_preview_token(token)) return "";
+    std::string root = previews_root();
+    if (root.empty()) return "";
+    std::filesystem::path dir = std::filesystem::path(root) / token;
+    std::ifstream meta(dir / ".expires");
+    long expires = 0;
+    if (!(meta >> expires) || expires < api::now_epoch()) return "";
+    return dir.string();
+}
+
+// POST /api/sites/{domain}/content/preview  body: {"version": N, "content": {...}}
+template <class Storage>
+void handle_content_preview(Storage& db, int sock, const User& user, const std::string& domain,
+                            const json& payload) {
+    if (!payload.contains("version") || !payload["version"].is_number_integer() ||
+        !payload.contains("content") || !payload["content"].is_object()) {
+        api::error(sock, 400, "version and content are required");
+        return;
+    }
+    UserSite site{};
+    if (!content_site_for(db, sock, user, domain, site)) return;
+    if (!api::rate_limit_allow("content-write:" + std::to_string(user.id))) {
+        api::send_json(sock, "429 Too Many Requests", json{{"error", "too many content changes, slow down"}});
+        return;
+    }
+    if (site.content_version != payload["version"].get<long>()) {
+        api::send_json(sock, "409 Conflict",
+                       json{{"error", "content changed since you loaded it; reload and try again"},
+                            {"current_version", site.content_version}});
+        return;
+    }
+    std::string engine = api::engine_dir();
+    std::string root = previews_root();
+    if (engine.empty() || root.empty()) {
+        api::error(sock, 500, "site engine is not available");
+        return;
+    }
+    sweep_expired_previews();
+
+    std::string token = api::random_token("");
+    std::filesystem::path dir = std::filesystem::path(root) / token;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::filesystem::copy(engine + "/output/" + site.domain, dir / "site",
+                          std::filesystem::copy_options::recursive, ec);
+    if (ec) {
+        std::filesystem::remove_all(dir, ec);
+        api::error(sock, 500, "preview is not available");
+        return;
+    }
+
+    int rc = -1;
+    std::string out = api::run_process({"python3", engine + "/content_api.py", "apply",
+                                        (dir / "site").string()},
+                                       content_engine_timeout_seconds(), rc, 256 * 1024,
+                                       json{{"content", payload["content"]}}.dump());
+    json result;
+    try {
+        result = json::parse(out);
+    } catch (...) {
+        result = json::object();
+    }
+    if (rc == 2 && result.contains("errors")) {
+        std::filesystem::remove_all(dir, ec);
+        api::send_json(sock, "422 Unprocessable Entity", json{{"errors", result["errors"]}});
+        return;
+    }
+    if (rc != 0) {
+        std::filesystem::remove_all(dir, ec);
+        api::error(sock, 500, "preview failed");
+        return;
+    }
+
+    long expires = api::now_epoch() + CONTENT_PREVIEW_TTL_SECONDS;
+    {
+        std::ofstream meta(dir / ".expires");
+        meta << expires << "\n";
+    }
+    api::send_json(sock, "201 Created",
+                   json{{"url", "/site-preview/" + token + "/index.html"},
+                        {"expires_at", expires},
+                        {"changed", result.value("changed", json::array())}});
+}
+
 template <class Storage>
 void handle_agent(Storage& db, int sock, const User& user, const json& payload) {
     std::string domain = payload.value("domain", "");
@@ -1008,6 +1277,30 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     if (path.rfind("/api/sites/", 0) == 0 && method == "DELETE") {
         handle_delete_site(db, sock, user, path.substr(11));
         return true;
+    }
+    // /api/sites/{domain}/content/preview
+    if (path.rfind("/api/sites/", 0) == 0 && method == "POST" && path.size() > 27 &&
+        path.compare(path.size() - 16, 16, "/content/preview") == 0) {
+        std::string domain = path.substr(11, path.size() - 11 - 16);
+        if (!domain.empty() && domain.find('/') == std::string::npos) {
+            handle_content_preview(db, sock, user, domain, payload);
+            return true;
+        }
+    }
+    // /api/sites/{domain}/content
+    if (path.rfind("/api/sites/", 0) == 0 && path.size() > 19 &&
+        path.compare(path.size() - 8, 8, "/content") == 0) {
+        std::string domain = path.substr(11, path.size() - 11 - 8);
+        if (!domain.empty() && domain.find('/') == std::string::npos) {
+            if (method == "GET") {
+                handle_content_get(db, sock, user, domain);
+                return true;
+            }
+            if (method == "PUT") {
+                handle_content_put(db, sock, user, domain, payload);
+                return true;
+            }
+        }
     }
     if (path == "/api/domains" && method == "GET") {
         handle_domains_list(db, sock, user);
