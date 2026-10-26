@@ -144,3 +144,23 @@ Também há scripts auxiliares na raiz para cenários de integração com múlti
 ## Domínios customizados
 
 Um domínio só é servido depois que o dono publica um registro TXT `_superserver.<domínio>` com o token retornado pela API (`GET /api/domains`) e o verifica. Ver [ops/DOMAINS.md](ops/DOMAINS.md) para o fluxo, a carência dos domínios antigos e o rollout. Segredos e variáveis de ambiente: [ops/SECRETS.md](ops/SECRETS.md).
+
+## Editor de conteúdo do site
+
+No painel, cada site tem um link **Editar conteúdo** (na lista de sites e na tela do site). O editor permite alterar o título, o texto e a cor do cabeçalho, os textos do site, as entradas do menu e os itens do catálogo (adicionar, remover e reordenar).
+
+- **Validação:** tudo é validado no servidor antes de gravar. Os erros aparecem no campo correspondente, e nada é alterado quando há algum erro. Campos com markup (`<`, `>`) e URLs fora de `/...`, `#...`, `http` e `https` são recusados.
+- **Prévia:** “Pré-visualizar” mostra as alterações num iframe, com uma cópia temporária do site que vale 10 minutos. A página publicada não muda.
+- **Salvar:** só as páginas afetadas são regeneradas. Alterações de itens atualizam a página do item e o catálogo; configuração e textos atualizam todas as páginas. A resposta informa quais páginas foram atualizadas.
+- **Concorrência:** cada site tem uma versão. Se outra sessão salvou antes, o salvamento é recusado com 409 e o painel pede para recarregar.
+- **Auditoria:** cada alteração aceita grava quem mudou, em qual site, quais campos (só os nomes) e a versão.
+- **Sem IA:** o editor é determinístico e funciona com `LLM_ENABLED=false`.
+
+API: `GET /api/sites/<dominio>/content`, `PUT /api/sites/<dominio>/content` (com `version`), `POST /api/sites/<dominio>/content/preview`.
+
+### Testes do editor
+
+- `python3 -m unittest tests.test_content_editor`: API ponta a ponta, com o edge em `LLM_ENABLED=false`.
+- `cd ai-landing-engine && python3 -m unittest tests.test_content_contract tests.test_content_api`: engine (contrato do descritor, validação, re-render seletivo).
+- `bash tests/browser/run.sh`: painel em Chrome headless (criação de site e editor). Precisa de Chrome (`CHROME_BIN`) e Node 22 ou superior. É o mesmo job de navegador da CI.
+

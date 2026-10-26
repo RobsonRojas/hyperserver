@@ -112,16 +112,17 @@ def read_content(site_dir: str) -> dict:
 def describe(content: dict) -> dict:
     """Describes which fields exist and how the UI should render them."""
     fields = [
-        {"path": "site.title", "type": "text", "required": True, "max": MAX_TITLE},
-        {"path": "site.header.content", "type": "text", "required": True, "max": MAX_HEADER},
-        {"path": "site.header.color", "type": "color", "required": True},
+        {"path": "site.title", "label": "Título do site", "type": "text", "required": True, "max": MAX_TITLE},
+        {"path": "site.header.content", "label": "Texto do cabeçalho", "type": "text", "required": True,
+         "max": MAX_HEADER},
+        {"path": "site.header.color", "label": "Cor do cabeçalho (ex.: #7c3aed)", "type": "color", "required": True},
     ]
     menu_fields = [
         {"name": "label", "type": "text", "required": True, "max": MAX_LABEL},
         {"name": "href", "type": "url", "required": True},
     ]
     text_fields = [
-        {"path": f"site.texts.{key}", "type": "textarea", "required": False, "max": MAX_TEXT,
+        {"path": f"site.texts.{key}", "label": key, "type": "textarea", "required": False, "max": MAX_TEXT,
          "readonly": not isinstance(content["site"]["texts"][key], str)}
         for key in sorted(content["site"]["texts"])
     ]
@@ -293,8 +294,44 @@ def changed_fields(before: dict, after: dict) -> list[str]:
     return changed
 
 
+CATALOG_PAGE = "index.html"
+
+
+def affected_pages(changed: list[str], page_keys: list[str]) -> list[str]:
+    """Pages that must be regenerated for the given changed fields.
+
+    Catalog item changes (``items[<id>].*``, additions, removals and reordering) touch
+    only the item's own page and the catalog page. Any other change (title, header,
+    menu, texts) can appear on every page, so it selects all of them. The mapping is
+    deliberately simple: when in doubt, regenerate more, never less.
+    """
+    if not changed:
+        return []
+    item_ids: set[str] = set()
+    catalog = False
+    other = False
+    for field in changed:
+        match = re.match(r"items\[([^\]]+)\]", field)
+        if match:
+            item_ids.add(match.group(1))
+            catalog = True
+        elif field == "items.order":
+            catalog = True
+        else:
+            other = True
+    if other:
+        return list(page_keys)
+    selected = []
+    for key in page_keys:
+        if key == CATALOG_PAGE and catalog:
+            selected.append(key)
+        elif any(key == f"imovel/{item_id}" for item_id in item_ids):
+            selected.append(key)
+    return selected
+
+
 def apply_content(site_dir: str, payload: dict) -> dict:
-    """Validates and writes the editable content. Returns the changed fields and files."""
+    """Validates and writes the editable content. Only affected pages are regenerated."""
     meta = site_render.read_site_meta(site_dir)
     if not meta.get("template"):
         raise ContentError({"site": "o site não tem metadados de template para renderizar"})
@@ -303,17 +340,19 @@ def apply_content(site_dir: str, payload: dict) -> dict:
 
     changed = changed_fields(current, updated)
     if not changed:
-        return {"changed": [], "files": []}
+        return {"changed": [], "files": [], "pages": []}
 
     snapshot = site_agent._snapshot(site_dir)
     try:
-        written = site_render.rerender(
-            site_dir, meta["template"], meta["domain"], updated, only_changed=True
+        rendered = site_render.render_site(meta["template"], meta["domain"], updated)
+        selected = affected_pages(changed, sorted(rendered))
+        written = site_render.write_site(
+            site_dir, {key: rendered[key] for key in selected}, only_changed=True
         )
     except Exception as exc:
         site_agent._restore(site_dir, snapshot)
         raise ContentError({"render": "falha ao gerar as páginas; o site anterior foi mantido"}) from exc
-    return {"changed": changed, "files": written}
+    return {"changed": changed, "files": written, "pages": selected}
 
 
 def _cli(argv: list[str]) -> int:

@@ -931,6 +931,7 @@ void handle_content_put(Storage& db, int sock, const User& user, const std::stri
     db.insert(ContentAudit{-1, current.id, user.id, changed.dump(), current.content_version,
                            "editor", api::now_string()});
     api::ok_json(sock, json{{"version", current.content_version}, {"changed", changed},
+                            {"pages", result.value("pages", json::array())},
                             {"files", result.value("files", json::array())}});
 }
 

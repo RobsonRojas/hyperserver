@@ -207,10 +207,11 @@
                         <fieldset class="border rounded p-4 space-y-3">
                             <legend class="font-bold px-1">Configuração</legend>
                             <div v-for="f in editorFields('site')" :key="f.path">
-                                <label class="block text-gray-700 font-bold mb-1">{{ f.label }}</label>
-                                <input :value="getByPath(editor.model, f.path)" @input="setByPath(editor.model, f.path, $event.target.value); clearError(f.path)" type="text" class="shadow border rounded w-full py-2 px-3"
-                                       :class="editorError(f.path) ? 'border-red-500' : ''" :aria-invalid="editorError(f.path) ? 'true' : 'false'">
-                                <p v-if="editorError(f.path)" class="text-red-600 text-sm mt-1">{{ editorError(f.path) }}</p>
+                                <label :for="'f-' + f.path" class="block text-gray-700 font-bold mb-1">{{ f.label }}</label>
+                                <input :id="'f-' + f.path" :value="getByPath(editor.model, f.path)" @input="setByPath(editor.model, f.path, $event.target.value); clearError(f.path)" type="text" class="shadow border rounded w-full py-2 px-3"
+                                       :class="editorError(f.path) ? 'border-red-500' : ''" :aria-invalid="editorError(f.path) ? 'true' : 'false'"
+                                       :aria-describedby="editorError(f.path) ? 'err-' + f.path : null">
+                                <p v-if="editorError(f.path)" :id="'err-' + f.path" class="text-red-600 text-sm mt-1">{{ editorError(f.path) }}</p>
                             </div>
                         </fieldset>
 
@@ -219,7 +220,8 @@
                             <div v-for="key in Object.keys(editor.model.site.texts)" :key="key">
                                 <label class="block text-gray-700 font-bold mb-1" :for="'t-' + key">{{ key }}</label>
                                 <textarea v-if="typeof editor.model.site.texts[key] === 'string'" :id="'t-' + key" v-model="editor.model.site.texts[key]" @input="clearError('site.texts.' + key)" rows="3"
-                                          class="shadow border rounded w-full py-2 px-3" :class="editorError('site.texts.' + key) ? 'border-red-500' : ''"></textarea>
+                                          class="shadow border rounded w-full py-2 px-3" :class="editorError('site.texts.' + key) ? 'border-red-500' : ''"
+                                          :aria-invalid="editorError('site.texts.' + key) ? 'true' : 'false'"></textarea>
                                 <p v-else class="text-gray-500 text-sm">Conteúdo com estrutura (lista): não editável aqui.</p>
                                 <p v-if="editorError('site.texts.' + key)" class="text-red-600 text-sm mt-1">{{ editorError('site.texts.' + key) }}</p>
                             </div>
@@ -230,12 +232,12 @@
                             <div v-for="(entry, i) in editor.model.site.menu" :key="'m' + i" class="flex flex-wrap gap-2 items-start">
                                 <div class="flex-1 min-w-[10rem]">
                                     <label class="block text-gray-700 text-sm mb-1" :for="'ml-' + i">Rótulo</label>
-                                    <input :id="'ml-' + i" v-model="entry.label" @input="clearError('site.menu[' + i + '].label')" type="text" class="shadow border rounded w-full py-2 px-3">
+                                    <input :id="'ml-' + i" v-model="entry.label" @input="clearError('site.menu[' + i + '].label')" type="text" class="shadow border rounded w-full py-2 px-3" :aria-invalid="editorError('site.menu[' + i + '].label') ? 'true' : 'false'">
                                     <p v-if="editorError('site.menu[' + i + '].label')" class="text-red-600 text-sm">{{ editorError('site.menu[' + i + '].label') }}</p>
                                 </div>
                                 <div class="flex-1 min-w-[10rem]">
                                     <label class="block text-gray-700 text-sm mb-1" :for="'mh-' + i">Endereço</label>
-                                    <input :id="'mh-' + i" v-model="entry.href" @input="clearError('site.menu[' + i + '].href')" type="text" class="shadow border rounded w-full py-2 px-3">
+                                    <input :id="'mh-' + i" v-model="entry.href" @input="clearError('site.menu[' + i + '].href')" type="text" class="shadow border rounded w-full py-2 px-3" :aria-invalid="editorError('site.menu[' + i + '].href') ? 'true' : 'false'">
                                     <p v-if="editorError('site.menu[' + i + '].href')" class="text-red-600 text-sm">{{ editorError('site.menu[' + i + '].href') }}</p>
                                 </div>
                                 <button type="button" @click="removeMenuEntry(i)" class="text-red-600 hover:underline text-sm mt-6">Remover</button>
@@ -250,9 +252,9 @@
                                 <div class="flex justify-between items-center">
                                     <span class="font-semibold text-sm">Item {{ i + 1 }}</span>
                                     <span class="flex gap-3 text-sm">
-                                        <button type="button" :disabled="i === 0" @click="moveItem(i, -1)" class="text-blue-600 hover:underline disabled:opacity-40">Subir</button>
-                                        <button type="button" :disabled="i === editor.model.items.length - 1" @click="moveItem(i, 1)" class="text-blue-600 hover:underline disabled:opacity-40">Descer</button>
-                                        <button type="button" @click="removeItem(i)" class="text-red-600 hover:underline">Remover</button>
+                                        <button type="button" :aria-label="'Subir item ' + (item.id || (i + 1))" :disabled="i === 0" @click="moveItem(i, -1)" class="text-blue-600 hover:underline disabled:opacity-40">Subir</button>
+                                        <button type="button" :aria-label="'Descer item ' + (item.id || (i + 1))" :disabled="i === editor.model.items.length - 1" @click="moveItem(i, 1)" class="text-blue-600 hover:underline disabled:opacity-40">Descer</button>
+                                        <button type="button" :aria-label="'Remover item ' + (item.id || (i + 1))" @click="removeItem(i)" class="text-red-600 hover:underline">Remover</button>
                                     </span>
                                 </div>
                                 <div v-for="f in itemFields()" :key="f.name">
@@ -272,7 +274,7 @@
 
                     <div class="border rounded overflow-hidden bg-white">
                         <p class="text-sm text-gray-600 p-2 border-b">Pré-visualização (não publicada)</p>
-                        <iframe v-if="editor.previewUrl" :key="editor.previewUrl" :src="editor.previewUrl" class="w-full" style="height: 70vh"></iframe>
+                        <iframe v-if="editor.previewUrl" :key="editor.previewUrl" :src="editor.previewUrl" title="Pré-visualização do site (não publicada)" class="w-full" style="height: 70vh"></iframe>
                         <p v-else class="text-gray-500 p-4 text-sm">Clique em “Pré-visualizar” para ver as alterações antes de salvar.</p>
                     </div>
                 </div>
@@ -620,8 +622,7 @@ createApp({
         const clearError = (path) => { if (editor.value) delete editor.value.errors[path] }
         const editorFields = (sectionId) => {
             const section = editor.value.descriptor.sections.find(x => x.id === sectionId)
-            const labels = { 'site.title': 'Título do site', 'site.header.content': 'Texto do cabeçalho', 'site.header.color': 'Cor do cabeçalho (ex.: #7c3aed)' }
-            return (section ? section.fields : []).map(f => ({ ...f, label: labels[f.path] || f.path }))
+            return (section ? section.fields : []).map(f => ({ ...f, label: f.label || f.path }))
         }
         const itemFields = () => {
             const section = editor.value.descriptor.sections.find(x => x.id === 'items')
@@ -651,7 +652,11 @@ createApp({
             editor.value.errors = {}
         }
         const editorPayload = () => ({ version: editor.value.version, content: editor.value.model })
-        const applyEditorErrors = (errors) => { editor.value.errors = { ...errors }; editor.value.formError = 'Corrija os campos destacados antes de salvar.' }
+        const applyEditorErrors = (errors) => {
+            editor.value.errors = { ...errors }
+            editor.value.formError = 'Corrija os campos destacados antes de salvar.'
+            setTimeout(() => { const first = document.querySelector('[aria-invalid="true"]'); if (first) first.focus() }, 0)
+        }
         const previewEditor = async () => {
             editor.value.busy = true
             const result = await api('/api/sites/' + encodeURIComponent(editor.value.domain) + '/content/preview',
@@ -671,7 +676,8 @@ createApp({
                 editor.value.version = result.data.version
                 editor.value.original = JSON.stringify(editor.value.model)
                 editor.value.errors = {}; editor.value.formError = ''; editor.value.conflict = false
-                notify(result.data.changed.length ? 'Conteúdo salvo (versão ' + result.data.version + ').' : 'Nenhuma alteração para salvar.')
+                const pages = (result.data.pages || []).length
+                notify(result.data.changed.length ? 'Conteúdo salvo (versão ' + result.data.version + '); ' + pages + ' página(s) atualizada(s).' : 'Nenhuma alteração para salvar.')
                 return
             }
             if (result.status === 422) return applyEditorErrors(result.data.errors)

@@ -153,7 +153,7 @@ class AtomicityTests(ContentApiCase):
     def test_render_failure_restores_previous_files(self):
         before_page = self.page()
         before_data = self.current()
-        with mock.patch.object(site_render, "rerender", side_effect=RuntimeError("boom")):
+        with mock.patch.object(site_render, "render_site", side_effect=RuntimeError("boom")):
             with self.assertRaises(content_api.ContentError) as ctx:
                 content_api.apply_content(self.site, {"content": {"site": {"header": {"color": "#00ff00"}}}})
         self.assertIn("render", ctx.exception.errors)
@@ -161,7 +161,7 @@ class AtomicityTests(ContentApiCase):
         self.assertEqual(self.current(), before_data)
 
     def test_failed_validation_never_calls_render(self):
-        with mock.patch.object(site_render, "rerender") as render:
+        with mock.patch.object(site_render, "render_site") as render:
             with self.assertRaises(content_api.ContentError):
                 content_api.apply_content(self.site, {"content": {"site": {"title": ""}}})
         render.assert_not_called()

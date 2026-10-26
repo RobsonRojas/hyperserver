@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  # Full pipeline: build the C++ edge host (Release, warnings on) and run the
+  # entire test suite — platform E2E (tests/test_platform_api.py), migrations
+  # (tests/test_migrations.py), engine unit tests and the offline LLM
+  # golden-set eval. Any red test fails the pipeline. No secrets are needed.
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libssl-dev sqlite3
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install engine dependencies
+        run: pip install -r ai-landing-engine/requirements.txt
+
+      - name: Build edge-host (Release)
+        working-directory: edge-host
+        run: |
+          cmake -DCMAKE_BUILD_TYPE=Release .
+          make -j"$(nproc)"
+
+      - name: Platform E2E tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Engine unit tests (offline, mocked providers)
+        run: python3 -m unittest discover -s ai-landing-engine/tests -v
+
+      - name: LLM golden-set eval (deterministic + contract)
+        run: python3 ai-landing-engine/tests/run_eval.py --mode deterministic --mode contract
+
+  # Browser checks for the admin panel (create-site flow and content editor), run in a
+  # real headless Chrome against a freshly built edge host. See tests/browser/run.sh.
+  browser-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libssl-dev sqlite3
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install engine dependencies
+        run: pip install -r ai-landing-engine/requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Build edge-host (Release)
+        working-directory: edge-host
+        run: |
+          cmake -DCMAKE_BUILD_TYPE=Release .
+          make -j"$(nproc)"
+
+      - name: Browser checks (headless Chrome)
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: bash tests/browser/run.sh

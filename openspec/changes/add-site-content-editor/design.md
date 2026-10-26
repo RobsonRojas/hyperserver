@@ -44,6 +44,9 @@ O painel renderiza os formulários a partir de um descritor devolvido por `read_
 ### D6 — Auditoria e permissões
 Tabela `content_audit` (`site_id`, `actor_id`, `fields_json` só com nomes, `version`, `created_at`, `source` = `editor|agent|admin`). Requisições de escrita exigem sessão do dono (ou admin), token CSRF e rate limit por usuário; o editor não altera permissões de domínio nem plano.
 
+### D7 — Proteção contra CSRF (decisão registrada)
+As escritas do editor usam `Authorization: Bearer <token>` e não cookies de sessão. Um navegador não anexa esse cabeçalho a requisições disparadas por outro site, então não existe o vetor clássico de CSRF que o token de formulário cobre. Por isso o editor **não** emite token CSRF. A proteção das escritas é a autenticação por Bearer, a verificação de dono, a versão otimista (409) e o limite de requisições por usuário. Observação: o token de sessão fica em `localStorage`; um XSS é um risco maior que CSRF e está fora desta mudança.
+
 ## Risks / Trade-offs
 
 - [Divergência entre schema Python e UI] → o descritor é gerado a partir do schema e há teste de contrato que valida o payload do editor contra `validate_data`.
