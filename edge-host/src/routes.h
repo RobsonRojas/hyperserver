@@ -181,6 +181,23 @@ inline json custom_domain_json(const CustomDomain& d, const std::string& site_do
 // --------------------------------------------------------------------------- //
 // Handlers
 // --------------------------------------------------------------------------- //
+// Every account gets a subscription. Until billing is switched on, new accounts stay on the internal legacy
+// plan (openspec: add-billing-and-reseller, 1.2), so entitlements always have a plan to read.
+inline void assign_legacy_subscription(long long account_id) {
+    jobs::Db queue;
+    if (!queue) return;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO subscriptions (account_id, plan_version_id, status, period_start, period_end, provider, created_at, updated_at)"
+        " SELECT ?, v.id, 'active', datetime('now'), '9999-12-31 23:59:59', 'none', datetime('now'), datetime('now')"
+        " FROM plans p JOIN plan_versions v ON v.plan_id = p.id AND v.version = 1"
+        " WHERE p.code = 'legacy' AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE account_id = ?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account_id);
+    sqlite3_bind_int64(st, 2, account_id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+}
+
 template <class Storage>
 void handle_register(Storage& db, int sock, const json& payload,
                      const std::string& client_ip, const std::string& user_agent) {
@@ -229,6 +246,7 @@ void handle_register(Storage& db, int sock, const json& payload,
     std::string salt = api::random_salt();
     User user{-1, username, hash_password(password, salt), salt, role_id, email, api::now_string()};
     int user_id = db.insert(user);
+    assign_legacy_subscription(user_id);
 
     // LGPD: record the consent given at registration.
     db.insert(Consent{-1, user_id, "terms_privacy", api::now_string(), client_ip, user_agent});

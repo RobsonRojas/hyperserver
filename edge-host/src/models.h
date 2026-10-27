@@ -18,6 +18,8 @@ struct User {
     int role_id;
     std::string email;
     std::string created_at;
+    std::string account_type = "direct";  // direct | agency (migration 023)
+    int parent_account_id = 0;    // 0 = none (migration 023)
 };
 
 struct Application {
