@@ -28,6 +28,7 @@
 #include <map>
 #include "jobs.h"
 #include "abuse.h"
+#include "billing.h"
 #include "models.h"
 
 namespace routes {
@@ -499,6 +500,30 @@ void handle_templates(int sock) {
     }
 }
 
+inline void send_refusal(int sock, const billing::Refusal& r) {
+    std::string status = r.status == 402 ? "402 Payment Required" : "403 Forbidden";
+    api::send_json(sock, status, json{{"error", r.message}, {"code", r.code}});
+}
+
+// Runs one limit check against the account's plan. Writes the refusal and returns false when blocked.
+inline bool billing_gate(sqlite3* db, int sock, long long account, const std::string& metric, long long current,
+                         long long amount = 1) {
+    billing::Refusal refusal;
+    if (billing::allowed(db, account, metric, current, amount, refusal)) return true;
+    send_refusal(sock, refusal);
+    return false;
+}
+
+template <class Storage>
+long long owned_sites(Storage& db, const User& user) {
+    return static_cast<long long>(db.template count<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::user_id) == user.id)));
+}
+
+template <class Storage>
+long long owned_domains(Storage& db, const User& user) {
+    return static_cast<long long>(db.template count<CustomDomain>(sqlite_orm::where(sqlite_orm::c(&CustomDomain::user_id) == user.id)));
+}
+
 template <class Storage>
 void handle_create_site(Storage& db, int sock, const User& user, const json& payload) {
     std::string name = payload.value("name", "");
@@ -532,6 +557,13 @@ void handle_create_site(Storage& db, int sock, const User& user, const json& pay
     if (engine.empty()) {
         api::error(sock, 500, "site engine is not available");
         return;
+    }
+
+    {
+        // Plan limit for sites (openspec: add-billing-and-reseller, 3.2).
+        jobs::Db queue;
+        if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+        if (!billing_gate(queue.db, sock, user.id, "sites", owned_sites(db, user))) return;
     }
 
     // Derive a unique, DNS-safe domain owned by this user.
@@ -606,6 +638,18 @@ void handle_domains_list(Storage& db, int sock, const User& user) {
 // POST /api/domains — bind a domain/subdomain to a site the caller owns.
 template <class Storage>
 void handle_domain_create(Storage& db, int sock, const User& user, const json& payload) {
+    {
+        // Plan limit and feature for custom domains (openspec: add-billing-and-reseller, 3.2).
+        jobs::Db queue;
+        if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+        billing::Entitlements e = billing::load_entitlements(queue.db, user.id);
+        if (!billing::feature_enabled(e, "custom_domains") && billing::enforcing()) {
+            api::send_json(sock, "403 Forbidden", json{{"error", "custom domains are not part of this plan"},
+                                                       {"code", "plan_feature_unavailable"}});
+            return;
+        }
+        if (!billing_gate(queue.db, sock, user.id, "custom_domains", owned_domains(db, user))) return;
+    }
     std::string domain = lowercase(payload.value("domain", ""));
     std::string site_domain = payload.value("site_domain", "");
 
@@ -2848,6 +2892,16 @@ void handle_form_get(Storage& db, int sock, const User& user, const std::string&
 template <class Storage>
 void handle_form_put(Storage& db, int sock, const User& user, const std::string& domain, const json& payload) {
     if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    if (payload.is_object() && payload.value("enabled", false) && billing::enforcing()) {
+        // Lead forms are a plan feature (openspec: add-billing-and-reseller, 3.2).
+        jobs::Db queue;
+        if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+        if (!billing::feature_enabled(billing::load_entitlements(queue.db, user.id), "form_leads")) {
+            api::send_json(sock, "403 Forbidden", json{{"error", "lead forms are not part of this plan"},
+                                                       {"code", "plan_feature_unavailable"}});
+            return;
+        }
+    }
     std::string engine = api::engine_dir();
     if (engine.empty()) { api::error(sock, 500, "site engine is not available"); return; }
     int rc = -1;
@@ -3329,6 +3383,254 @@ void handle_analytics_export(Storage& db, int sock, const User& user, const std:
     api::send_raw(sock, "200 OK", csv, "text/csv; charset=utf-8");
 }
 
+// ---- Plans, limits and subscriptions (openspec: add-billing-and-reseller, groups 1.3-1.4 and 3) ----
+// Writes what the engine computes for the account's plan. Read on demand; this row is for operators.
+inline void write_entitlements_snapshot(sqlite3* db, long long account) {
+    billing::Entitlements e = billing::load_entitlements(db, account);
+    json snapshot{{"plan", e.plan_code}, {"status", e.status}, {"limits", json::parse(e.limits_json)},
+                  {"features", json::parse(e.features_json)}};
+    std::string source = "sub:" + std::to_string(e.subscription_id) + "/pv:" + std::to_string(e.plan_version_id);
+    std::string dumped = snapshot.dump(), now = api::now_string();
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO entitlements_snapshot (account_id, snapshot_json, source_version, computed_at)"
+                           " VALUES (?, ?, ?, ?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account);
+    sqlite3_bind_text(st, 2, dumped.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, source.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+}
+
+inline bool plan_code_ok(const std::string& c) {
+    if (c.size() < 2 || c.size() > 32) return false;
+    for (char ch : c) if (!(std::islower(static_cast<unsigned char>(ch)) || std::isdigit(static_cast<unsigned char>(ch)) || ch == '-')) return false;
+    return true;
+}
+
+inline const std::vector<std::string>& known_limits() {
+    static const std::vector<std::string> keys = {"sites", "custom_domains", "ai_customizations"};
+    return keys;
+}
+
+inline const std::vector<std::string>& known_features() {
+    static const std::vector<std::string> keys = {"custom_domains", "form_leads", "ai_customizations"};
+    return keys;
+}
+
+// POST /api/admin/plans — {"code": "pro", "name": "Pro"}.
+template <class Storage>
+void handle_plan_create(Storage& db, int sock, const User& user, const json& payload) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    std::string code = payload.is_object() ? payload.value("code", "") : "";
+    std::string name = payload.is_object() ? payload.value("name", "") : "";
+    if (!plan_code_ok(code)) { api::error(sock, 400, "code: 2 to 32 lowercase letters, digits or '-'"); return; }
+    if (name.empty() || name.size() > 120) { api::error(sock, 400, "name: 1 to 120 characters"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "INSERT INTO plans (code, name, created_at) VALUES (?, ?, ?)", -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, now.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) { api::error(sock, 409, "a plan with this code already exists"); return; }
+    abuse::append_audit(queue.db, user.id, "plan_create", code, name);
+    api::send_json(sock, "201 Created", json{{"code", code}, {"name", name}});
+}
+
+// POST /api/admin/plans/{code}/versions — publishes the next version. Versions never change afterwards.
+template <class Storage>
+void handle_plan_publish(Storage& db, int sock, const User& user, const std::string& code, const json& payload) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    if (!payload.is_object() || !payload.contains("price_cents") || !payload["price_cents"].is_number_integer() ||
+        payload["price_cents"].get<long long>() < 0) {
+        api::error(sock, 400, "price_cents: a non-negative integer, in cents");
+        return;
+    }
+    std::string currency = payload.value("currency", "BRL");
+    if (currency.size() != 3) { api::error(sock, 400, "currency: three letters"); return; }
+    long long period_days = payload.value("period_days", 30LL);
+    if (period_days < 0 || period_days > 3660) { api::error(sock, 400, "period_days: 0 to 3660"); return; }
+    json limits = payload.value("limits", json::object()), features = payload.value("features", json::object());
+    if (!limits.is_object() || !features.is_object()) { api::error(sock, 400, "limits and features are objects"); return; }
+    for (auto& [key, value] : limits.items()) {
+        if (std::find(known_limits().begin(), known_limits().end(), key) == known_limits().end() ||
+            !value.is_number_integer() || value.get<long long>() < 0) {
+            api::error(sock, 400, "limits: " + key + " is not a known limit or is not a non-negative integer");
+            return;
+        }
+    }
+    for (auto& [key, value] : features.items()) {
+        if (std::find(known_features().begin(), known_features().end(), key) == known_features().end() || !value.is_boolean()) {
+            api::error(sock, 400, "features: " + key + " is not a known feature or is not true/false");
+            return;
+        }
+    }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT id FROM plans WHERE code = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    bool found = sqlite3_step(st) == SQLITE_ROW;
+    long long plan_id = found ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    if (!found) { api::error(sock, 404, "plan not found"); return; }
+    sqlite3_prepare_v2(queue.db, "SELECT COALESCE(MAX(version), 0) + 1 FROM plan_versions WHERE plan_id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, plan_id);
+    sqlite3_step(st);
+    long long version = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    std::string limits_text = limits.dump(), features_text = features.dump(), now = api::now_string();
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO plan_versions (plan_id, version, price_cents, currency, period_days, limits_json, features_json, published_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, plan_id);
+    sqlite3_bind_int64(st, 2, version);
+    sqlite3_bind_int64(st, 3, payload["price_cents"].get<long long>());
+    sqlite3_bind_text(st, 4, currency.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 5, period_days);
+    sqlite3_bind_text(st, 6, limits_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 7, features_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 8, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    abuse::append_audit(queue.db, user.id, "plan_publish", code, "version " + std::to_string(version));
+    api::send_json(sock, "201 Created", json{{"code", code}, {"version", version}});
+}
+
+// GET /api/plans — the current version of each plan, for the catalogue.
+template <class Storage>
+void handle_plans_list(Storage& db, int sock) {
+    (void)db;
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    json plans = json::array();
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT p.code, p.name, v.version, v.price_cents, v.currency, v.period_days, v.limits_json, v.features_json"
+        " FROM plans p JOIN plan_versions v ON v.plan_id = p.id"
+        " WHERE v.version = (SELECT MAX(version) FROM plan_versions WHERE plan_id = p.id) AND p.code <> 'legacy'"
+        " ORDER BY v.price_cents", -1, &st, nullptr);
+    auto text = [&](int c) {
+        const unsigned char* t = sqlite3_column_text(st, c);
+        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+    };
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        plans.push_back(json{{"code", text(0)}, {"name", text(1)}, {"version", sqlite3_column_int64(st, 2)},
+                             {"price_cents", sqlite3_column_int64(st, 3)}, {"currency", text(4)},
+                             {"period_days", sqlite3_column_int64(st, 5)}, {"limits", json::parse(text(6))},
+                             {"features", json::parse(text(7))}});
+    }
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"plans", plans}});
+}
+
+// POST /api/admin/accounts/{id}/subscription — {"plan": "pro", "trial": false}. Ends the current subscription and
+// starts one on the plan's current version. Pró-rata is not computed yet.
+template <class Storage>
+void handle_subscribe(Storage& db, int sock, const User& user, const std::string& raw_id, const json& payload) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    long long account = 0;
+    try { account = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "account not found"); return; }
+    if (db.template count<User>(sqlite_orm::where(sqlite_orm::c(&User::id) == static_cast<int>(account))) == 0) {
+        api::error(sock, 404, "account not found");
+        return;
+    }
+    std::string plan = payload.is_object() ? payload.value("plan", "") : "";
+    bool trial = payload.is_object() && payload.value("trial", false);
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT v.id, v.period_days FROM plans p JOIN plan_versions v ON v.plan_id = p.id"
+        " WHERE p.code = ? AND v.version = (SELECT MAX(version) FROM plan_versions WHERE plan_id = p.id)", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, plan.c_str(), -1, SQLITE_TRANSIENT);
+    bool found = sqlite3_step(st) == SQLITE_ROW && plan != "legacy";
+    long long version_id = found ? sqlite3_column_int64(st, 0) : 0;
+    long long period_days = found ? sqlite3_column_int64(st, 1) : 0;
+    sqlite3_finalize(st);
+    if (!found) { api::error(sock, 404, "plan not found"); return; }
+
+    long long now = api::now_epoch();
+    std::string start = api::now_string();
+    std::string end = period_days == 0 ? "9999-12-31 23:59:59" : api::format_epoch(now + period_days * 86400);
+    std::string status = trial ? "trialing" : "active";
+    jobs::exec(queue.db, "BEGIN IMMEDIATE");
+    sqlite3_prepare_v2(queue.db,
+        "UPDATE subscriptions SET status = 'canceled', updated_at = ? WHERE account_id = ? AND status <> 'canceled'",
+        -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, start.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, account);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO subscriptions (account_id, plan_version_id, status, period_start, period_end, provider, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, 'none', ?, ?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account);
+    sqlite3_bind_int64(st, 2, version_id);
+    sqlite3_bind_text(st, 3, status.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, start.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, end.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 6, start.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 7, start.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    write_entitlements_snapshot(queue.db, account);
+    abuse::append_audit(queue.db, user.id, "subscription_start", "account-" + std::to_string(account), plan + " " + status);
+    jobs::exec(queue.db, "COMMIT");
+    api::ok_json(sock, json{{"account", account}, {"plan", plan}, {"status", status}});
+}
+
+// POST /api/admin/accounts/{id}/subscription/state — {"to": "past_due"}. Moves the state along the allowed edges only.
+template <class Storage>
+void handle_subscription_state(Storage& db, int sock, const User& user, const std::string& raw_id, const json& payload) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    long long account = 0;
+    try { account = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "account not found"); return; }
+    std::string to = payload.is_object() ? payload.value("to", "") : "";
+    if (!billing::valid_status(to)) { api::error(sock, 400, "to: trialing, active, past_due, suspended or canceled"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    billing::Entitlements e = billing::load_entitlements(queue.db, account);
+    if (!e.has_subscription) {
+        // A canceled subscription is terminal: say so, rather than claiming the account has none.
+        sqlite3_stmt* st = nullptr;
+        sqlite3_prepare_v2(queue.db, "SELECT 1 FROM subscriptions WHERE account_id = ? LIMIT 1", -1, &st, nullptr);
+        sqlite3_bind_int64(st, 1, account);
+        bool ever = sqlite3_step(st) == SQLITE_ROW;
+        sqlite3_finalize(st);
+        if (ever) api::error(sock, 409, "the subscription is canceled and cannot change");
+        else api::error(sock, 404, "account has no subscription");
+        return;
+    }
+    if (!billing::transition_allowed(e.status, to)) {
+        api::error(sock, 409, "transition from " + e.status + " to " + to + " is not allowed");
+        return;
+    }
+    sqlite3_stmt* st = nullptr;
+    std::string now = api::now_string();
+    sqlite3_prepare_v2(queue.db, "UPDATE subscriptions SET status = ?, updated_at = ? WHERE id = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, to.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, e.subscription_id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    write_entitlements_snapshot(queue.db, account);
+    abuse::append_audit(queue.db, user.id, "subscription_state", "account-" + std::to_string(account), e.status + " -> " + to);
+    api::ok_json(sock, json{{"account", account}, {"from", e.status}, {"to", to}});
+}
+
+// GET /api/billing/usage — the caller's plan, usage per metric and whether each one passed 80%.
+template <class Storage>
+void handle_billing_usage(Storage& db, int sock, const User& user) {
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    api::ok_json(sock, billing::usage_report(queue.db, user.id, owned_sites(db, user), owned_domains(db, user)));
+}
+
 template <class Storage>
 bool handle_api(Storage& db, int sock, const std::string& method, const std::string& path,
                 const std::string& body, const std::string& auth_token,
@@ -3495,6 +3797,34 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     }
     if (path.rfind("/api/leads/", 0) == 0 && method == "DELETE") {
         handle_lead_delete(db, sock, user, path.substr(11));
+        return true;
+    }
+    // Plans and subscriptions (openspec: add-billing-and-reseller, 1.3-1.4 and 3.2).
+    if (path == "/api/plans" && method == "GET") {
+        handle_plans_list(db, sock);
+        return true;
+    }
+    if (path == "/api/billing/usage" && method == "GET") {
+        handle_billing_usage(db, sock, user);
+        return true;
+    }
+    if (path == "/api/admin/plans" && method == "POST") {
+        handle_plan_create(db, sock, user, payload);
+        return true;
+    }
+    if (path.rfind("/api/admin/plans/", 0) == 0 && method == "POST" && path.size() > 26 &&
+        path.compare(path.size() - 9, 9, "/versions") == 0) {
+        handle_plan_publish(db, sock, user, path.substr(17, path.size() - 17 - 9), payload);
+        return true;
+    }
+    if (path.rfind("/api/admin/accounts/", 0) == 0 && method == "POST" && path.size() > 31 &&
+        path.compare(path.size() - 13, 13, "/subscription") == 0) {
+        handle_subscribe(db, sock, user, path.substr(20, path.size() - 20 - 13), payload);
+        return true;
+    }
+    if (path.rfind("/api/admin/accounts/", 0) == 0 && method == "POST" && path.size() > 38 &&
+        path.compare(path.size() - 19, 19, "/subscription/state") == 0) {
+        handle_subscription_state(db, sock, user, path.substr(20, path.size() - 20 - 19), payload);
         return true;
     }
     if (path == "/api/sites/import/preview" && method == "POST") {
@@ -3672,6 +4002,11 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         }
     }
     if (path == "/api/agent" && method == "POST") {
+        // AI customisations per cycle (openspec: add-billing-and-reseller, 3.2 and 3.3). Attempts are counted.
+        jobs::Db queue;
+        if (!queue) { api::error(sock, 500, "billing is not available"); return true; }
+        if (!billing_gate(queue.db, sock, user.id, "ai_customizations", billing::counter_value(queue.db, user.id, "ai_customizations"))) return true;
+        billing::counter_add(queue.db, user.id, "ai_customizations", 1);
         handle_agent(db, sock, user, payload);
         return true;
     }

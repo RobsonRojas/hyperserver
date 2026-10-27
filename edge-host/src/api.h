@@ -291,6 +291,16 @@ inline std::string read_file(const std::string& path) {
 // --------------------------------------------------------------------------- //
 inline long now_epoch() { return static_cast<long>(std::time(nullptr)); }
 
+// UTC timestamp for a unix time, same format as now_string.
+inline std::string format_epoch(long long epoch) {
+    std::time_t t = static_cast<std::time_t>(epoch);
+    std::tm tm{};
+    gmtime_r(&t, &tm);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+    return std::string(buf);
+}
+
 inline std::string now_string() {
     std::time_t t = std::time(nullptr);
     std::tm tm{};

@@ -4,7 +4,7 @@
 
 - [x] 1.1 Migrações: `plans`, `plan_versions`, `subscriptions`, `invoices`, `payments`, `billing_events`, `usage_counters`, `entitlements_snapshot` e hierarquia de contas (`type`, `parent_account_id`)
 - [x] 1.2 Backfill de contas existentes como `direct` no plano interno `legacy` sem cobrança
-- [ ] 1.3 Implementar catálogo de planos versionados e API administrativa de publicação
+- [x] 1.3 Implementar catálogo de planos versionados e API administrativa de publicação
 - [ ] 1.4 Implementar máquina de estados da assinatura (`trialing|active|past_due|suspended|canceled`) com períodos, pró-rata e carência
 - [ ] 1.5 Testes de ciclo de vida: trial→active, upgrade/downgrade, falha→past_due→suspended, regularização e cancelamento
 
@@ -20,9 +20,9 @@
 ## 3. Entitlements e uso
 
 - [ ] 3.1 Calcular `entitlements_snapshot` por conta e cachear com invalidação por evento/versão
-- [ ] 3.2 Implementar verificação server-side de limites em criação de site, domínio, customização de IA e formulários, com `403 plan_limit_reached` e `402` para conta suspensa
-- [ ] 3.3 Implementar contadores de uso por ciclo e reset no início do ciclo
-- [ ] 3.4 Implementar aviso ao cruzar o limiar e modo observação (`BILLING_ENFORCEMENT=observe`)
+- [x] 3.2 Implementar verificação server-side de limites em criação de site, domínio, customização de IA e formulários, com `403 plan_limit_reached` e `402` para conta suspensa
+- [x] 3.3 Implementar contadores de uso por ciclo e reset no início do ciclo
+- [x] 3.4 Implementar aviso ao cruzar o limiar e modo observação (`BILLING_ENFORCEMENT=observe`)
 - [ ] 3.5 Testes: limite bloqueia, aviso antecede bloqueio, reset de ciclo, feature desabilitada e conta `legacy`
 
 ## 4. Portal e interface
@@ -56,4 +56,15 @@
 - Testes em `tests/test_billing.py` (5): tabelas, conta nova em `direct` e `legacy`, imutabilidade de versões de plano e de faturas, e backfill.
 
 Ainda não iniciado: catálogo de planos e API (1.3), máquina de estados (1.4), testes de ciclo de vida (1.5), e todos os grupos que dependem do provedor (2, 4.1, 4.5). O grupo 3 (entitlements e uso) pode começar em seguida.
+
+## Progresso (segunda rodada, ainda sem provedor de pagamento)
+
+- 1.3: catálogo e API administrativa: `POST /api/admin/plans`, `POST /api/admin/plans/<code>/versions` (versões imutáveis), `GET /api/plans` (versão atual de cada plano, sem o `legacy`). Só administradores.
+- 1.4 parcial: máquina de estados em `edge-host/src/billing.h` e transições em `POST /api/admin/accounts/<id>/subscription/state`; estado cancelado é terminal (409). Falta pró-rata e o período de carência com prazo automático: hoje a mudança de estado é manual.
+- 1.5 parcial: testes de trial→active, active→past_due→suspended, volta para ativo e cancelamento (`tests/test_plans.py`). Faltam upgrade e downgrade: `POST .../subscription` troca o plano, mas não há teste de troca nem de pró-rata.
+- 3.1 parcial: entitlements são lidos da assinatura a cada verificação, e `entitlements_snapshot` é gravado a cada mudança. Não há cache em memória com invalidação (desvio: a leitura é barata por índice e evita cache desatualizado).
+- 3.2: site, domínio, customização de IA e formulário verificados no servidor; `403 plan_limit_reached`, `403 plan_feature_unavailable` e `402 payment_required` para conta em atraso ou suspensa.
+- 3.3: uso de IA por ciclo mensal (UTC) em `usage_counters`; sites e domínios são contados na tabela. O reset é implícito pela chave do ciclo; não há teste de virada de mês.
+- 3.4: aviso a partir de 80% em `GET /api/billing/usage`; `BILLING_ENFORCEMENT=observe` registra e informa sem bloquear.
+- 3.5 parcial: testes de limite, aviso, feature indisponível, conta legacy sem limite e modo observação (10 testes em `tests/test_plans.py`). Falta o teste de virada de ciclo.
 
