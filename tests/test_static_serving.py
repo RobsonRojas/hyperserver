@@ -154,5 +154,29 @@ class StaticServingTests(unittest.TestCase):
         raise RuntimeError("edge_host did not start")
 
 
+class PanelRouteTests(unittest.TestCase):
+    """The panel is opened as /admin, /admin/ or /admin/index.html (the guides use /admin/)."""
+
+    server = None
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(BINARY):
+            raise unittest.SkipTest(f"edge_host binary not found at {BINARY}; build it first")
+        cls.workdir = tempfile.mkdtemp(prefix="panel-route-")
+        StaticServingTests.workdir = cls.workdir
+        cls.server = StaticServingTests.start_on(PORT + 7, {})
+
+    @classmethod
+    def tearDownClass(cls):
+        StaticServingTests.stop(cls.server)
+        shutil.rmtree(cls.workdir, ignore_errors=True)
+
+    def test_panel_paths_all_open_the_panel(self):
+        for path in ("/admin", "/admin/", "/admin/index.html"):
+            status, _, _ = get(path, port=PORT + 7)
+            self.assertEqual(status, 200, path)
+
+
 if __name__ == "__main__":
     unittest.main()

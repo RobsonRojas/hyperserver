@@ -104,3 +104,42 @@ jobs:
         env:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
         run: bash tests/browser/run.sh
+
+  # Container image: build, start with a temporary database, smoke test, then remove everything
+  # (openspec: productionize-runtime-p1, 6.5). The image is not pushed (see ops/CONTAINERS.md).
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t superserver:${{ github.sha }} .
+
+      - name: Start container with a temporary database
+        run: |
+          docker run -d --name ss-ci -p 127.0.0.1:18300:8080 \
+            -e ADMIN_USERNAME=admin -e ADMIN_PASSWORD=ci-admin-password -e DEPLOY_SECRET=ci \
+            superserver:${{ github.sha }}
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18300/healthz | grep -q '^ok$'; then break; fi
+            sleep 1
+          done
+
+      - name: Smoke test (health, panel, site generation)
+        run: |
+          curl -fsS http://127.0.0.1:18300/healthz | grep -q '^ok$'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18300/admin/)" = "200"
+          B=http://127.0.0.1:18300
+          J='Content-Type: application/json'
+          curl -fsS -X POST $B/api/register -H "$J" -d '{"username":"ciuser","password":"senha12345","email":"ci@example.test","consent":true,"privacy_accepted":true}' > /dev/null
+          T=$(curl -fsS -X POST $B/api/login -H "$J" -d '{"username":"ciuser","password":"senha12345"}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])')
+          D=$(curl -fsS -X POST $B/api/sites -H "$J" -H "Authorization: Bearer $T" -d '{"name":"CI Site","template":"salon"}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["site"]["domain"])')
+          test "$(curl -s -o /dev/null -w '%{http_code}' $B/site/$D/index.html)" = "200"
+          docker exec ss-ci test -f /app/ai-landing-engine/output/$D/index.html.br
+
+      - name: Remove container and temporary data
+        if: always()
+        run: |
+          docker logs ss-ci || true
+          docker rm -f ss-ci || true
+

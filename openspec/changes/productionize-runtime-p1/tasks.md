@@ -45,12 +45,12 @@
 
 ## 6. Empacotamento container
 
-- [ ] 6.1 Criar `Dockerfile` multi-stage (build Release → runtime slim) com usuário non-root, `HEALTHCHECK`, `tini` e versões pinadas
-- [ ] 6.2 Criar `docker-compose.yml` com edge, Caddy, rede interna e volumes de dados/sites/certs/logs
-- [ ] 6.3 Ajustar Caddyfile para o serviço `edge` e garantir que portas internas não sejam publicadas
-- [ ] 6.4 Implementar versionamento por tag imutável e documentar rollback por referência de imagem
-- [ ] 6.5 CI: build da imagem, subida com SQLite temporário, smoke test de `/healthz` e de site estático
-- [ ] 6.6 `.dockerignore`, documentação de migração systemd → compose e convivência dos dois modos
+- [x] 6.1 Criar `Dockerfile` multi-stage (build Release → runtime slim) com usuário non-root, `HEALTHCHECK`, `tini` e versões pinadas
+- [x] 6.2 Criar `docker-compose.yml` com edge, Caddy, rede interna e volumes de dados/sites/certs/logs
+- [x] 6.3 Ajustar Caddyfile para o serviço `edge` e garantir que portas internas não sejam publicadas
+- [x] 6.4 Implementar versionamento por tag imutável e documentar rollback por referência de imagem
+- [x] 6.5 CI: build da imagem, subida com SQLite temporário, smoke test de `/healthz` e de site estático
+- [x] 6.6 `.dockerignore`, documentação de migração systemd → compose e convivência dos dois modos
 
 ## 7. Validação final
 

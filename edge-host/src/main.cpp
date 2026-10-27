@@ -553,7 +553,8 @@ void worker_process(int server_fd, int worker_slot) {
                     serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
                 }
             } else if (path.find("/admin") == 0) {
-                if (path == "/admin") path = "/admin/index.html";
+                // "/admin" and "/admin/" both open the panel (the guides use the trailing slash).
+                if (path == "/admin" || path == "/admin/") path = "/admin/index.html";
                 std::string rel_path = path.substr(6); // remove /admin
                 serve_static_file(new_socket, api::safe_join(admin_dir, rel_path));
             } else {

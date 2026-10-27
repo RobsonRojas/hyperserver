@@ -1,0 +1,54 @@
+# Superserver in containers (openspec: productionize-runtime-p1, 6.2-6.4).
+# Secrets stay outside the repository: the env file is read from SUPERSERVER_ENV_FILE.
+# Versions are immutable tags: set SUPERSERVER_TAG to a commit SHA, and roll back by setting
+# it to the previous tag (see ops/CONTAINERS.md).
+services:
+  edge:
+    build: .
+    image: superserver:${SUPERSERVER_TAG:-local}
+    env_file: ${SUPERSERVER_ENV_FILE:-/etc/superserver/edge.env}
+    environment:
+      EDGE_BIND: 0.0.0.0
+      EDGE_PORT: 8080
+      TLS_TERMINATED: "true"
+    volumes:
+      - superserver_data:/data
+      - superserver_sites:/app/ai-landing-engine/output
+    networks:
+      - internal
+    expose:
+      - "8080"
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  caddy:
+    image: caddy:2.8.4
+    depends_on:
+      - edge
+    environment:
+      SUPERSERVER_HOST: ${SUPERSERVER_HOST:?set SUPERSERVER_HOST}
+      CADDY_EMAIL: ${CADDY_EMAIL:?set CADDY_EMAIL}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./ops/Caddyfile.compose:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - superserver_logs:/var/log/caddy
+    networks:
+      - internal
+      - public
+    restart: unless-stopped
+
+# The edge keeps outbound access (SMTP, LLM providers); only Caddy publishes ports.
+networks:
+  internal:
+  public:
+
+volumes:
+  superserver_data:
+  superserver_sites:
+  superserver_logs:
+  caddy_data:
+  caddy_config:

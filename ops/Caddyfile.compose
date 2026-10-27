@@ -1,0 +1,26 @@
+# Caddy in front of the edge container (openspec: productionize-runtime-p1, 6.3).
+# Only Caddy publishes ports; the edge is reached on the internal network as edge:8080.
+{
+  email {$CADDY_EMAIL}
+}
+
+{$SUPERSERVER_HOST} {
+  encode gzip
+  log {
+    output file /var/log/caddy/superserver.access.log
+    format json
+  }
+
+  # Health and metrics stay internal: they are not routed from the public side.
+  @internal path /healthz /metrics
+  respond @internal 404
+
+  reverse_proxy edge:8080 {
+    header_up X-Forwarded-Proto https
+    header_up X-Forwarded-For {remote_host}
+  }
+}
+
+http://{$SUPERSERVER_HOST} {
+  redir https://{host}{uri} permanent
+}
