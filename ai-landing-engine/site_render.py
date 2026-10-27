@@ -317,6 +317,22 @@ def set_form(site_dir: str, form: dict) -> dict:
     return result
 
 
+def set_seo(site_dir: str, settings: dict) -> dict:
+    """Saves the owner's SEO settings in the site data and publishes the site again."""
+    data = read_site_data(site_dir)
+    cleaned = seo.normalize_settings(settings)
+    data.setdefault("site", {})["seo"] = cleaned
+    result = publish_rerender(site_dir, data)
+    result["seo"] = cleaned
+    return result
+
+
+def read_settings(site_dir: str) -> dict:
+    """The owner's current form and SEO settings as stored in the site data."""
+    site = read_site_data(site_dir).get("site", {}) or {}
+    return {"form": site.get("form") or {}, "seo": site.get("seo") or {}}
+
+
 def _cli(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -339,6 +355,14 @@ def _cli(argv: list[str] | None = None) -> int:
     p_form = sub.add_parser("form-set", help="save lead-form settings (JSON on stdin) and re-render")
     p_form.add_argument("--site-dir", required=True)
     p_form.set_defaults(func=lambda a: _cmd_form_set(a))
+
+    p_seo = sub.add_parser("seo-set", help="save SEO settings (JSON on stdin) and re-render")
+    p_seo.add_argument("--site-dir", required=True)
+    p_seo.set_defaults(func=lambda a: _cmd_seo_set(a))
+
+    p_read = sub.add_parser("settings-get", help="print the stored form and SEO settings")
+    p_read.add_argument("--site-dir", required=True)
+    p_read.set_defaults(func=lambda a: _cmd_settings_get(a))
 
     p_serve = sub.add_parser("serve", help="serve a generated site directory over HTTP")
     p_serve.add_argument("--dir", required=True)
@@ -378,6 +402,25 @@ def _cmd_form_set(args) -> int:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         return 3
     print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_seo_set(args) -> int:
+    import json
+
+    try:
+        result = set_seo(args.site_dir, json.load(sys.stdin))
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 3
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_settings_get(args) -> int:
+    import json
+
+    print(json.dumps(read_settings(args.site_dir), ensure_ascii=False))
     return 0
 
 

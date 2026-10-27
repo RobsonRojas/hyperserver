@@ -25,16 +25,16 @@
 - [x] 3.1 Gerar `sitemap.xml` com home, catálogo e itens, usando domínio canônico verificado ou subdomínio da plataforma
 - [x] 3.2 Gerar `robots.txt` padrão (allow público, disallow admin, referência ao sitemap) preservando customização do dono
 - [x] 3.3 Adicionar canonical, meta description, Open Graph, Twitter Cards e JSON-LD por template
-- [ ] 3.4 Implementar token de verificação do Search Console (meta/arquivo) e status no painel
+- [x] 3.4 Implementar token de verificação do Search Console (meta/arquivo) e status no painel
 - [ ] 3.5 Disparar re-render quando um domínio for verificado/revogado para atualizar canonical e sitemap
 - [x] 3.6 Testes: sitemap sem URLs quebradas, remoção de item sai do sitemap, robots preservado, metadata válida e verificação servida
 
 ## 4. Configuração, privacidade e validação
 
-- [ ] 4.1 Telas de configuração de formulário e SEO por site com validação
-- [ ] 4.2 Documentar finalidade/base legal e retenção de leads e analytics na política de privacidade
-- [ ] 4.3 Adicionar flags `LEAD_FORMS_ENABLED`, `ANALYTICS_ENABLED`, `SEO_GENERATION_ENABLED` e documentar rollback
-- [ ] 4.4 Rodar suíte completa e validar E2E de formulário→lead→notificação→exportação e de geração de SEO
+- [x] 4.1 Telas de configuração de formulário e SEO por site com validação
+- [x] 4.2 Documentar finalidade/base legal e retenção de leads e analytics na política de privacidade
+- [x] 4.3 Adicionar flags `LEAD_FORMS_ENABLED`, `ANALYTICS_ENABLED`, `SEO_GENERATION_ENABLED` e documentar rollback
+- [x] 4.4 Rodar suíte completa e validar E2E de formulário→lead→notificação→exportação e de geração de SEO
 
 ## Progresso (checkpoint)
 
@@ -70,4 +70,22 @@ Correção encontrada durante o grupo: o worker de notificações rodava na mest
 - 2.6 parcial: testes em `tests/test_analytics.py` (6) cobrem contagem, bots e assets, visitante repetido, ausência de cookie e de IP bruto, escopo por dono e janela de 30 dias. Faltam o teste de troca de salt entre dias e o de expurgo de 48 h (dependem de relógio).
 
 Correções encontradas no grupo: requisições a diretório (ex.: /site/<domain>/) recebiam 200 com corpo vazio, porque o arquivo do diretório era enviado como se fosse um arquivo. Agora o diretório é servido como o seu index.html.
+
+## Progresso do grupo 4 (configuração, privacidade, flags, validação)
+
+- 4.1: tela `admin-panel/site-settings.html` (formulário, SEO, leads, analytics por site). Endpoints do dono: `GET/PUT /api/sites/<domain>/seo`, validados e publicados pelo motor (`seo-set`). Status da verificação na tela e no endpoint.
+- 3.4: status e método da verificação (tag meta) no painel e em `GET /api/sites/<domain>/seo`.
+- 4.2: ROPA com `lead_capture` e `site_analytics`; política de privacidade com finalidades, base legal, prazos e a regra de não guardar IP.
+- 4.3: chaves `LEAD_FORMS_ENABLED`, `ANALYTICS_ENABLED` e `SEO_GENERATION_ENABLED` (edge e motor, mesmas regras de valor). Rollback em `ops/GROWTH.md`.
+- 4.4: validação ponta a ponta: formulário → lead → aviso ao dono → exportação (`tests/test_leads.py`); visita → relatório (`tests/test_analytics.py`); flags desligadas (`tests/test_growth_settings.py`). Suíte afetada: 165 testes do edge e 94 do motor, todos passando.
+
+## Pendências da mudança (ainda abertas)
+
+- 3.5: re-render disparado pela verificação ou revogação de domínio (não feito).
+- 1.4: pontuação mínima de spam (não feita).
+- 1.6: filtro por status e tela de detalhe de lead (não feitos).
+- 1.8: testes de rate limit, site suspenso e expurgo de leads (não feitos).
+- 2.5: relatório de analytics com referrers e dispositivos na tela (hoje a tela mostra visitas e páginas; referrers e dispositivos só pela API).
+- 2.6: teste de troca de salt entre dias e de expurgo de 48 horas (dependem de relógio).
+- 1.7: verificação automatizada de que não há dados pessoais nos logs de acesso e de erro.
 

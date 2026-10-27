@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Configurar site — SuperServer</title>
+    <style>
+        :root { --bg: #f3f4f6; --fg: #1f2937; --card: #ffffff; --muted: #6b7280; --line: #e5e7eb; --accent: #1f2937; --link: #2563eb; --bad: #991b1b; --ok: #065f46; }
+        @media (prefers-color-scheme: dark) {
+            :root:not([data-theme="light"]) { --bg: #111827; --fg: #e5e7eb; --card: #1f2937; --muted: #9ca3af; --line: #374151; --accent: #e5e7eb; --link: #93c5fd; --bad: #fca5a5; --ok: #6ee7b7; }
+        }
+        body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); }
+        header { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between; padding: 1rem 1.25rem; background: var(--card); border-bottom: 1px solid var(--line); }
+        header h1 { font-size: 1.2rem; margin: 0; }
+        header a { color: var(--link); }
+        main { display: grid; gap: 1rem; padding: 1rem; max-width: 64rem; margin: 0 auto; }
+        section { background: var(--card); border: 1px solid var(--line); border-radius: .5rem; padding: 1rem; }
+        section h2 { font-size: 1rem; margin: 0 0 .75rem; }
+        label { display: block; font-weight: 600; margin-top: .8rem; font-size: .92rem; }
+        input, select, textarea { font: inherit; padding: .45rem .55rem; border: 1px solid var(--line); border-radius: .375rem; background: var(--bg); color: var(--fg); box-sizing: border-box; width: 100%; margin-top: .25rem; }
+        textarea { min-height: 4.5rem; }
+        .inline { display: flex; gap: .5rem; align-items: center; margin-top: .35rem; font-weight: 400; }
+        .inline input { width: auto; margin: 0; }
+        .fieldset { border: 0; padding: 0; margin: .8rem 0 0; }
+        .fieldset legend { font-weight: 600; font-size: .92rem; margin-bottom: .25rem; }
+        button { font: inherit; font-weight: 600; padding: .45rem .8rem; border-radius: .375rem; border: 1px solid var(--accent); background: var(--accent); color: var(--card); cursor: pointer; margin-top: .9rem; margin-right: .4rem; }
+        button.secondary { background: transparent; color: var(--fg); border-color: var(--line); }
+        button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+        button[disabled] { opacity: .5; cursor: default; }
+        .muted { color: var(--muted); font-size: .85rem; }
+        .msg { margin-top: .6rem; font-size: .9rem; }
+        .msg.ok { color: var(--ok); }
+        .msg.err { color: var(--bad); }
+        table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+        th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; vertical-align: top; }
+        th { color: var(--muted); font-weight: 600; }
+        .grid2 { display: grid; gap: 1rem; }
+        @media (min-width: 800px) { .grid2 { grid-template-columns: 1fr 1fr; } }
+        .hidden { display: none; }
+        .stats { display: flex; gap: 1.5rem; flex-wrap: wrap; margin: .5rem 0; }
+        .stats strong { font-size: 1.4rem; display: block; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Configurar site</h1>
+    <nav class="muted"><a href="/admin/#/sites">Meus sites</a> · <a href="/admin/moderation.html">Moderação</a> · <a href="/privacy">Privacidade</a></nav>
+</header>
+
+<div id="signed-out" class="hidden" style="padding:1rem;max-width:40rem;margin:0 auto">
+    <section>
+        <h2>Entre para continuar</h2>
+        <p class="muted">Entre pelo <a href="/admin/#/login">painel</a> e volte aqui.</p>
+    </section>
+</div>
+
+<main id="app">
+    <section>
+        <label for="site-select">Site</label>
+        <select id="site-select" aria-label="Escolher o site"></select>
+        <p class="muted" id="site-note"></p>
+    </section>
+
+    <div class="grid2">
+        <section id="form-section">
+            <h2>Formulário de contato (leads)</h2>
+            <label class="inline"><input type="checkbox" id="form-enabled"> Mostrar o formulário na página inicial</label>
+            <fieldset class="fieldset">
+                <legend>Campos</legend>
+                <label class="inline"><input type="checkbox" class="field" value="name"> Nome</label>
+                <label class="inline"><input type="checkbox" class="field" value="email"> E-mail</label>
+                <label class="inline"><input type="checkbox" class="field" value="phone"> Telefone</label>
+                <label class="inline"><input type="checkbox" class="field" value="message"> Mensagem</label>
+            </fieldset>
+            <fieldset class="fieldset">
+                <legend>Obrigatórios</legend>
+                <label class="inline"><input type="checkbox" class="required" value="name"> Nome</label>
+                <label class="inline"><input type="checkbox" class="required" value="email"> E-mail</label>
+                <label class="inline"><input type="checkbox" class="required" value="phone"> Telefone</label>
+                <label class="inline"><input type="checkbox" class="required" value="message"> Mensagem</label>
+            </fieldset>
+            <label for="consent-text">Texto do consentimento</label>
+            <textarea id="consent-text" maxlength="500"></textarea>
+            <label for="consent-version">Versão do consentimento</label>
+            <input id="consent-version" maxlength="32">
+            <label for="notify-email">E-mail para avisos de novo lead</label>
+            <input id="notify-email" type="email" maxlength="254">
+            <label for="retention-days">Guardar leads por (dias)</label>
+            <input id="retention-days" type="number" min="30" max="3650">
+            <p class="muted">Mínimo de 30 dias. Passado o prazo, o lead é apagado automaticamente.</p>
+            <button id="form-save">Salvar formulário</button>
+            <div class="msg" id="form-msg" role="status" aria-live="polite"></div>
+        </section>
+
+        <section id="seo-section">
+            <h2>SEO e verificação</h2>
+            <label for="seo-verification">Token de verificação do Search Console</label>
+            <input id="seo-verification" maxlength="128" placeholder="ex.: abcDEF123_-.token">
+            <p class="muted" id="seo-status"></p>
+            <label for="seo-canonical">Domínio canônico (opcional, verificado por você)</label>
+            <input id="seo-canonical" maxlength="253" placeholder="https://www.seudominio.com.br">
+            <label for="seo-robots">robots.txt personalizado (opcional; vazio usa o padrão)</label>
+            <textarea id="seo-robots" maxlength="4000"></textarea>
+            <button id="seo-save">Salvar SEO</button>
+            <div class="msg" id="seo-msg" role="status" aria-live="polite"></div>
+        </section>
+    </div>
+
+    <section id="leads-section">
+        <h2>Leads recebidos</h2>
+        <div><button class="secondary" id="leads-refresh">Atualizar</button><button class="secondary" id="leads-export">Exportar CSV</button></div>
+        <div style="overflow-x:auto">
+            <table aria-label="Leads recebidos">
+                <thead><tr><th>Quando</th><th>Nome</th><th>E-mail</th><th>Telefone</th><th>Mensagem</th><th></th></tr></thead>
+                <tbody id="leads-body"></tbody>
+            </table>
+        </div>
+        <div class="msg" id="leads-msg" role="status" aria-live="polite"></div>
+    </section>
+
+    <section id="analytics-section">
+        <h2>Visitas (últimos 30 dias)</h2>
+        <div class="stats">
+            <div><strong id="stat-views">—</strong><span class="muted">visualizações</span></div>
+            <div><strong id="stat-visitors">—</strong><span class="muted">visitantes por dia (somados)</span></div>
+        </div>
+        <div style="overflow-x:auto">
+            <table aria-label="Páginas mais vistas">
+                <thead><tr><th>Página</th><th>Visualizações</th></tr></thead>
+                <tbody id="pages-body"></tbody>
+            </table>
+        </div>
+        <p class="muted">Sem cookies e sem IP guardado. Visitantes são contados por dia.</p>
+    </section>
+</main>
+<script src="/admin/site-settings.js"></script>
+</body>
+</html>

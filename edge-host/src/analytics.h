@@ -114,6 +114,8 @@ inline bool countable_path(const std::string& path) {
 // Records one page view. Called after a GET of site HTML answered 200 or 304.
 inline void record_view(const std::string& domain, const std::string& path, const std::string& referer,
                         const std::string& user_agent, const std::string& client_ip) {
+    // Rollback switch (openspec: add-growth-features, 4.3): ANALYTICS_ENABLED=false stops collection.
+    if (!api::env_flag("ANALYTICS_ENABLED", true)) return;
     if (!g_salt || !countable_path(path) || !api::valid_domain(domain)) return;
     std::string device = device_class(user_agent);
     if (device == "bot") return;  // not stored at all

@@ -2623,6 +2623,8 @@ inline std::string trimmed(const std::map<std::string, std::string>& fields, con
 // POST /forms/{host} — the public submission. Accepts the lead and its owner notice in one transaction.
 inline void handle_form_submit(int sock, const std::string& raw_domain, const std::string& body,
                                const std::string& content_type, const std::string& client_ip) {
+    // Rollback switch (openspec: add-growth-features, 4.3): with LEAD_FORMS_ENABLED=false nothing is accepted.
+    if (!api::env_flag("LEAD_FORMS_ENABLED", true)) { api::error(sock, 404, "not found"); return; }
     std::string domain = lowercase(raw_domain);
     if (!api::valid_domain(domain)) { api::error(sock, 404, "not found"); return; }
     if (body.size() > kFormMaxBody) { api::error(sock, 413, "form is too large"); return; }
@@ -3038,6 +3040,42 @@ void handle_analytics_report(Storage& db, int sock, const User& user, const std:
                             {"per_day", per_day}, {"top_pages", pages}, {"referrers", referrers}, {"devices", devices}});
 }
 
+// GET /api/sites/{domain}/seo — the owner's SEO settings and whether the verification tag is served.
+template <class Storage>
+void handle_seo_get(Storage& db, int sock, const User& user, const std::string& domain) {
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    std::string engine = api::engine_dir();
+    int rc = -1;
+    std::string out = api::run_process({"python3", engine + "/site_render.py", "settings-get", "--site-dir",
+                                        engine + "/output/" + domain}, 30, rc);
+    json stored;
+    try { stored = json::parse(out); } catch (...) { rc = -1; }
+    if (rc != 0 || !stored.is_object()) { api::error(sock, 500, "could not read the site settings"); return; }
+    json seo = stored.value("seo", json::object());
+    std::string verification = seo.value("verification", "");
+    api::ok_json(sock, json{{"seo", seo},
+                            {"verification_served", !verification.empty()},
+                            {"verification_method", verification.empty() ? "" : "meta"}});
+}
+
+// PUT /api/sites/{domain}/seo — the engine validates and publishes the site with the new SEO settings.
+template <class Storage>
+void handle_seo_put(Storage& db, int sock, const User& user, const std::string& domain, const json& payload) {
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    std::string engine = api::engine_dir();
+    if (engine.empty()) { api::error(sock, 500, "site engine is not available"); return; }
+    int rc = -1;
+    std::string out = api::run_process({"python3", engine + "/site_render.py", "seo-set", "--site-dir",
+                                        engine + "/output/" + domain}, 60, rc, 256 * 1024, payload.dump());
+    json result;
+    try { result = json::parse(out); } catch (...) { result = json::object(); }
+    if (rc == 3) { api::send_json(sock, "422 Unprocessable Entity", json{{"error", result.value("error", "invalid settings")}}); return; }
+    if (rc != 0 || !result.contains("seo")) { api::error(sock, 500, "could not publish the SEO settings"); return; }
+    jobs::Db queue;
+    if (queue) abuse::append_audit(queue.db, user.id, "seo_settings", domain, "updated");
+    api::ok_json(sock, json{{"seo", result["seo"]}});
+}
+
 template <class Storage>
 bool handle_api(Storage& db, int sock, const std::string& method, const std::string& path,
                 const std::string& body, const std::string& auth_token,
@@ -3147,6 +3185,13 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         json arr = json::array();
         for (auto& s : sites) arr.push_back(site_json(s));
         api::ok_json(sock, arr);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && path.size() > 15 && path.compare(path.size() - 4, 4, "/seo") == 0 &&
+        (method == "GET" || method == "PUT")) {
+        std::string domain = path.substr(11, path.size() - 11 - 4);
+        if (method == "GET") handle_seo_get(db, sock, user, domain);
+        else handle_seo_put(db, sock, user, domain, payload);
         return true;
     }
     if (path.rfind("/api/sites/", 0) == 0 && method == "GET" && path.size() > 21 &&

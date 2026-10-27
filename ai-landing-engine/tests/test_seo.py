@@ -7,6 +7,7 @@ import re
 import sys
 import unittest
 import xml.etree.ElementTree as ET
+from unittest import mock
 
 ENGINE = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ENGINE)
@@ -140,3 +141,19 @@ class NonHtmlTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SeoSettingsTests(unittest.TestCase):
+    def test_settings_are_validated(self):
+        self.assertEqual(seo.normalize_settings({"verification": "abcdefgh12"})["verification"], "abcdefgh12")
+        for bad in [{"verification": "x"}, {"canonical": "ftp://a.example"}, {"canonical": "https://a.example/?q=1"},
+                    {"robots": "<script>"}, {"robots": "x" * 5000}]:
+            with self.assertRaises(ValueError, msg=str(bad)):
+                seo.normalize_settings(bad)
+
+    def test_flag_off_skips_seo_artifacts(self):
+        data = site_render.load_default_data("salon")
+        with mock.patch.dict(os.environ, {"SEO_GENERATION_ENABLED": "false"}):
+            pages = render(data)
+        self.assertNotIn("sitemap.xml", pages)
+        self.assertNotIn("canonical", pages["index.html"])

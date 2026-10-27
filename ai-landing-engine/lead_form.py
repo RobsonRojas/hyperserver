@@ -112,8 +112,20 @@ def render_form(domain: str, form: dict, key: bytes | None, now: int | None = No
 """
 
 
+def flag_enabled(name: str, default: bool = True) -> bool:
+    """Same rules as the edge (api::env_flag): on/off, true/false, yes/no, 1/0."""
+    value = os.environ.get(name, "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def inject(domain: str, data: dict, pages: dict[str, str], now: int | None = None) -> dict[str, str]:
     """Adds the form to the home page when the owner enabled it. Other pages are untouched."""
+    if not flag_enabled("LEAD_FORMS_ENABLED"):  # rollback switch, openspec: add-growth-features 4.3
+        return pages
     form = (data.get("site", {}) or {}).get("form")
     key = signing_key()
     block = render_form(domain, form or {}, key, now) if form else ""

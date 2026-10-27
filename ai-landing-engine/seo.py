@@ -19,8 +19,34 @@ import re
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
+from lead_form import flag_enabled
+
 VERIFICATION_RE = re.compile(r"^[A-Za-z0-9_\-.]{8,128}$")
 MAX_DESCRIPTION = 160
+
+
+MAX_ROBOTS = 4000
+
+
+def normalize_settings(settings: dict) -> dict:
+    """Owner's SEO settings (site.seo). Raises ValueError with the reasons when something is not acceptable."""
+    errors: list[str] = []
+    verification = str(settings.get("verification", "") or "").strip()
+    if verification and not VERIFICATION_RE.fullmatch(verification):
+        errors.append("verification: 8 to 128 letters, digits, '.', '_' or '-'")
+    canonical = str(settings.get("canonical", "") or "").strip().rstrip("/")
+    if canonical:
+        parts = urlsplit(canonical)
+        if parts.scheme not in ("http", "https") or not parts.netloc or parts.query or parts.fragment:
+            errors.append("canonical: an http or https address without query or fragment")
+    robots = settings.get("robots", "")
+    if robots is None:
+        robots = ""
+    if not isinstance(robots, str) or len(robots) > MAX_ROBOTS or "<" in robots or ">" in robots:
+        errors.append(f"robots: plain text up to {MAX_ROBOTS} characters, without '<' or '>'")
+    if errors:
+        raise ValueError("; ".join(errors))
+    return {"verification": verification, "canonical": canonical, "robots": robots}
 
 
 def canonical_base(domain: str, data: dict) -> str:
@@ -124,6 +150,8 @@ def _is_html(content: str) -> bool:
 
 def apply(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:
     """Returns the pages with SEO metadata, plus sitemap.xml and robots.txt."""
+    if not flag_enabled("SEO_GENERATION_ENABLED"):  # rollback switch, openspec: add-growth-features 4.3
+        return pages
     base = canonical_base(domain, data)
     site = data.get("site", {}) or {}
     seo = site.get("seo", {}) or {}

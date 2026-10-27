@@ -59,3 +59,15 @@ activities:
     legal_basis: "execução do contrato (art. 7º, V) e legítimo interesse (art. 7º, IX); o usuário declara ser o dono ou ter permissão"
     retention: "prévias expiram em 30 minutos e guardam só os dados extraídos, não o HTML; o site criado segue a retenção da conta; o registro de auditoria guarda o domínio de origem"
     recipients: [não compartilhado; a página de origem recebe uma requisição do servidor da plataforma, sem cookies nem credenciais]
+  - id: lead_capture
+    purpose: "Receber contatos enviados pelo formulário de um site, para o dono do site responder"
+    data: [nome, e-mail, telefone (opcional), mensagem, texto e versão do consentimento, página de origem, data de envio]
+    legal_basis: "consentimento do visitante (art. 7º, I), registrado com o lead; execução do contrato com o dono do site (art. 7º, V)"
+    retention: "prazo definido pelo dono do site entre 30 e 3650 dias (padrão 365); apagado automaticamente no prazo e a pedido do dono"
+    recipients: [dono do site; e-mail de aviso ao dono sem dados do lead]
+  - id: site_analytics
+    purpose: "Medir visitas agregadas a um site (páginas, origem e tipo de dispositivo), sem cookies e sem perfil individual"
+    data: [caminho da página, classe de origem (busca, rede social, outro, direto), classe de dispositivo, hash diário do visitante]
+    legal_basis: "legítimo interesse (art. 7º, IX), com medidas de minimização: sem IP guardado, sem cookie, salt descartado a cada dia"
+    retention: "eventos brutos por 48 horas; contagens diárias sem identificador do visitante (prazo a definir na revisão jurídica)"
+    recipients: [dono do site]
