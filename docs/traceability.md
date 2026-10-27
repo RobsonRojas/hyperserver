@@ -42,3 +42,10 @@ faltar entrada.
 | Imported Site Is Ordinary And Self-Contained | add-site-migration-import | `ai-landing-engine/site_import.py` (`create`), `edge-host/src/routes.h` | `tests/test_site_import.py` |
 | Import Rate Limit | add-site-migration-import | `edge-host/src/routes.h` (`handle_import_preview`) | `tests/test_site_import.py` (`SiteImportRateLimitTests`) |
 | Migrate Site From URL Option | add-site-migration-import | `admin-panel/index.html` (Migrar site) | `tests/test_site_import.py` |
+| Administrative Access Audit | add-compliance-and-abuse | `edge-host/src/routes.h` (`handle_case_detail`, `handle_moderation_audit`), `edge-host/src/abuse.h` | `tests/test_abuse.py` |
+| Documented Legal Basis Per Purpose | add-compliance-and-abuse | `ops/privacy/ropa.yaml` | documento revisado manualmente (sem teste automatizado) |
+| Incident Response and Notification | add-compliance-and-abuse | `edge-host/src/routes.h` (`handle_incident_*`), `ops/privacy/INCIDENT.md` | `tests/test_abuse.py` |
+| Password Reset Token Storage and Expiry | harden-edge-security-p0 | `edge-host/src/routes.h` (recuperação de senha) | `tests/test_platform_api.py` |
+| Records of Processing Activities | add-compliance-and-abuse | `ops/privacy/ropa.yaml` | documento revisado manualmente (sem teste automatizado) |
+| SEO and Lead Capture Artifacts at Render | add-growth-features | `ai-landing-engine/seo.py`, `ai-landing-engine/lead_form.py`, `ai-landing-engine/site_render.py` | `ai-landing-engine/tests/test_seo.py`, `ai-landing-engine/tests/test_lead_form.py` |
+| Subprocessor Management and Data Processing Agreements | add-compliance-and-abuse | `ops/privacy/subprocessors.yaml`, `edge-host/src/routes.h` (`handle_subprocessors`, `handle_dpa_accept`) | `tests/test_abuse.py` |
