@@ -19,6 +19,11 @@
 #include "auth.h"
 #include "domain_verify.h"
 #include "import_fetch.h"
+#include <openssl/crypto.h>
+#include <openssl/hmac.h>
+#include <algorithm>
+#include <cstring>
+#include <map>
 #include "jobs.h"
 #include "abuse.h"
 #include "models.h"
@@ -2440,15 +2445,542 @@ void handle_import_create(Storage& db, int sock, const User& user, const json& p
     api::send_json(sock, "201 Created", json{{"site", site_json(site)}, {"unmapped", report["unmapped"]}});
 }
 
+// ---- Lead forms (openspec: add-growth-features, group 1) ----
+// Submission is public and answers the same 404 for unknown, disabled and suspended sites, so it does not
+// reveal which hosts exist. A honeypot submission is accepted and discarded silently. The time token is an
+// HMAC the engine signed into the page (ai-landing-engine/lead_form.py); the key is derived from DEPLOY_SECRET.
+constexpr size_t kFormMaxBody = 16 * 1024;
+constexpr long long kFormMinAgeSeconds = 2;
+constexpr long long kFormClockSkewSeconds = 60;
+constexpr const char* kFormTokenLabel = "form-token-v1";
+
+inline std::string percent_decode(const std::string& in) {
+    std::string out;
+    for (size_t i = 0; i < in.size(); ++i) {
+        char c = in[i];
+        if (c == '+') {
+            out += ' ';
+        } else if (c == '%' && i + 2 < in.size() && std::isxdigit(static_cast<unsigned char>(in[i + 1])) &&
+                   std::isxdigit(static_cast<unsigned char>(in[i + 2]))) {
+            out += static_cast<char>(std::stoi(in.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+// Fields of a form post. Returns false for a content type the form does not accept.
+inline bool parse_form_fields(const std::string& body, const std::string& content_type,
+                              std::map<std::string, std::string>& fields) {
+    std::string type = lowercase(content_type.substr(0, content_type.find(';')));
+    if (type == "application/x-www-form-urlencoded") {
+        size_t start = 0;
+        while (start <= body.size()) {
+            size_t amp = body.find('&', start);
+            std::string pair = body.substr(start, amp == std::string::npos ? std::string::npos : amp - start);
+            size_t eq = pair.find('=');
+            if (!pair.empty()) {
+                fields[percent_decode(pair.substr(0, eq))] =
+                    eq == std::string::npos ? "" : percent_decode(pair.substr(eq + 1));
+            }
+            if (amp == std::string::npos) break;
+            start = amp + 1;
+        }
+        return true;
+    }
+    if (type == "application/json") {
+        try {
+            json parsed = json::parse(body);
+            if (!parsed.is_object()) return false;
+            for (auto& [key, value] : parsed.items()) {
+                if (value.is_string()) fields[key] = value.get<std::string>();
+                else if (value.is_boolean()) fields[key] = value.get<bool>() ? "on" : "";
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+inline std::string hex_of(const unsigned char* bytes, unsigned int n) {
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    for (unsigned int i = 0; i < n; ++i) { out += digits[bytes[i] >> 4]; out += digits[bytes[i] & 0x0f]; }
+    return out;
+}
+
+// True when the token was issued for this domain, is signed with the current key, and is old enough.
+inline bool form_token_valid(const std::string& domain, const std::string& token) {
+    const char* secret = std::getenv("DEPLOY_SECRET");
+    if (!secret || !*secret) return false;
+    unsigned char key[EVP_MAX_MD_SIZE];
+    unsigned int key_len = 0;
+    HMAC(EVP_sha256(), secret, static_cast<int>(std::strlen(secret)),
+         reinterpret_cast<const unsigned char*>(kFormTokenLabel), std::strlen(kFormTokenLabel), key, &key_len);
+
+    size_t dot = token.find('.');
+    if (dot == std::string::npos || dot == 0 || dot > 12) return false;
+    std::string ts_text = token.substr(0, dot), given = token.substr(dot + 1);
+    for (char c : ts_text) if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    long long issued = std::stoll(ts_text);
+    long long now = api::now_epoch();
+    if (now - issued < kFormMinAgeSeconds || issued - now > kFormClockSkewSeconds) return false;
+
+    std::string message = domain + "|" + ts_text;
+    unsigned char mac[EVP_MAX_MD_SIZE];
+    unsigned int mac_len = 0;
+    HMAC(EVP_sha256(), key, static_cast<int>(key_len), reinterpret_cast<const unsigned char*>(message.data()),
+         message.size(), mac, &mac_len);
+    std::string expected = hex_of(mac, mac_len);
+    return given.size() == expected.size() && CRYPTO_memcmp(given.data(), expected.data(), given.size()) == 0;
+}
+
+struct FormSettings {
+    bool enabled = false;
+    std::vector<std::string> fields;
+    std::vector<std::string> required;
+    std::string consent_text;
+    std::string consent_version;
+    std::string notify_email;
+    int retention_days = 365;
+};
+
+inline json form_settings_json(const FormSettings& f) {
+    return json{{"enabled", f.enabled}, {"fields", f.fields}, {"required", f.required},
+                {"consent_text", f.consent_text}, {"consent_version", f.consent_version},
+                {"notify_email", f.notify_email}, {"retention_days", f.retention_days}};
+}
+
+inline bool load_form_settings(sqlite3* db, const std::string& domain, FormSettings& out) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT enabled, fields_json, required_json, consent_text, consent_version, notify_email, retention_days"
+                           " FROM form_settings WHERE site_domain = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    bool found = sqlite3_step(st) == SQLITE_ROW;
+    if (found) {
+        auto text = [&](int c) {
+            const unsigned char* t = sqlite3_column_text(st, c);
+            return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        };
+        out.enabled = sqlite3_column_int(st, 0) != 0;
+        out.fields = json::parse(text(1)).get<std::vector<std::string>>();
+        out.required = json::parse(text(2)).get<std::vector<std::string>>();
+        out.consent_text = text(3);
+        out.consent_version = text(4);
+        out.notify_email = text(5);
+        out.retention_days = sqlite3_column_int(st, 6);
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+inline bool plausible_email(const std::string& e) {
+    if (e.size() < 6 || e.size() > 254) return false;
+    size_t at = e.find('@');
+    if (at == std::string::npos || at == 0 || e.find('@', at + 1) != std::string::npos) return false;
+    std::string domain = e.substr(at + 1);
+    size_t dot = domain.rfind('.');
+    if (dot == std::string::npos || dot == 0 || domain.size() - dot < 3) return false;
+    for (char c : e) {
+        if (std::isspace(static_cast<unsigned char>(c)) || c == '<' || c == '>' || c == '"' || c == '\'') return false;
+    }
+    return true;
+}
+
+inline bool plausible_phone(const std::string& p) {
+    int digits = 0;
+    for (char c : p) {
+        if (std::isdigit(static_cast<unsigned char>(c))) ++digits;
+        else if (!(c == ' ' || c == '+' || c == '(' || c == ')' || c == '-')) return false;
+    }
+    return digits >= 6 && p.size() <= 30;
+}
+
+// Control bytes other than tab and newline are not allowed in any field.
+inline bool has_control(const std::string& text, bool allow_newlines) {
+    for (char c : text) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u == '\t' || (allow_newlines && (u == '\n' || u == '\r'))) continue;
+        if (u < 0x20 || u == 0x7f) return true;
+    }
+    return false;
+}
+
+inline std::string trimmed(const std::map<std::string, std::string>& fields, const std::string& key) {
+    auto it = fields.find(key);
+    if (it == fields.end()) return "";
+    size_t start = it->second.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return "";
+    size_t end = it->second.find_last_not_of(" \t\r\n");
+    return it->second.substr(start, end - start + 1);
+}
+
+// POST /forms/{host} — the public submission. Accepts the lead and its owner notice in one transaction.
+inline void handle_form_submit(int sock, const std::string& raw_domain, const std::string& body,
+                               const std::string& content_type, const std::string& client_ip) {
+    std::string domain = lowercase(raw_domain);
+    if (!api::valid_domain(domain)) { api::error(sock, 404, "not found"); return; }
+    if (body.size() > kFormMaxBody) { api::error(sock, 413, "form is too large"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "forms are not available"); return; }
+
+    std::map<std::string, std::string> fields;
+    if (!parse_form_fields(body, content_type, fields)) {
+        api::error(sock, 415, "unsupported content type");
+        return;
+    }
+    FormSettings settings;
+    if (abuse::access_blocked(queue.db, domain, "/") || !load_form_settings(queue.db, domain, settings) ||
+        !settings.enabled) {
+        api::error(sock, 404, "not found");
+        return;
+    }
+    // Honeypot: a filled hidden field means a bot. Answer as if it worked and store nothing.
+    if (!trimmed(fields, "website").empty()) {
+        api::send_json(sock, "202 Accepted", json{{"status", "received"}});
+        return;
+    }
+    if (!api::rate_limit_allow("form-site:" + domain) || !api::rate_limit_allow("form-ip:" + client_ip + "|" + domain)) {
+        api::send_json(sock, "429 Too Many Requests", json{{"error", "too many submissions, try again later"}});
+        return;
+    }
+    if (!form_token_valid(domain, trimmed(fields, "t"))) {
+        api::error(sock, 403, "this form expired; reload the page and send it again");
+        return;
+    }
+
+    json errors = json::object();
+    auto enabled = [&](const std::string& f) {
+        return std::find(settings.fields.begin(), settings.fields.end(), f) != settings.fields.end();
+    };
+    auto is_required = [&](const std::string& f) {
+        return std::find(settings.required.begin(), settings.required.end(), f) != settings.required.end();
+    };
+    std::string name = trimmed(fields, "name"), email = trimmed(fields, "email"),
+                phone = trimmed(fields, "phone"), message = trimmed(fields, "message");
+    if (enabled("name")) {
+        if (name.empty() && is_required("name")) errors["name"] = "é obrigatório";
+        else if (!name.empty() && (name.size() < 2 || name.size() > 120 || has_control(name, false)))
+            errors["name"] = "deve ter de 2 a 120 caracteres";
+    }
+    if (enabled("email")) {
+        if (email.empty() && is_required("email")) errors["email"] = "é obrigatório";
+        else if (!email.empty() && !plausible_email(email)) errors["email"] = "e-mail inválido";
+    }
+    if (enabled("phone")) {
+        if (phone.empty() && is_required("phone")) errors["phone"] = "é obrigatório";
+        else if (!phone.empty() && !plausible_phone(phone)) errors["phone"] = "telefone inválido";
+    }
+    if (enabled("message")) {
+        if (message.empty() && is_required("message")) errors["message"] = "é obrigatório";
+        else if (!message.empty() && (message.size() < 10 || message.size() > 2000 || has_control(message, true)))
+            errors["message"] = "deve ter de 10 a 2000 caracteres";
+    }
+    if (trimmed(fields, "consent") != "on") errors["consent"] = "é necessário aceitar o uso dos dados";
+    if (!errors.empty()) {
+        api::send_json(sock, "422 Unprocessable Entity", json{{"errors", errors}});
+        return;
+    }
+
+    long long now = api::now_epoch();
+    std::string timestamp = api::now_string();
+    sqlite3_stmt* st = nullptr;
+    jobs::exec(queue.db, "BEGIN IMMEDIATE");
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO leads (site_domain, name, email, phone, message, consent_text, consent_version, source_page, status, created_at, expires_at)"
+        " VALUES (?,?,?,?,?,?,?,'/','new',?,?)", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, email.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, phone.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, message.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 6, settings.consent_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 7, settings.consent_version.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 8, timestamp.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 9, now + static_cast<long long>(settings.retention_days) * 86400);
+    sqlite3_step(st);
+    long long lead_id = sqlite3_last_insert_rowid(queue.db);
+    sqlite3_finalize(st);
+
+    // The notice carries no lead data: it says a lead arrived and where to read it.
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO email_outbox (lead_id, recipient, subject, body, status, attempts, next_attempt_at, created_at)"
+        " VALUES (?,?,?,?,'pending',0,?,?)", -1, &st, nullptr);
+    std::string subject = "Novo contato pelo seu site " + domain;
+    std::string notice = "Você recebeu um novo contato pelo formulário de " + domain +
+                         ". Entre no painel para ver os detalhes.";
+    sqlite3_bind_int64(st, 1, lead_id);
+    sqlite3_bind_text(st, 2, settings.notify_email.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, subject.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, notice.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 5, now);
+    sqlite3_bind_text(st, 6, timestamp.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    jobs::exec(queue.db, "COMMIT");
+
+    api::send_json(sock, "202 Accepted", json{{"status", "received"}});
+}
+
+// Owner check shared by the form and lead routes. Admins may act on any site.
+template <class Storage>
+bool owns_site(Storage& db, const User& user, const std::string& domain) {
+    if (user_is_admin(db, user)) return true;
+    auto sites = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+    return !sites.empty() && sites.front().user_id == user.id;
+}
+
+// GET /api/sites/{domain}/form — the owner's current settings (defaults when none were saved).
+template <class Storage>
+void handle_form_get(Storage& db, int sock, const User& user, const std::string& domain) {
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "forms are not available"); return; }
+    FormSettings settings;
+    if (!load_form_settings(queue.db, domain, settings)) {
+        settings.fields = {"name", "email", "phone", "message"};
+        settings.required = {"name", "email", "message"};
+        settings.retention_days = 365;
+    }
+    api::ok_json(sock, form_settings_json(settings));
+}
+
+// PUT /api/sites/{domain}/form — the engine validates the settings and publishes the site with the form.
+template <class Storage>
+void handle_form_put(Storage& db, int sock, const User& user, const std::string& domain, const json& payload) {
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    std::string engine = api::engine_dir();
+    if (engine.empty()) { api::error(sock, 500, "site engine is not available"); return; }
+    int rc = -1;
+    std::string out = api::run_process({"python3", engine + "/site_render.py", "form-set", "--site-dir",
+                                        engine + "/output/" + domain}, 60, rc, 256 * 1024, payload.dump());
+    json result;
+    try { result = json::parse(out); } catch (...) { result = json::object(); }
+    if (rc == 3) { api::send_json(sock, "422 Unprocessable Entity", json{{"error", result.value("error", "invalid settings")}}); return; }
+    if (rc != 0 || !result.contains("form")) { api::error(sock, 500, "could not publish the form"); return; }
+
+    const json& f = result["form"];
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "forms are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "INSERT OR REPLACE INTO form_settings (site_domain, enabled, fields_json, required_json, consent_text, consent_version,"
+        " notify_email, retention_days, updated_at) VALUES (?,?,?,?,?,?,?,?,?)", -1, &st, nullptr);
+    std::string fields = f["fields"].dump(), required = f["required"].dump(), consent = f["consent_text"].get<std::string>(),
+                version = f["consent_version"].get<std::string>(), notify = f["notify_email"].get<std::string>(),
+                now = api::now_string();
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, f["enabled"].get<bool>() ? 1 : 0);
+    sqlite3_bind_text(st, 3, fields.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, required.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, consent.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 6, version.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 7, notify.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 8, f["retention_days"].get<int>());
+    sqlite3_bind_text(st, 9, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    abuse::append_audit(queue.db, user.id, "form_settings", domain, f["enabled"].get<bool>() ? "enabled" : "disabled");
+    api::ok_json(sock, json{{"form", f}});
+}
+
+// GET /api/sites/{domain}/leads — the owner's leads, newest first.
+template <class Storage>
+void handle_leads_list(Storage& db, int sock, const User& user, const std::string& domain) {
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "leads are not available"); return; }
+    json leads = json::array();
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT id, name, email, phone, message, consent_version, status, created_at FROM leads"
+        " WHERE site_domain = ? ORDER BY id DESC LIMIT 500", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    auto text = [&](int c) {
+        const unsigned char* t = sqlite3_column_text(st, c);
+        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+    };
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        leads.push_back(json{{"id", sqlite3_column_int64(st, 0)}, {"name", text(1)}, {"email", text(2)},
+                             {"phone", text(3)}, {"message", text(4)}, {"consent_version", text(5)},
+                             {"status", text(6)}, {"created_at", text(7)}});
+    }
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"leads", leads}});
+}
+
+// CSV cell: quoted, and a leading formula character is neutralised so a spreadsheet cannot run it.
+inline std::string csv_cell(std::string value) {
+    if (!value.empty() && std::string("=+-@\t\r").find(value[0]) != std::string::npos) value = "'" + value;
+    std::string out = "\"";
+    for (char c : value) {
+        if (c == '"') out += "\"\"";
+        else out += c;
+    }
+    return out + "\"";
+}
+
+// GET /api/sites/{domain}/leads.csv — export for the owner.
+template <class Storage>
+void handle_leads_export(Storage& db, int sock, const User& user, const std::string& domain) {
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "leads are not available"); return; }
+    std::string csv = "id,created_at,status,name,email,phone,message,consent_version\n";
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT id, created_at, status, name, email, phone, message, consent_version FROM leads"
+        " WHERE site_domain = ? ORDER BY id", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    auto text = [&](int c) {
+        const unsigned char* t = sqlite3_column_text(st, c);
+        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+    };
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        csv += std::to_string(sqlite3_column_int64(st, 0)) + "," + csv_cell(text(1)) + "," + csv_cell(text(2)) + "," +
+               csv_cell(text(3)) + "," + csv_cell(text(4)) + "," + csv_cell(text(5)) + "," + csv_cell(text(6)) + "," +
+               csv_cell(text(7)) + "\n";
+    }
+    sqlite3_finalize(st);
+    api::send_raw(sock, "200 OK", csv, "text/csv; charset=utf-8");
+}
+
+// DELETE /api/leads/{id} — deletes one lead and its pending notices, on request from the owner.
+template <class Storage>
+void handle_lead_delete(Storage& db, int sock, const User& user, const std::string& raw_id) {
+    long long id = 0;
+    try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "lead not found"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "leads are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT site_domain FROM leads WHERE id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "lead not found"); return; }
+    std::string domain = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    sqlite3_finalize(st);
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    jobs::exec(queue.db, "BEGIN IMMEDIATE");
+    sqlite3_prepare_v2(queue.db, "DELETE FROM email_outbox WHERE lead_id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(queue.db, "DELETE FROM leads WHERE id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    abuse::append_audit(queue.db, user.id, "lead_delete", domain, "lead " + std::to_string(id));
+    jobs::exec(queue.db, "COMMIT");
+    api::ok_json(sock, json{{"id", id}, {"deleted", true}});
+}
+
+// Owner notices for new leads (openspec: add-growth-features, 1.5). Runs in the master, so a slow or failing
+// mailer never holds a request. A failed notice is retried with backoff and marked failed after 6 attempts;
+// the lead itself is never touched by mail trouble.
+constexpr int kOutboxMaxAttempts = 6;
+
+inline void run_outbox_once(sqlite3* db) {
+    const char* override_path = std::getenv("NOTIFY_MAILER");
+    std::string engine = api::engine_dir();
+    std::string mailer = override_path && *override_path ? std::string(override_path) : engine + "/mailer.py";
+    long long now = api::now_epoch();
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db,
+        "SELECT id, recipient, subject, body, attempts FROM email_outbox WHERE status = 'pending' AND next_attempt_at <= ?"
+        " ORDER BY id LIMIT 20", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, now);
+    struct Due { long long id; std::string recipient, subject, body; long long attempts; };
+    std::vector<Due> due;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        due.push_back(Due{sqlite3_column_int64(st, 0),
+                          reinterpret_cast<const char*>(sqlite3_column_text(st, 1)),
+                          reinterpret_cast<const char*>(sqlite3_column_text(st, 2)),
+                          reinterpret_cast<const char*>(sqlite3_column_text(st, 3)),
+                          sqlite3_column_int64(st, 4)});
+    }
+    sqlite3_finalize(st);
+    for (const auto& item : due) {
+        int rc = -1;
+        api::run_process({"python3", mailer, "--to", item.recipient, "--subject", item.subject, "--body", item.body}, 10, rc);
+        long long attempts = item.attempts + 1;
+        bool sent = rc == 0;
+        bool give_up = !sent && attempts >= kOutboxMaxAttempts;
+        long long next = now + std::min<long long>(3600, 30LL << std::min<long long>(attempts, 10));
+        sqlite3_prepare_v2(db,
+            "UPDATE email_outbox SET status = ?, attempts = ?, next_attempt_at = ?, sent_at = ? WHERE id = ?",
+            -1, &st, nullptr);
+        std::string status = sent ? "sent" : (give_up ? "failed" : "pending");
+        std::string sent_at = sent ? api::now_string() : "";
+        sqlite3_bind_text(st, 1, status.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 2, attempts);
+        sqlite3_bind_int64(st, 3, next);
+        sqlite3_bind_text(st, 4, sent_at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 5, item.id);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (!sent) std::cerr << "lead notice " << item.id << " not delivered (code " << rc << ")" << std::endl;
+    }
+}
+
+// Lead retention (openspec: add-growth-features, 1.7): leads past their retention time are deleted with
+// their pending notices. Sent notices older than 30 days are removed as well.
+inline long long run_lead_retention(sqlite3* db) {
+    long long now = api::now_epoch();
+    jobs::exec(db, "BEGIN IMMEDIATE");
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "DELETE FROM email_outbox WHERE lead_id IN (SELECT id FROM leads WHERE expires_at < ?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, now);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(db, "DELETE FROM leads WHERE expires_at < ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, now);
+    sqlite3_step(st);
+    long long removed = sqlite3_changes(db);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(db, "DELETE FROM email_outbox WHERE status = 'sent' AND sent_at < datetime('now', '-30 days')", -1, &st, nullptr);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    jobs::exec(db, "COMMIT");
+    return removed;
+}
+
+// Called by an idle runner (jobs::runner_loop). Sends due lead notices every few seconds and runs lead
+// retention hourly. Runs in a runner, not in the master, so its child processes are never reaped by the
+// master's waitpid loop.
+inline void lead_worker_tick(sqlite3* db) {
+    static long long last_outbox = 0;
+    static long long last_retention = 0;
+    long long now = api::now_epoch();
+    try {
+        if (now - last_outbox >= 5) {
+            last_outbox = now;
+            run_outbox_once(db);
+        }
+        if (now - last_retention >= 3600) {
+            last_retention = now;
+            long long removed = run_lead_retention(db);
+            if (removed > 0) std::cout << "lead retention: " << removed << " lead(s) removed" << std::endl;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "lead worker failed: " << e.what() << std::endl;
+    }
+}
+
 template <class Storage>
 bool handle_api(Storage& db, int sock, const std::string& method, const std::string& path,
                 const std::string& body, const std::string& auth_token,
-                const std::string& client_ip, const std::string& user_agent) {
+                const std::string& client_ip, const std::string& user_agent,
+                const std::string& content_type = "") {
     // The public abuse report is the one route outside /api/ (openspec: add-compliance-and-abuse, 1.2).
-    if (path.rfind("/api/", 0) != 0 && !(path == "/abuse/report" && method == "POST")) return false;
+    if (path.rfind("/api/", 0) != 0 && !(path == "/abuse/report" && method == "POST") &&
+        !(path.rfind("/forms/", 0) == 0 && method == "POST")) return false;
 
     json payload = json::object();
-    if (!body.empty()) {
+    // Form posts are not JSON; handle_form_submit reads the body in its own format.
+    if (!body.empty() && path.rfind("/forms/", 0) != 0) {
         try {
             payload = json::parse(body);
         } catch (...) {
@@ -2501,6 +3033,11 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     }
 
     // Public routes that take no session (the abuse report, openspec: add-compliance-and-abuse, 1.2).
+    // Lead form submission (openspec: add-growth-features, 1.3): public, answered per site.
+    if (path.rfind("/forms/", 0) == 0 && method == "POST") {
+        handle_form_submit(sock, path.substr(7), body, content_type, client_ip);
+        return true;
+    }
     // Public abuse report (no account needed).
     if (path == "/abuse/report" && method == "POST") {
         handle_abuse_report(sock, client_ip, payload);
@@ -2541,6 +3078,28 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         json arr = json::array();
         for (auto& s : sites) arr.push_back(site_json(s));
         api::ok_json(sock, arr);
+        return true;
+    }
+    // Lead forms, owner side (openspec: add-growth-features, 1.6).
+    if (path.rfind("/api/sites/", 0) == 0 && path.size() > 11 && path.find("/form") != std::string::npos &&
+        path.compare(path.size() - 5, 5, "/form") == 0 && (method == "GET" || method == "PUT")) {
+        std::string domain = path.substr(11, path.size() - 11 - 5);
+        if (method == "GET") handle_form_get(db, sock, user, domain);
+        else handle_form_put(db, sock, user, domain, payload);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && method == "GET" && path.size() > 11 &&
+        path.compare(path.size() - 10, 10, "/leads.csv") == 0) {
+        handle_leads_export(db, sock, user, path.substr(11, path.size() - 11 - 10));
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && method == "GET" && path.size() > 17 &&
+        path.compare(path.size() - 6, 6, "/leads") == 0) {
+        handle_leads_list(db, sock, user, path.substr(11, path.size() - 11 - 6));
+        return true;
+    }
+    if (path.rfind("/api/leads/", 0) == 0 && method == "DELETE") {
+        handle_lead_delete(db, sock, user, path.substr(11));
         return true;
     }
     if (path == "/api/sites/import/preview" && method == "POST") {

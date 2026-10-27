@@ -204,6 +204,7 @@ inline void error(int fd, int code, const std::string& message) {
         case 409: status = "409 Conflict"; break;
         case 410: status = "410 Gone"; break;
         case 413: status = "413 Payload Too Large"; break;
+        case 415: status = "415 Unsupported Media Type"; break;
         case 422: status = "422 Unprocessable Entity"; break;
         case 429: status = "429 Too Many Requests"; break;
         case 431: status = "431 Request Header Fields Too Large"; break;

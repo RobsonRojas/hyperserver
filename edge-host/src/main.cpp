@@ -538,7 +538,7 @@ void worker_process(int server_fd, int worker_slot) {
                         }
                     }
                 }
-            } else if (routes::handle_api(db, new_socket, method, path, body, auth_token, client_ip, user_agent)) {
+            } else if (routes::handle_api(db, new_socket, method, path, body, auth_token, client_ip, user_agent, req.header("content-type"))) {
                 // handled by the API router
             } else if (path == "/privacy") {
                 serve_static_file(new_socket, admin_dir + "/privacy.html");
@@ -757,11 +757,14 @@ int main() {
     // crashed runner is replaced. Their number is the concurrency limit of the job queue.
     const int max_runners = 8;
     pid_t runner_pids[max_runners] = {};
+    // At least one runner always exists: it sends lead notices and runs lead retention (see routes::lead_worker_tick),
+    // even when ASYNC_GENERATION is off.
     int runner_count = api::env_flag("ASYNC_GENERATION", true) ? static_cast<int>(std::min<long>(jobs::runner_count(), max_runners)) : 0;
+    runner_count = std::max(runner_count, 1);
     for (int i = 0; i < runner_count; ++i) {
         pid_t pid = fork();
         if (pid == 0) {
-            jobs::runner_loop();
+            jobs::runner_loop(routes::lead_worker_tick);
             exit(0);
         }
         runner_pids[i] = pid;
@@ -825,7 +828,7 @@ int main() {
                 std::cerr << "Runner " << wpid << " exited. Spawning a replacement." << std::endl;
                 pid_t replacement = fork();
                 if (replacement == 0) {
-                    jobs::runner_loop();
+                    jobs::runner_loop(routes::lead_worker_tick);
                     exit(0);
                 }
                 runner_pids[r] = replacement;
@@ -834,7 +837,10 @@ int main() {
             }
         }
         if (wpid > 0) {
-            std::cerr << "Worker " << wpid << " crashed/exited. Spawning new worker..." << std::endl;
+            std::cerr << "Worker " << wpid << " crashed/exited";
+            if (WIFSIGNALED(status)) std::cerr << " (signal " << WTERMSIG(status) << ")";
+            else if (WIFEXITED(status)) std::cerr << " (exit code " << WEXITSTATUS(status) << ")";
+            std::cerr << ". Spawning new worker..." << std::endl;
             int slot = 0;
             for (int i = 0; i < NUM_WORKERS; ++i) {
                 if (worker_pids[i] == wpid) { slot = i; break; }

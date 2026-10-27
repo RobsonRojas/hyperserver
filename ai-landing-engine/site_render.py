@@ -310,8 +310,11 @@ def publish_rerender(site_dir: str, data: dict | None = None) -> dict:
 def set_form(site_dir: str, form: dict) -> dict:
     """Saves the owner's lead-form settings in the site data and publishes the site again."""
     data = read_site_data(site_dir)
-    data.setdefault("site", {})["form"] = lead_form.normalize(form)
-    return publish_rerender(site_dir, data)
+    settings = lead_form.normalize(form)
+    data.setdefault("site", {})["form"] = settings
+    result = publish_rerender(site_dir, data)
+    result["form"] = settings  # the edge stores exactly what the engine validated
+    return result
 
 
 def _cli(argv: list[str] | None = None) -> int:

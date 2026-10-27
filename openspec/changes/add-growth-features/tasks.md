@@ -2,11 +2,11 @@
 
 ## 1. Formulários e leads
 
-- [ ] 1.1 Migrações: `form_config`, `leads` (consentimento, origem, status, retenção), `email_outbox` e índice por site/data
-- [ ] 1.2 Renderizar formulário acessível quando habilitado, com labels, consentimento, honeypot e token de tempo assinado
-- [ ] 1.3 Implementar `POST /forms/<host>` com resolução de site, validação server-side, limite de corpo/content-type e erros por campo
+- [x] 1.1 Migrações: `form_config`, `leads` (consentimento, origem, status, retenção), `email_outbox` e índice por site/data
+- [x] 1.2 Renderizar formulário acessível quando habilitado, com labels, consentimento, honeypot e token de tempo assinado
+- [x] 1.3 Implementar `POST /forms/<host>` com resolução de site, validação server-side, limite de corpo/content-type e erros por campo
 - [ ] 1.4 Aplicar rate limit global por IP+site e por site, tempo mínimo de preenchimento e quarentena de spam
-- [ ] 1.5 Gravar lead + outbox de notificação na mesma transação e implementar worker com retry/backoff
+- [x] 1.5 Gravar lead + outbox de notificação na mesma transação e implementar worker com retry/backoff
 - [ ] 1.6 Implementar lista, filtro, detalhe, exclusão e exportação CSV de leads com escopo de dono
 - [ ] 1.7 Implementar expurgo por retenção e garantir ausência de PII em access/error logs
 - [ ] 1.8 Testes: submissão válida, erros por campo, honeypot, rate limit, site suspenso, falha de e-mail sem perder lead e retenção
@@ -44,4 +44,19 @@
   - 3.5 pendente: re-render disparado pela verificação/revogação de domínio.
 - Edge: `.xml` passa a ser servido como `application/xml` e `.txt` como `text/plain` (antes caíam em octet-stream).
 - Grupos 1 (formulários e leads), 2 (analytics) e 4 (configuração, privacidade, flags, E2E) não foram iniciados.
+
+## Progresso do grupo 1 (formulários e leads)
+
+- 1.1: migração 020 (form_settings, leads, email_outbox).
+- 1.2: formulário renderizado na home quando habilitado (labels, consentimento, honeypot, token assinado); desabilitado, some no próximo render (`ai-landing-engine/lead_form.py`).
+- 1.3: `POST /forms/<host>` com resolução pelo domínio, validação por campo (422 com `errors`), limite de 16 KB, content-type restrito (urlencoded e JSON). Site inexistente, desativado ou suspenso recebe o mesmo 404.
+- 1.4 parcial: rate limit por site e por IP+site, honeypot (descarte silencioso), token com idade mínima de 2 s. Não há quarentena separada: spam detectado é descartado. Pontuação mínima não implementada.
+- 1.5: lead e notificação gravados na mesma transação; envio pelo `mailer.py` no runner ocioso, com novas tentativas e recuo (até 6 tentativas). A notificação não traz dados do lead.
+- 1.6 parcial: lista, exportação CSV (com neutralização de fórmulas) e exclusão com escopo de dono. Faltam filtro por status e tela de detalhe.
+- 1.7 parcial: expurgo por prazo (expires_at) implementado no runner. Sem verificação automatizada de ausência de PII nos logs.
+- 1.8 parcial: testes de submissão válida, honeypot, token ausente/forjado/recente, erros por campo, tamanho, site desativado, JSON, content-type, CSV, exclusão, falha de e-mail sem perder o lead (`tests/test_leads.py`, 15 testes). Faltam testes de rate limit, site suspenso e expurgo.
+
+Desvio do design D1: o token não tem idade máxima, porque páginas estáticas podem ficar publicadas por dias (documentado em `lead_form.py`).
+
+Correção encontrada durante o grupo: o worker de notificações rodava na mestre, e o `waitpid(-1)` da mestre reaproveitava os filhos do e-mail como se fossem workers mortos. Movido para os runners (`routes::lead_worker_tick`); há sempre ao menos um runner.
 

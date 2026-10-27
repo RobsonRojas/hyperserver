@@ -7,6 +7,7 @@
 // is a plain SQL statement or a small function over one job, so the behaviour can be read off
 // the code. Tunables come from the environment (see below).
 
+#include <functional>
 #include <sqlite3.h>
 
 #include <chrono>
@@ -252,7 +253,9 @@ inline void run_one(sqlite3* db, const Claimed& job, const std::string& engine_d
 }
 
 // Runner loop, one per runner process forked by the master. Sleeps when the queue is empty.
-inline void runner_loop() {
+// `idle` runs on the runner's own connection whenever the queue is empty (every second). It is how
+// the lead notices and retention run without a second process forking children from the master.
+inline void runner_loop(const std::function<void(sqlite3*)>& idle = {}) {
     // One connection for the life of the runner. Opening and closing a connection every second
     // would make SQLite checkpoint the WAL each time, and that competes with the master and the
     // workers for the write lock.
@@ -265,6 +268,7 @@ inline void runner_loop() {
         }
         auto job = claim_next(conn.db);
         if (!job) {
+            if (idle) idle(conn.db);
             sleep(1);
             continue;
         }
