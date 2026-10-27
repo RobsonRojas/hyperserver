@@ -19,6 +19,7 @@
 #include "auth.h"
 #include "domain_verify.h"
 #include "import_fetch.h"
+#include "analytics.h"
 #include <openssl/crypto.h>
 #include <openssl/hmac.h>
 #include <algorithm>
@@ -2959,6 +2960,11 @@ inline void lead_worker_tick(sqlite3* db) {
             last_outbox = now;
             run_outbox_once(db);
         }
+        static long long last_rollup = 0;
+        if (now - last_rollup >= 300) {
+            last_rollup = now;
+            analytics::rollup_once(db);
+        }
         if (now - last_retention >= 3600) {
             last_retention = now;
             long long removed = run_lead_retention(db);
@@ -2967,6 +2973,69 @@ inline void lead_worker_tick(sqlite3* db) {
     } catch (const std::exception& e) {
         std::cerr << "lead worker failed: " << e.what() << std::endl;
     }
+}
+
+// GET /api/sites/{domain}/analytics — the last 30 days: views and visitors per day, top pages, referrers
+// and devices. Visitors are counted per day; a visitor who returns on another day counts again.
+template <class Storage>
+void handle_analytics_report(Storage& db, int sock, const User& user, const std::string& domain) {
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "analytics are not available"); return; }
+    long long today = analytics::utc_day(api::now_epoch());
+    long long from = today - 29;
+    json per_day = json::array(), pages = json::array(), referrers = json::array(), devices = json::array();
+    long long views = 0, visitors = 0;
+    sqlite3_stmt* st = nullptr;
+    // Completed days come from the rollup; today comes from the raw events.
+    sqlite3_prepare_v2(queue.db,
+        "SELECT day, SUM(views), SUM(visitors) FROM analytics_daily WHERE site_domain = ? AND day >= ? AND day < ?"
+        " GROUP BY day ORDER BY day", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, from);
+    sqlite3_bind_int64(st, 3, today);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        long long d_views = sqlite3_column_int64(st, 1), d_visitors = sqlite3_column_int64(st, 2);
+        per_day.push_back(json{{"day", sqlite3_column_int64(st, 0)}, {"views", d_views}, {"visitors", d_visitors}});
+        views += d_views;
+        visitors += d_visitors;
+    }
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(queue.db,
+        "SELECT COUNT(*), COUNT(DISTINCT visitor_hash) FROM analytics_events WHERE site_domain = ? AND day = ?",
+        -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, today);
+    if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) > 0) {
+        long long t_views = sqlite3_column_int64(st, 0), t_visitors = sqlite3_column_int64(st, 1);
+        per_day.push_back(json{{"day", today}, {"views", t_views}, {"visitors", t_visitors}});
+        views += t_views;
+        visitors += t_visitors;
+    }
+    sqlite3_finalize(st);
+
+    auto grouped = [&](const char* column, json& out) {
+        std::string sql = std::string("SELECT ") + column + ", SUM(views) AS v FROM (SELECT " + column +
+                          ", views FROM analytics_daily WHERE site_domain = ? AND day >= ? UNION ALL SELECT " + column +
+                          ", 1 FROM analytics_events WHERE site_domain = ? AND day >= ?) GROUP BY " + column +
+                          " ORDER BY v DESC LIMIT 10";
+        sqlite3_stmt* g = nullptr;
+        sqlite3_prepare_v2(queue.db, sql.c_str(), -1, &g, nullptr);
+        sqlite3_bind_text(g, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(g, 2, from);
+        sqlite3_bind_text(g, 3, domain.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(g, 4, from);
+        while (sqlite3_step(g) == SQLITE_ROW) {
+            const unsigned char* t = sqlite3_column_text(g, 0);
+            out.push_back(json{{"name", t ? reinterpret_cast<const char*>(t) : ""}, {"views", sqlite3_column_int64(g, 1)}});
+        }
+        sqlite3_finalize(g);
+    };
+    grouped("path", pages);
+    grouped("referrer_class", referrers);
+    grouped("device_class", devices);
+    api::ok_json(sock, json{{"from_day", from}, {"to_day", today}, {"views", views}, {"visitors", visitors},
+                            {"per_day", per_day}, {"top_pages", pages}, {"referrers", referrers}, {"devices", devices}});
 }
 
 template <class Storage>
@@ -3078,6 +3147,11 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         json arr = json::array();
         for (auto& s : sites) arr.push_back(site_json(s));
         api::ok_json(sock, arr);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && method == "GET" && path.size() > 21 &&
+        path.compare(path.size() - 10, 10, "/analytics") == 0) {
+        handle_analytics_report(db, sock, user, path.substr(11, path.size() - 11 - 10));
         return true;
     }
     // Lead forms, owner side (openspec: add-growth-features, 1.6).

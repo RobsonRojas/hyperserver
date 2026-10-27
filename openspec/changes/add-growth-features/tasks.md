@@ -13,10 +13,10 @@
 
 ## 2. Analytics
 
-- [ ] 2.1 Emitir evento de analytics para GET HTML 200/304 com host, caminho, classe de referrer e de dispositivo, sem persistir IP
-- [ ] 2.2 Implementar hash de IP com salt diário em memória compartilhada e rotação/descarte do salt
-- [ ] 2.3 Implementar agregador diário com filtro de bots, deduplicação e expurgo de eventos brutos em 48 h
-- [ ] 2.4 Criar tabela `analytics_daily` e consultas por site/período com paginação
+- [x] 2.1 Emitir evento de analytics para GET HTML 200/304 com host, caminho, classe de referrer e de dispositivo, sem persistir IP
+- [x] 2.2 Implementar hash de IP com salt diário em memória compartilhada e rotação/descarte do salt
+- [x] 2.3 Implementar agregador diário com filtro de bots, deduplicação e expurgo de eventos brutos em 48 h
+- [x] 2.4 Criar tabela `analytics_daily` e consultas por site/período com paginação
 - [ ] 2.5 Implementar relatório no dashboard (visitas, top páginas, referrers, dispositivos) e exportação
 - [ ] 2.6 Testes: contagem sem cookies, salt muda entre dias, bots excluídos, nenhum perfil individual e escopo por site
 
@@ -59,4 +59,15 @@
 Desvio do design D1: o token não tem idade máxima, porque páginas estáticas podem ficar publicadas por dias (documentado em `lead_form.py`).
 
 Correção encontrada durante o grupo: o worker de notificações rodava na mestre, e o `waitpid(-1)` da mestre reaproveitava os filhos do e-mail como se fossem workers mortos. Movido para os runners (`routes::lead_worker_tick`); há sempre ao menos um runner.
+
+## Progresso do grupo 2 (analytics)
+
+- 2.1: `track_view` grava cada GET de HTML servido com 200 ou 304 (host, caminho, classe de referrer, classe de dispositivo, hash do visitante). Sem cookie. Assets, /api, /admin e /forms não contam; bots não são gravados.
+- 2.2: salt aleatório de 32 bytes em memória compartilhada (criado antes do fork), trocado pela mestre quando o dia UTC muda. Nunca gravado em disco; o hash é SHA-256 de salt + IP, truncado em 128 bits.
+- 2.3: runner ocioso soma os dias completos em `analytics_daily` (contagem de visitantes distintos por dia) e apaga eventos brutos com mais de 48 h. Bots excluídos.
+- 2.4: `analytics_daily` e relatório `GET /api/sites/<domain>/analytics` com os últimos 30 dias, páginas, referrers e dispositivos. Sem paginação ainda.
+- 2.5 parcial: API pronta; a tela no painel não foi feita.
+- 2.6 parcial: testes em `tests/test_analytics.py` (6) cobrem contagem, bots e assets, visitante repetido, ausência de cookie e de IP bruto, escopo por dono e janela de 30 dias. Faltam o teste de troca de salt entre dias e o de expurgo de 48 h (dependem de relógio).
+
+Correções encontradas no grupo: requisições a diretório (ex.: /site/<domain>/) recebiam 200 com corpo vazio, porque o arquivo do diretório era enviado como se fosse um arquivo. Agora o diretório é servido como o seu index.html.
 

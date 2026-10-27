@@ -23,6 +23,7 @@
 #include "api.h"
 #include "core/http_request.h"
 #include "routes.h"
+#include "analytics.h"
 #include "auth.h"
 #include "deploy.h"
 #include "../vendor/nlohmann/json.hpp"
@@ -167,6 +168,13 @@ void serve_static_file(int client_fd, const std::string& filepath, const std::st
 
     struct stat stat_buf;
     fstat(file_fd, &stat_buf);
+    if (S_ISDIR(stat_buf.st_mode)) {
+        // A directory is served as its index page. Sending it as a file would promise a body that never comes.
+        close(file_fd);
+        std::string index = filepath + (!filepath.empty() && filepath.back() == '/' ? "" : "/") + "index.html";
+        serve_static_file(client_fd, index, accept_encoding, if_none_match);
+        return;
+    }
     std::string etag = etag_for(stat_buf);
     std::string vary = (compression_enabled() && is_textual_path(filepath)) ? "Vary: Accept-Encoding\r\n" : "";
     std::string cache = "Cache-Control: " + cache_control_for(filepath) + "\r\n";
@@ -305,6 +313,15 @@ inline void best_effort_request_line(const std::string& request,
 inline bool site_blocked(const std::string& domain, const std::string& path) {
     jobs::Db& conn = jobs::process_connection();
     return conn && abuse::access_blocked(conn.db, domain, abuse::normalise_path(path));
+}
+
+// Page views of site HTML that were actually served (200 or 304). Analytics never affects the response.
+inline void track_view(const std::string& method, const std::string& domain, const std::string& path,
+                       const std::string& referer, const std::string& user_agent, const std::string& client_ip) {
+    if (method != "GET") return;
+    int status = api::last_response().status;
+    if (status != 200 && status != 304) return;
+    analytics::record_view(domain, path, referer, user_agent, client_ip);
 }
 
 inline void serve_gone(int client_fd) {
@@ -572,7 +589,12 @@ void worker_process(int server_fd, int worker_slot) {
                     api::send_response(new_socket, not_found);
                 } else {
                     std::string resolved = api::safe_join(engine_dir + "/output", domain + sub);
-                    if (site_blocked(domain, sub)) serve_gone(new_socket); else serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
+                    if (site_blocked(domain, sub)) {
+                        serve_gone(new_socket);
+                    } else {
+                        serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
+                        track_view(method, domain, sub, req.header("referer"), user_agent, client_ip);
+                    }
                 }
             } else if (path.find("/admin") == 0) {
                 // "/admin" and "/admin/" both open the panel (the guides use the trailing slash).
@@ -613,7 +635,12 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string resolved = serve_domain.empty()
                     ? std::string("")
                     : api::safe_join(base_dir, serve_domain + path);
-                if (site_blocked(host, path) || site_blocked(serve_domain, path)) serve_gone(new_socket); else serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
+                if (site_blocked(host, path) || site_blocked(serve_domain, path)) {
+                    serve_gone(new_socket);
+                } else {
+                    serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
+                    track_view(method, serve_domain, path, req.header("referer"), user_agent, client_ip);
+                }
             }
 
             long latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -748,6 +775,9 @@ int main() {
     // Shared metrics segment (Task 2.4): allocated before the fork so the
     // workers inherit the same mapping and increment the same counters.
     api::MetricsShared* metrics = api::metrics_create();
+    // Daily visitor salt for analytics (openspec: add-growth-features, 2.2). Shared by every worker.
+    analytics::g_salt = analytics::salt_create();
+    analytics::rotate_salt_if_needed(analytics::g_salt);
     api::metrics_bind(metrics);
     // Global rate-limit table, shared by all workers (productionize-runtime-p1, 3.1).
     api::rate_limit_bind(api::rate_limit_create());
@@ -777,6 +807,14 @@ int main() {
         }
         worker_pids[i] = pid;
     }
+
+    // Rotates the analytics salt when the UTC day changes. Only writes shared memory; never forks.
+    std::thread([]() {
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::seconds(60));
+            analytics::rotate_salt_if_needed(analytics::g_salt);
+        }
+    }).detach();
 
     // Periodic ownership re-check of verified domains (task 1.5). It runs in a
     // thread of the master, started after the fork so workers do not inherit it.
