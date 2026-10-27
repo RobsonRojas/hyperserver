@@ -18,6 +18,7 @@
 #include "api.h"
 #include "auth.h"
 #include "domain_verify.h"
+#include "jobs.h"
 #include "models.h"
 
 namespace routes {
@@ -1056,6 +1057,115 @@ void handle_content_preview(Storage& db, int sock, const User& user, const std::
                         {"changed", result.value("changed", json::array())}});
 }
 
+// --------------------------------------------------------------------------- //
+// Asynchronous site generation (openspec: productionize-runtime-p1, 4.2-4.6)
+// --------------------------------------------------------------------------- //
+// Raw response with extra headers (Location, Retry-After).
+inline void send_json_with_headers(int sock, const std::string& status, const json& body,
+                                   const std::string& extra_headers) {
+    std::string text = body.dump();
+    std::string res = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\n" + extra_headers +
+                      "Content-Length: " + std::to_string(text.size()) + "\r\nConnection: close\r\n\r\n" + text;
+    api::record_raw_response(std::atoi(status.c_str()), text.size());
+    api::send_response(sock, res);
+}
+
+// POST /api/sites/{domain}/generation — queue a re-render of the site. Answers 202 with the
+// job's Location. A repeated request while a job is waiting, or with the same idempotency key,
+// returns the existing job. A full queue answers 503 with Retry-After.
+template <class Storage>
+void handle_generation_enqueue(Storage& db, int sock, const User& user, const std::string& domain,
+                               const json& payload, const std::string& idem_header) {
+    UserSite site{};
+    if (!content_site_for(db, sock, user, domain, site)) return;
+    if (!api::rate_limit_allow("generation:" + std::to_string(user.id))) {
+        api::send_json(sock, "429 Too Many Requests", json{{"error", "too many generation requests, slow down"}});
+        return;
+    }
+    std::string engine = api::engine_dir();
+    if (engine.empty()) {
+        api::error(sock, 500, "site engine is not available");
+        return;
+    }
+    if (!jobs::async_enabled()) {
+        // Rollback path (ASYNC_GENERATION=false): render inline, the way the edge did before.
+        int rc = -1;
+        api::run_process({"python3", engine + "/site_render.py", "rerender", "--site-dir",
+                          engine + "/output/" + site.domain}, 120, rc);
+        if (rc != 0) {
+            api::error(sock, 500, "generation failed");
+            return;
+        }
+        api::ok_json(sock, json{{"status", "done"}, {"mode", "sync"}});
+        return;
+    }
+    std::string key = payload.is_object() ? payload.value("idempotency_key", idem_header) : idem_header;
+    if (key.size() > 128) {
+        api::error(sock, 400, "idempotency key is too long");
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) {
+        api::error(sock, 500, "job queue is not available");
+        return;
+    }
+    jobs::Enqueued queued = jobs::enqueue(queue.db, site.id, key);
+    if (queued.rejected) {
+        send_json_with_headers(sock, "503 Service Unavailable", json{{"error", "generation queue is full, retry later"}},
+                               "Retry-After: 30\r\n");
+        return;
+    }
+    if (queued.id == 0) {
+        api::error(sock, 500, "could not queue generation");
+        return;
+    }
+    send_json_with_headers(sock, "202 Accepted",
+                           json{{"id", queued.id}, {"status", "queued"}, {"created", queued.created}},
+                           "Location: /api/jobs/" + std::to_string(queued.id) + "\r\n");
+}
+
+// GET /api/jobs/{id} — status of a job. Only the site's owner (or an admin) may read it.
+template <class Storage>
+void handle_job_status(Storage& db, int sock, const User& user, const std::string& raw_id) {
+    long long id = 0;
+    try {
+        id = std::stoll(raw_id);
+    } catch (...) {
+        api::error(sock, 404, "job not found");
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) {
+        api::error(sock, 500, "job queue is not available");
+        return;
+    }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT j.status, j.attempts, j.max_attempts, j.error, j.release, j.created_at, j.updated_at, "
+        "s.user_id, s.domain FROM generation_jobs j JOIN user_sites s ON s.id = j.site_id WHERE j.id = ?",
+        -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        api::error(sock, 404, "job not found");
+        return;
+    }
+    auto text = [&](int col) {
+        const unsigned char* t = sqlite3_column_text(st, col);
+        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+    };
+    long long owner = sqlite3_column_int64(st, 7);
+    json result{{"id", id}, {"status", text(0)}, {"attempts", sqlite3_column_int64(st, 1)},
+                {"max_attempts", sqlite3_column_int64(st, 2)}, {"error", text(3)}, {"release", text(4)},
+                {"domain", text(8)}, {"created_at", text(5)}, {"updated_at", text(6)}};
+    sqlite3_finalize(st);
+    if (owner != user.id && !user_is_admin(db, user)) {
+        api::error(sock, 403, "you do not own this job");
+        return;
+    }
+    api::ok_json(sock, result);
+}
+
 template <class Storage>
 void handle_agent(Storage& db, int sock, const User& user, const json& payload) {
     std::string domain = payload.value("domain", "");
@@ -1277,6 +1387,20 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     }
     if (path.rfind("/api/sites/", 0) == 0 && method == "DELETE") {
         handle_delete_site(db, sock, user, path.substr(11));
+        return true;
+    }
+    // /api/sites/{domain}/generation
+    if (path.rfind("/api/sites/", 0) == 0 && method == "POST" && path.size() > 22 &&
+        path.compare(path.size() - 11, 11, "/generation") == 0) {
+        std::string domain = path.substr(11, path.size() - 11 - 11);
+        if (!domain.empty() && domain.find('/') == std::string::npos) {
+            handle_generation_enqueue(db, sock, user, domain, payload, api::request_idempotency_key());
+            return true;
+        }
+    }
+    // /api/jobs/{id}
+    if (path.rfind("/api/jobs/", 0) == 0 && method == "GET" && path.size() > 10) {
+        handle_job_status(db, sock, user, path.substr(10));
         return true;
     }
     // /api/sites/{domain}/content/preview

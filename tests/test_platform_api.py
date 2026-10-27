@@ -205,6 +205,9 @@ class PlatformCase(unittest.TestCase):
         cls.dns = FakeDNS().start()
         env["DOMAIN_VERIFY_NAMESERVER"] = f"127.0.0.1:{cls.dns.port}"
         env["DOMAIN_RECHECK_INTERVAL_SECONDS"] = "2"
+        # Many accounts are created from one client address; the global limit is raised here.
+        # test_28 starts its own server with a strict limit.
+        env["EDGE_RATE_LIMIT_MAX"] = "1000"
         # A super user for the administrative domain override (test_45).
         env["ADMIN_USERNAME"] = ADMIN_USERNAME
         env["ADMIN_PASSWORD"] = ADMIN_PASSWORD

@@ -191,7 +191,7 @@ using json = nlohmann::json;
 
 inline auto init_db() {
     using namespace sqlite_orm;
-    return make_storage("hosting_admin.sqlite",
+    auto storage = make_storage("hosting_admin.sqlite",
                         make_table("schema_migrations",
                                    make_column("version", &SchemaMigration::version, primary_key())),
                         make_table("schema_seeds",
@@ -270,6 +270,9 @@ inline auto init_db() {
                                    make_column("actor_user_id", &DomainAudit::actor_user_id),
                                    make_column("reason", &DomainAudit::reason),
                                    make_column("created_at", &DomainAudit::created_at)));
+    // Runners and the master share the file: wait for the write lock instead of failing.
+    storage.busy_timeout(5000);
+    return storage;
 }
 
 using json = nlohmann::json;
@@ -368,6 +371,7 @@ void worker_process(int server_fd, int worker_slot) {
         api::set_request_is_https(api::forwarded_proto_is_https(request));
         // Rejected requests keep the strict CSP; only parsed /admin requests get the panel policy.
         api::set_request_is_panel(false);
+        api::set_request_idempotency_key("");
 
         // Rejected requests are logged with a best-effort method and path,
         // because they never parsed. The query string is dropped by the helper.
@@ -401,6 +405,7 @@ void worker_process(int server_fd, int worker_slot) {
             std::string method = req.method;
             std::string path = req.path;   // query already dropped by the parser
             api::set_request_is_panel(path == "/admin" || path.rfind("/admin/", 0) == 0);
+            api::set_request_idempotency_key(req.header("idempotency-key"));
             std::string body = req.body;
 
             std::string auth_token;
@@ -436,6 +441,13 @@ void worker_process(int server_fd, int worker_slot) {
                 api::send_response(new_socket, ok);
             } else if (path == "/metrics") {
                 std::string body = api::metrics_json();
+                {
+                    // Queue depth is read from the shared database (productionize-runtime-p1, 4.6).
+                    json doc = json::parse(body);
+                    jobs::Db queue;
+                    doc["jobs_queued"] = queue ? jobs::queued_count(queue.db) : 0;
+                    body = doc.dump();
+                }
                 std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.length()) + "\r\n\r\n" + body;
                 api::record_raw_response(200, body.length());
                 api::send_response(new_socket, res);
@@ -588,6 +600,11 @@ int main() {
     signal(SIGPIPE, SIG_IGN);
     load_dotenv("../../.env");
 
+    // WAL lets readers and writers in different processes (master, workers, runners) overlap
+    // instead of failing with 'database is locked'. The mode persists in the database file.
+    if (jobs::Db wal = jobs::Db()) {
+        sqlite3_exec(wal.db, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
+    }
     // Task 1.2: Establish initial SQLite connection
     auto db = init_db();
     db.sync_schema();
@@ -698,6 +715,19 @@ int main() {
     api::rate_limit_bind(api::rate_limit_create());
 
     pid_t worker_pids[NUM_WORKERS];
+    // Generation runners (productionize-runtime-p1, 4.3): supervised like the workers, so a
+    // crashed runner is replaced. Their number is the concurrency limit of the job queue.
+    const int max_runners = 8;
+    pid_t runner_pids[max_runners] = {};
+    int runner_count = api::env_flag("ASYNC_GENERATION", true) ? static_cast<int>(std::min<long>(jobs::runner_count(), max_runners)) : 0;
+    for (int i = 0; i < runner_count; ++i) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            jobs::runner_loop();
+            exit(0);
+        }
+        runner_pids[i] = pid;
+    }
     for (int i = 0; i < NUM_WORKERS; ++i) {
         pid_t pid = fork();
         if (pid == 0) {
@@ -730,6 +760,20 @@ int main() {
     while (true) {
         int status;
         pid_t wpid = waitpid(-1, &status, 0);
+        if (wpid > 0) {
+            for (int r = 0; r < runner_count; ++r) {
+                if (runner_pids[r] != wpid) continue;
+                std::cerr << "Runner " << wpid << " exited. Spawning a replacement." << std::endl;
+                pid_t replacement = fork();
+                if (replacement == 0) {
+                    jobs::runner_loop();
+                    exit(0);
+                }
+                runner_pids[r] = replacement;
+                wpid = 0;
+                break;
+            }
+        }
         if (wpid > 0) {
             std::cerr << "Worker " << wpid << " crashed/exited. Spawning new worker..." << std::endl;
             int slot = 0;

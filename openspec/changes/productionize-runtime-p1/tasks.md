@@ -28,12 +28,12 @@
 
 ## 4. Geração assíncrona
 
-- [ ] 4.1 Migração da tabela `generation_jobs` com estados, tentativas, chave de idempotência, release e timestamps
-- [ ] 4.2 Endpoints de enfileirar geração/re-render (`202` + `Location`) e consultar status com checagem de dono/admin
-- [ ] 4.3 Implementar runner supervisionado pelo master com claim transacional, lease, backoff e limite de concorrência
-- [ ] 4.4 Implementar coalescência por site/versão e supersessão de job antigo
-- [ ] 4.5 Publicar release de forma atômica apenas no sucesso e manter o release anterior em falha
-- [ ] 4.6 Backpressure com `JOB_QUEUE_MAX` → `503` + `Retry-After`, métricas de fila e flag `ASYNC_GENERATION` de rollback
+- [x] 4.1 Migração da tabela `generation_jobs` com estados, tentativas, chave de idempotência, release e timestamps
+- [x] 4.2 Endpoints de enfileirar geração/re-render (`202` + `Location`) e consultar status com checagem de dono/admin
+- [x] 4.3 Implementar runner supervisionado pelo master com claim transacional, lease, backoff e limite de concorrência
+- [x] 4.4 Implementar coalescência por site/versão e supersessão de job antigo
+- [x] 4.5 Publicar release de forma atômica apenas no sucesso e manter o release anterior em falha
+- [x] 4.6 Backpressure com `JOB_QUEUE_MAX` → `503` + `Retry-After`, métricas de fila e flag `ASYNC_GENERATION` de rollback
 - [ ] 4.7 Testes: retorno imediato com job id, transição de estados, duplicata coalescida, falha mantém release, retry limitado e fila cheia
 
 ## 5. Métricas de latência e domínio

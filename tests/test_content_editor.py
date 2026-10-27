@@ -64,7 +64,8 @@ class ContentEditorTests(unittest.TestCase):
             raise unittest.SkipTest(f"edge_host binary not found at {BINARY}; build it first")
         cls.workdir = tempfile.mkdtemp(prefix="content-editor-")
         env = dict(os.environ, EDGE_PORT=str(PORT), EDGE_DEV_MODE="1",
-                   DEPLOY_SECRET="content-editor-secret", LLM_ENABLED="false")
+                   DEPLOY_SECRET="content-editor-secret", LLM_ENABLED="false",
+                   EDGE_RATE_LIMIT_MAX="1000")
         cls.server = subprocess.Popen([BINARY], cwd=cls.workdir, env=env,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       preexec_fn=os.setsid)

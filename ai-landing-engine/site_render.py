@@ -266,6 +266,40 @@ def rerender(
 # --------------------------------------------------------------------------- #
 # Minimal CLI
 # --------------------------------------------------------------------------- #
+def publish_rerender(site_dir: str) -> dict:
+    """Regenerates a site from its stored data and publishes it atomically.
+
+    Pages are rendered and written to a staging directory first. The live directory is
+    replaced only when the whole render succeeded, so a failure leaves the previous release
+    in place. Staging lives under <output>/.staging, which is not a site.
+    """
+    import shutil
+    import uuid
+
+    meta = read_site_meta(site_dir)
+    if not meta.get("template") or not meta.get("domain"):
+        raise RuntimeError("site has no template metadata to re-render from")
+    data = read_site_data(site_dir)
+    pages = render_site(meta["template"], meta["domain"], data)
+
+    output_root = os.path.dirname(os.path.abspath(site_dir))
+    scratch = os.path.join(output_root, ".staging")
+    os.makedirs(scratch, exist_ok=True)
+    name = os.path.basename(os.path.abspath(site_dir))
+    staging = os.path.join(scratch, f"{name}-{uuid.uuid4().hex}")
+    write_site(staging, pages, only_changed=False)
+
+    retired = os.path.join(scratch, f"{name}-retired-{uuid.uuid4().hex}")
+    os.rename(site_dir, retired)
+    try:
+        os.rename(staging, site_dir)
+    except OSError:
+        os.rename(retired, site_dir)  # put the previous release back
+        raise
+    shutil.rmtree(retired, ignore_errors=True)
+    return {"pages": sorted(pages), "release": os.path.basename(staging)}
+
+
 def _cli(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -280,6 +314,10 @@ def _cli(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--domain", required=True)
     p_inst.add_argument("--output", default=os.path.join(ENGINE_DIR, "output"))
     p_inst.set_defaults(func=lambda a: _cmd_instantiate(a))
+
+    p_rerender = sub.add_parser("rerender", help="regenerate a site from its data, atomically")
+    p_rerender.add_argument("--site-dir", required=True)
+    p_rerender.set_defaults(func=lambda a: _cmd_rerender(a))
 
     p_serve = sub.add_parser("serve", help="serve a generated site directory over HTTP")
     p_serve.add_argument("--dir", required=True)
@@ -300,6 +338,13 @@ def _cmd_list() -> int:
 def _cmd_instantiate(args) -> int:
     out_dir = instantiate(args.template, args.domain, args.output)
     print(f"instantiated '{args.template}' for {args.domain} at {out_dir}")
+    return 0
+
+
+def _cmd_rerender(args) -> int:
+    import json
+
+    print(json.dumps(publish_rerender(args.site_dir), ensure_ascii=False))
     return 0
 
 

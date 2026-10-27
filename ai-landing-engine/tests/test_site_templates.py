@@ -85,6 +85,8 @@ class TestEmbeddedData(SiteTemplateTestBase):
                 self.assertFalse(name.endswith(".json"), f"unexpected data file {name}")
         for _root, _dirs, files in os.walk(site_dir):
             for name in files:
+                if name.endswith((".gz", ".br")):
+                    continue  # compressed copies of files checked here (productionize-runtime-p1, 2.1)
                 content = self.read(os.path.join(_root, name))
                 self.assertNotIn("fetch(", content, f"{name} fetches external data")
 

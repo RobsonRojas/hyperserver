@@ -96,6 +96,13 @@ inline bool& request_is_https() {
 }
 inline void set_request_is_https(bool value) { request_is_https() = value; }
 
+// Idempotency-Key header of the request being answered (productionize-runtime-p1, 4.2).
+inline std::string& request_idempotency_key() {
+    static std::string key;
+    return key;
+}
+inline void set_request_idempotency_key(const std::string& key) { request_idempotency_key() = key; }
+
 // Whether the request being answered is for the admin panel (/admin). The panel
 // loads its libraries from a CDN and compiles templates at runtime, so it gets a
 // wider CSP than the rest of the edge; see security_header_lines.

@@ -37,6 +37,7 @@ inline std::vector<std::string> split_statements(const std::string& sql) {
     std::vector<std::string> out;
     std::string current;
     char quote = 0;
+    bool comment = false;
     for (char c : sql) {
         if (quote) {
             current.push_back(c);
@@ -46,6 +47,20 @@ inline std::vector<std::string> split_statements(const std::string& sql) {
         if (c == '\'' || c == '"' || c == '`') {
             quote = c;
             current.push_back(c);
+            continue;
+        }
+        // A "--" comment runs to the end of the line. Its text is not SQL, so a ';' or a
+        // quote inside it must not split or open a literal (productionize-runtime-p1, group 4).
+        if (c == '-' && !current.empty() && current.back() == '-') {
+            current.pop_back();
+            comment = true;
+            continue;
+        }
+        if (comment) {
+            if (c == '\n') {
+                comment = false;
+                current.push_back(c);
+            }
             continue;
         }
         if (c == ';') {
