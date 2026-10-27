@@ -16,3 +16,7 @@ ai-landing-engine/output/.locks/
 ai-landing-engine/output/.previews/
 edge-host/brotli_compress
 edge-host/build-coverage/
+# CMake test artifacts written in the source tree
+edge-host/test_*
+edge-host/CTestTestfile.cmake
+edge-host/Testing/
