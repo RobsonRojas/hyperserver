@@ -74,6 +74,15 @@ inline void exec(sqlite3* db, const char* sql) { sqlite3_exec(db, sql, nullptr, 
 
 inline long long now_seconds() { return static_cast<long long>(api::now_epoch()); }
 
+// One connection per process for checks on the request path (suspension, metrics). Opening and
+// closing a connection per request makes SQLite checkpoint the WAL each time, which competes with
+// the other writers for the lock. A worker is single-threaded, so one handle is safe to keep.
+inline Db& process_connection() {
+    static Db conn;
+    if (!conn) conn = Db();
+    return conn;
+}
+
 // Number of jobs waiting to run. Used for backpressure and for /metrics.
 inline long long queued_count(sqlite3* db) {
     sqlite3_stmt* st = nullptr;

@@ -38,27 +38,46 @@ def call(method, path, body=None, token=None, port=PORT):
     return response.status, data
 
 
-def page(domain, port=PORT):
+def page(domain, path="index.html", port=PORT):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-    conn.request("GET", f"/site/{domain}/index.html")
+    conn.request("GET", f"/site/{domain}/{path}")
     response = conn.getresponse()
     body = response.read()
     conn.close()
     return response.status, body
 
 
+def eventually(check, timeout=5.0):
+    """Edge workers reuse a suspension answer for ABUSE_STATUS_CACHE_SECONDS (1 s by default)."""
+    deadline = time.time() + timeout
+    while True:
+        if check():
+            return True
+        if time.time() > deadline:
+            return False
+        time.sleep(0.2)
+
+
 class AbuseTests(unittest.TestCase):
     workdir = ""
     proc = None
     domains: list[str] = []
+    emails: dict = {}
+    usernames: dict = {}
 
     @classmethod
     def setUpClass(cls):
         if not os.path.isfile(BINARY):
             raise unittest.SkipTest(f"edge_host binary not found at {BINARY}; build it first")
         cls.workdir = tempfile.mkdtemp(prefix="abuse-")
+        # A mailer stub records each message it is asked to send, instead of talking to SMTP.
+        stub = os.path.join(cls.workdir, "mail_stub.py")
+        with open(stub, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\nimport json, os, sys\n"
+                     "with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mail.log'), 'a') as out:\n"
+                     "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n")
         env = dict(os.environ, EDGE_PORT=str(PORT), EDGE_DEV_MODE="1", DEPLOY_SECRET="abuse-test",
-                   EDGE_RATE_LIMIT_MAX="1000")
+                   EDGE_RATE_LIMIT_MAX="1000", NOTIFY_MAILER=stub)
         cls.proc = subprocess.Popen([BINARY], cwd=cls.workdir, env=env, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
         deadline = time.time() + 10
@@ -83,12 +102,20 @@ class AbuseTests(unittest.TestCase):
     def db(self):
         return sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
 
+    def user_id(self, token):
+        conn = self.db()
+        row = conn.execute("SELECT id FROM users WHERE username = ?", (self.usernames[token],)).fetchone()
+        conn.close()
+        return row[0]
+
     def account(self, role=None):
         username = "ab" + uuid.uuid4().hex[:10]
         call("POST", "/api/register", {"username": username, "password": "senha12345",
                                        "email": username + "@example.test", "consent": True,
                                        "privacy_accepted": True})
         _, data = call("POST", "/api/login", {"username": username, "password": "senha12345"})
+        self.emails[data["token"]] = username + "@example.test"
+        self.usernames[data["token"]] = username
         if role:
             conn = self.db()
             conn.execute("UPDATE users SET role_id = (SELECT id FROM roles WHERE name = ?) WHERE username = ?",
@@ -139,7 +166,7 @@ class AbuseTests(unittest.TestCase):
                             {"domain": bad, "reason": "Golpe confirmado."}, token=moderator)
         self.assertEqual(status, 200, data)
         # The suspended site is neutralised; a different site of the same owner stays online.
-        self.assertEqual(page(bad)[0], 410)
+        self.assertTrue(eventually(lambda: page(bad)[0] == 410))
         self.assertEqual(page(good)[0], 200)
 
     def test_05_a_closed_case_cannot_be_suspended_again(self):
@@ -147,6 +174,201 @@ class AbuseTests(unittest.TestCase):
         status, _ = call("POST", "/api/moderation/cases/AB-00000000/suspend",
                          {"domain": "x.example.test", "reason": "r"}, token=moderator)
         self.assertEqual(status, 404)
+
+    def mail_log(self):
+        path = os.path.join(self.workdir, "mail.log")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+
+    def test_10_notifications_reach_the_right_people(self):
+        moderator = self.account(role="moderator")
+        owner, domain = self.suspended_site(moderator)
+        messages = self.mail_log()
+        owner_mail = [m for m in messages if "--to" in m and m[m.index("--to") + 1] == self.emails[owner]]
+        self.assertTrue(owner_mail, messages)
+        body = owner_mail[-1][owner_mail[-1].index("--body") + 1]
+        self.assertIn("Assedio confirmado.", body)  # the reason, so the owner knows why
+        self.assertIn(domain, body)
+        # A report with a contact address confirms the case code to the reporter.
+        _, reported = call("POST", "/abuse/report", {"category": "other", "target": "algum.example.test",
+                                                     "description": "Teste de confirmação.",
+                                                     "contact": "denunciante@example.test"})
+        confirmations = [m for m in self.mail_log() if "--to" in m and m[m.index("--to") + 1] == "denunciante@example.test"]
+        self.assertTrue(confirmations)
+        self.assertIn(reported["code"], confirmations[-1][confirmations[-1].index("--subject") + 1])
+        # Every attempt is recorded, including the ones with no address.
+        conn = self.db()
+        statuses = [row[0] for row in conn.execute("SELECT status FROM notifications")]
+        conn.close()
+        self.assertIn("sent", statuses)
+        self.assertIn("skipped", statuses)
+
+    def test_11_triage_assign_notes_and_states(self):
+        _, reported = call("POST", "/abuse/report", {"category": "fraud", "target": "triagem.example.test",
+                                                     "description": "Página de golpe de exemplo."})
+        code = reported["code"]
+        moderator = self.account(role="moderator")
+        status, data = call("POST", f"/api/moderation/cases/{code}/assign", {"assignee_id": self.user_id(moderator)}, token=moderator)
+        self.assertEqual(status, 200, data)
+        status, _ = call("POST", f"/api/moderation/cases/{code}/assign", {"assignee_id": 999999}, token=moderator)
+        self.assertEqual(status, 400)
+        status, _ = call("POST", f"/api/moderation/cases/{code}/notes", {"text": "Conferindo o domínio."}, token=moderator)
+        self.assertEqual(status, 200)
+        status, _ = call("POST", f"/api/moderation/cases/{code}/state", {"status": "in_review"}, token=moderator)
+        self.assertEqual(status, 200)
+        status, queue = call("GET", "/api/moderation/cases", token=moderator)
+        in_queue = [c for c in queue["cases"] if c["code"] == code]
+        self.assertEqual(in_queue[0]["status"], "in_review")
+        status, _ = call("POST", f"/api/moderation/cases/{code}/state", {"status": "actioned"}, token=moderator)
+        self.assertEqual(status, 400)  # closing goes through warn, dismiss, path-block or suspend
+        status, detail = call("GET", f"/api/moderation/cases/{code}", token=moderator)
+        self.assertEqual(status, 200)
+        self.assertIn("Conferindo o domínio.", detail["notes"])
+        self.assertEqual([e["event"] for e in detail["events"]], ["assigned", "note", "state"])
+        self.assertFalse(detail["on_hold"])
+        # Ordinary users cannot read a case.
+        self.assertEqual(call("GET", f"/api/moderation/cases/{code}", token=self.account())[0], 403)
+
+    def test_12_warning_and_dismissal_close_the_case_and_notify(self):
+        owner = self.account()
+        domain = self.site(owner, "Aviso " + uuid.uuid4().hex[:6])
+        _, reported = call("POST", "/abuse/report", {"category": "copyright", "target": domain,
+                                                     "description": "Uso de imagem de exemplo.",
+                                                     "contact": "avisado@example.test"})
+        moderator = self.account(role="moderator")
+        status, data = call("POST", f"/api/moderation/cases/{reported['code']}/warn",
+                            {"domain": domain, "reason": "Retire a imagem."}, token=moderator)
+        self.assertEqual(status, 200, data)
+        status, _ = call("POST", f"/api/moderation/cases/{reported['code']}/warn",
+                         {"domain": domain, "reason": "de novo"}, token=moderator)
+        self.assertEqual(status, 409)
+        self.assertEqual(page(domain)[0], 200)  # a warning does not take the site down
+        _, dismissed = call("POST", "/abuse/report", {"category": "other", "target": "nada.example.test",
+                                                      "description": "Denúncia sem fundamento.",
+                                                      "contact": "denunciante2@example.test"})
+        status, data = call("POST", f"/api/moderation/cases/{dismissed['code']}/dismiss",
+                            {"reason": "Sem violação."}, token=moderator)
+        self.assertEqual(status, 200, data)
+        notified = [m for m in self.mail_log() if "--to" in m and m[m.index("--to") + 1] == "denunciante2@example.test"]
+        self.assertTrue(any("não foi confirmada" in m[m.index("--body") + 1] for m in notified), notified)
+
+    def test_13_path_block_answers_410_for_that_path_only(self):
+        owner = self.account()
+        domain = self.site(owner, "Caminho " + uuid.uuid4().hex[:6])
+        status, _ = call("GET", f"/api/sites/{domain}", token=owner)
+        listing = page(domain, "index.html")
+        self.assertEqual(listing[0], 200)
+        _, reported = call("POST", "/abuse/report", {"category": "illegal", "target": domain,
+                                                     "description": "Uma página específica."})
+        moderator = self.account(role="moderator")
+        status, data = call("POST", f"/api/moderation/cases/{reported['code']}/path-block",
+                            {"domain": domain, "path": "/index.html?x=1", "reason": "Conteúdo da página."}, token=moderator)
+        self.assertEqual(status, 201, data)
+        self.assertEqual(data["path"], "/index.html")  # query string dropped
+        self.assertTrue(eventually(lambda: page(domain, "index.html")[0] == 410))
+        status, _ = call("POST", f"/api/moderation/cases/{reported['code']}/path-block",
+                         {"domain": domain, "path": "/../etc", "reason": "x"}, token=moderator)
+        self.assertEqual(status, 400)
+        status, listed = call("GET", "/api/moderation/suspensions", token=moderator)
+        block_id = [b["id"] for b in listed["path_blocks"] if b["domain"] == domain][0]
+        status, _ = call("POST", f"/api/moderation/path-blocks/{block_id}/lift", {"reason": "Revisado."}, token=moderator)
+        self.assertEqual(status, 200)
+        self.assertTrue(eventually(lambda: page(domain, "index.html")[0] == 200))
+
+    def test_14_legal_hold_and_retention_report_change_nothing(self):
+        owner = self.account()
+        domain = self.site(owner, "Retencao " + uuid.uuid4().hex[:6])
+        _, reported = call("POST", "/abuse/report", {"category": "harassment", "target": domain,
+                                                     "description": "Texto que deve ser guardado.",
+                                                     "contact": "retencao@example.test"})
+        moderator = self.account(role="moderator")
+        call("POST", f"/api/moderation/cases/{reported['code']}/dismiss", {"reason": "Encerrado."}, token=moderator)
+        status, data = call("POST", f"/api/moderation/cases/{reported['code']}/hold", {"reason": ""}, token=moderator)
+        self.assertEqual(status, 400)
+        status, data = call("POST", f"/api/moderation/cases/{reported['code']}/hold",
+                            {"reason": "Processo em andamento."}, token=moderator)
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["on_hold"])
+        status, data = call("POST", "/api/moderation/retention", {"apply": True}, token=moderator)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["mode"], "report")
+        self.assertFalse(data["applied"])
+        status, detail = call("GET", f"/api/moderation/cases/{reported['code']}", token=moderator)
+        self.assertEqual(detail["description"], "Texto que deve ser guardado.")
+        status, _ = call("POST", f"/api/moderation/cases/{reported['code']}/hold/release", {"reason": "Fim."}, token=moderator)
+        self.assertEqual(status, 200)
+        status, _ = call("POST", f"/api/moderation/cases/{reported['code']}/hold/release", {"reason": "Fim."}, token=moderator)
+        self.assertEqual(status, 404)
+
+    def test_15_dpa_status_says_whether_acceptance_is_required(self):
+        user = self.account()
+        status, data = call("GET", "/api/dpa/status", token=user)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["required"])
+        self.assertNotIn("upcoming", data)
+        call("POST", "/api/dpa/accept", {"version": "1.0"}, token=user)
+        status, data = call("GET", "/api/dpa/status", token=user)
+        self.assertFalse(data["required"])
+
+    def test_16_subprocessor_list_is_public(self):
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+        conn.request("GET", "/api/privacy/subprocessors")
+        response = conn.getresponse()
+        body = json.loads(response.read())
+        conn.close()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(body["version"], "1.0")
+        self.assertTrue(any("SMTP" in s["name"] for s in body["subprocessors"]))
+
+    def test_17_public_report_page_and_script_are_served_without_an_account(self):
+        def fetch(path):
+            conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+            conn.request("GET", path)
+            response = conn.getresponse()
+            body = response.read().decode("utf-8")
+            conn.close()
+            return response, body
+
+        response, html = fetch("/abuse/report")
+        script, script_body = fetch("/report.js")
+        self.assertEqual(response.status, 200)
+        self.assertIn("Denunciar conteúdo", html)
+        self.assertEqual(script.status, 200)
+        self.assertIn("/abuse/report", script_body)
+
+    def test_18_incident_timeline_actions_and_close(self):
+        moderator = self.account(role="moderator")
+        status, data = call("POST", "/api/moderation/incidents",
+                            {"severity": "medium", "scope": "fila", "summary": "Atraso na triagem"}, token=moderator)
+        incident = data["id"]
+        status, _ = call("POST", f"/api/moderation/incidents/{incident}/entries",
+                         {"kind": "timeline", "text": "Detectado às 10h."}, token=moderator)
+        self.assertEqual(status, 200)
+        status, _ = call("POST", f"/api/moderation/incidents/{incident}/entries",
+                         {"kind": "action", "text": "Reiniciado o worker."}, token=moderator)
+        self.assertEqual(status, 200)
+        status, _ = call("POST", f"/api/moderation/incidents/{incident}/entries",
+                         {"kind": "other", "text": "x"}, token=moderator)
+        self.assertEqual(status, 400)
+        status, listed = call("GET", "/api/moderation/incidents", token=moderator)
+        mine = [i for i in listed["incidents"] if i["id"] == incident][0]
+        self.assertEqual(mine["timeline"][0]["text"], "Detectado às 10h.")
+        self.assertEqual(mine["actions"][0]["text"], "Reiniciado o worker.")
+        status, _ = call("POST", f"/api/moderation/incidents/{incident}/close", {}, token=moderator)
+        self.assertEqual(status, 200)
+        status, _ = call("POST", f"/api/moderation/incidents/{incident}/entries",
+                         {"kind": "timeline", "text": "depois"}, token=moderator)
+        self.assertEqual(status, 409)
+
+    def test_19_suspension_list_shows_active_suspensions(self):
+        moderator = self.account(role="moderator")
+        _, domain = self.suspended_site(moderator)
+        status, listed = call("GET", "/api/moderation/suspensions", token=moderator)
+        self.assertEqual(status, 200)
+        self.assertIn(domain, [s["domain"] for s in listed["suspensions"]])
+        self.assertEqual(call("GET", "/api/moderation/suspensions", token=self.account())[0], 403)
 
     def test_90_audit_chain_is_intact_then_detects_tampering(self):
         moderator = self.account(role="moderator")
@@ -186,18 +408,18 @@ class AbuseTests(unittest.TestCase):
         status, data = call("POST", f"/api/moderation/appeals/{appeal['id']}/decide",
                             {"decision": "restore", "note": "Conteudo revisado."}, token=second)
         self.assertEqual(status, 200, data)
-        self.assertEqual(page(domain)[0], 200)
+        self.assertTrue(eventually(lambda: page(domain)[0] == 200))
 
     def test_08_moderator_can_lift_a_suspension_with_a_reason(self):
         moderator = self.account(role="moderator")
         _, domain = self.suspended_site(moderator)
-        self.assertEqual(page(domain)[0], 410)
+        self.assertTrue(eventually(lambda: page(domain)[0] == 410))
         status, _ = call("POST", f"/api/moderation/suspensions/{domain}/lift", {"reason": ""}, token=moderator)
         self.assertEqual(status, 400)
         status, data = call("POST", f"/api/moderation/suspensions/{domain}/lift",
                             {"reason": "Erro de triagem."}, token=moderator)
         self.assertEqual(status, 200, data)
-        self.assertEqual(page(domain)[0], 200)
+        self.assertTrue(eventually(lambda: page(domain)[0] == 200))
         status, _ = call("POST", f"/api/moderation/suspensions/{domain}/lift",
                          {"reason": "de novo"}, token=moderator)
         self.assertEqual(status, 404)
@@ -220,6 +442,107 @@ class AbuseTests(unittest.TestCase):
         status, data = call("POST", "/api/moderation/incidents",
                             {"severity": "high", "scope": "banco", "summary": "Lock de escrita"}, token=moderator)
         self.assertEqual(status, 201, data)
+
+
+class AbuseRollbackFlagTests(unittest.TestCase):
+    """ABUSE_ENFORCEMENT=off records suspensions but serves the site; RETENTION_MODE=enforce purges
+    closed cases past their period, except under a legal hold. Own edge on its own port."""
+    proc = None
+    workdir = ""
+    PORT_FLAGS = PORT + 1
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(BINARY):
+            raise unittest.SkipTest(f"edge_host binary not found at {BINARY}; build it first")
+        cls.workdir = tempfile.mkdtemp(prefix="abuse-flags-")
+        env = dict(os.environ, EDGE_PORT=str(cls.PORT_FLAGS), EDGE_DEV_MODE="1", DEPLOY_SECRET="abuse-flags",
+                   EDGE_RATE_LIMIT_MAX="1000", ABUSE_ENFORCEMENT="off", RETENTION_MODE="enforce",
+                   RETENTION_CASE_DAYS="1", NOTIFY_MAILER="/bin/true")
+        cls.proc = subprocess.Popen([BINARY], cwd=cls.workdir, env=env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                if call("GET", "/healthz", port=cls.PORT_FLAGS)[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            raise RuntimeError("edge_host did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.proc and cls.proc.poll() is None:
+            os.killpg(os.getpgid(cls.proc.pid), signal.SIGTERM)
+            cls.proc.wait(timeout=5)
+        shutil.rmtree(cls.workdir, ignore_errors=True)
+
+    def call(self, method, path, body=None, token=None):
+        return call(method, path, body, token, port=self.PORT_FLAGS)
+
+    def db(self):
+        return sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
+
+    def moderator(self):
+        username = "mf" + uuid.uuid4().hex[:10]
+        self.call("POST", "/api/register", {"username": username, "password": "senha12345",
+                                            "email": username + "@example.test", "consent": True,
+                                            "privacy_accepted": True})
+        _, data = self.call("POST", "/api/login", {"username": username, "password": "senha12345"})
+        conn = self.db()
+        conn.execute("UPDATE users SET role_id = (SELECT id FROM roles WHERE name = 'moderator') WHERE username = ?",
+                     (username,))
+        conn.commit()
+        conn.close()
+        return data["token"]
+
+    def test_01_enforcement_off_records_the_suspension_but_serves_the_site(self):
+        username = "fl" + uuid.uuid4().hex[:10]
+        self.call("POST", "/api/register", {"username": username, "password": "senha12345",
+                                            "email": username + "@example.test", "consent": True,
+                                            "privacy_accepted": True})
+        _, data = self.call("POST", "/api/login", {"username": username, "password": "senha12345"})
+        _, site = self.call("POST", "/api/sites", {"name": "Flag " + username, "template": "salon"}, data["token"])
+        domain = site["site"]["domain"]
+        self.addCleanup(shutil.rmtree, os.path.join(OUTPUT, domain), True)
+        _, reported = self.call("POST", "/abuse/report", {"category": "fraud", "target": domain,
+                                                          "description": "Teste de flag."})
+        moderator = self.moderator()
+        status, data = self.call("POST", f"/api/moderation/cases/{reported['code']}/suspend",
+                                 {"domain": domain, "reason": "Teste."}, token=moderator)
+        self.assertEqual(status, 200, data)
+        time.sleep(1.5)  # longer than the status cache
+        self.assertEqual(page(domain, port=self.PORT_FLAGS)[0], 200)
+        conn = self.db()
+        count = conn.execute("SELECT COUNT(*) FROM site_suspensions WHERE domain = ? AND active = 1", (domain,)).fetchone()[0]
+        conn.close()
+        self.assertEqual(count, 1)
+
+    def test_02_enforce_purges_old_closed_cases_but_not_held_ones(self):
+        moderator = self.moderator()
+        _, purged = self.call("POST", "/abuse/report", {"category": "other", "target": "p.example.test",
+                                                        "description": "Para apagar.", "contact": "p@example.test"})
+        _, kept = self.call("POST", "/abuse/report", {"category": "other", "target": "k.example.test",
+                                                      "description": "Sob retenção.", "contact": "k@example.test"})
+        self.call("POST", f"/api/moderation/cases/{purged['code']}/dismiss", {"reason": "ok"}, token=moderator)
+        self.call("POST", f"/api/moderation/cases/{kept['code']}/dismiss", {"reason": "ok"}, token=moderator)
+        self.call("POST", f"/api/moderation/cases/{kept['code']}/hold", {"reason": "Processo."}, token=moderator)
+        conn = self.db()
+        conn.execute("UPDATE abuse_cases SET closed_at = '2000-01-01 00:00:00' WHERE code IN (?, ?)",
+                     (purged["code"], kept["code"]))
+        conn.commit()
+        conn.close()
+        status, data = self.call("POST", "/api/moderation/retention", {"apply": True}, token=moderator)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["mode"], "enforce")
+        self.assertTrue(data["applied"])
+        _, after_purge = self.call("GET", f"/api/moderation/cases/{purged['code']}", token=moderator)
+        self.assertEqual(after_purge["description"], "[removido]")
+        self.assertEqual(after_purge["contact"], "")
+        self.assertEqual(after_purge["category"], "other")  # the rest of the record stays
+        _, after_hold = self.call("GET", f"/api/moderation/cases/{kept['code']}", token=moderator)
+        self.assertEqual(after_hold["description"], "Sob retenção.")
 
 
 if __name__ == "__main__":

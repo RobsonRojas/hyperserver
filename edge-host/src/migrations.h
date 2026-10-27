@@ -44,23 +44,23 @@ inline std::vector<std::string> split_statements(const std::string& sql) {
             if (c == quote) quote = 0;
             continue;
         }
-        if (c == '\'' || c == '"' || c == '`') {
-            quote = c;
-            current.push_back(c);
-            continue;
-        }
-        // A "--" comment runs to the end of the line. Its text is not SQL, so a ';' or a
-        // quote inside it must not split or open a literal (productionize-runtime-p1, group 4).
-        if (c == '-' && !current.empty() && current.back() == '-') {
-            current.pop_back();
-            comment = true;
-            continue;
-        }
+        // A "--" comment runs to the end of the line. Inside it, quotes and ';' are plain text:
+        // they must neither open a literal nor end the statement (productionize-runtime-p1, group 4).
         if (comment) {
             if (c == '\n') {
                 comment = false;
                 current.push_back(c);
             }
+            continue;
+        }
+        if (c == '-' && !current.empty() && current.back() == '-') {
+            current.pop_back();
+            comment = true;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`') {
+            quote = c;
+            current.push_back(c);
             continue;
         }
         if (c == ';') {

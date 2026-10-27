@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Denunciar conteúdo — SuperServer</title>
+    <style>
+        body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 0; background: #f3f4f6; color: #1f2937; }
+        main { max-width: 40rem; margin: 2.5rem auto; background: #fff; padding: 2rem; border-radius: .5rem; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+        h1 { margin-top: 0; font-size: 1.5rem; }
+        p, li { line-height: 1.6; }
+        a { color: #2563eb; }
+        .muted { color: #6b7280; font-size: .875rem; }
+        label { display: block; font-weight: 600; margin-top: 1.1rem; }
+        input, select, textarea { width: 100%; box-sizing: border-box; padding: .55rem .65rem; border: 1px solid #d1d5db; border-radius: .375rem; font: inherit; margin-top: .3rem; }
+        textarea { min-height: 7rem; resize: vertical; }
+        button { margin-top: 1.4rem; background: #1f2937; color: #fff; border: 0; border-radius: .375rem; padding: .7rem 1.2rem; font: inherit; font-weight: 600; cursor: pointer; }
+        button[disabled] { opacity: .6; cursor: default; }
+        .message { margin-top: 1.2rem; padding: .85rem 1rem; border-radius: .375rem; }
+        .ok { background: #ecfdf5; color: #065f46; }
+        .error { background: #fef2f2; color: #991b1b; }
+        .code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 1.15rem; font-weight: 700; }
+        .hidden { display: none; }
+        @media (max-width: 480px) { main { margin: 1rem; padding: 1.25rem; } }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Denunciar conteúdo</h1>
+    <p>Use este formulário para denunciar um site hospedado na plataforma. Não é preciso ter conta. Você recebe um código de caso para acompanhar a denúncia.</p>
+    <p class="muted">Denúncias de conteúdo ilegal, fraude e malware são analisadas em até 24 horas; as demais, em até 72 horas. Veja como tratamos as denúncias na <a href="/privacy">política de privacidade</a>.</p>
+
+    <form id="report-form" novalidate>
+        <label for="category">Motivo</label>
+        <select id="category" name="category" required>
+            <option value="">Escolha um motivo</option>
+            <option value="illegal">Conteúdo ilegal</option>
+            <option value="fraud">Fraude ou golpe</option>
+            <option value="impersonation">Falsidade ideológica ou imitação</option>
+            <option value="malware">Malware ou ataque</option>
+            <option value="copyright">Violação de direitos autorais</option>
+            <option value="harassment">Assédio ou ameaça</option>
+            <option value="other">Outro</option>
+        </select>
+
+        <label for="target">Endereço do site ou nome do domínio</label>
+        <input id="target" name="target" maxlength="253" required placeholder="exemplo.com.br">
+
+        <label for="description">Descreva o problema</label>
+        <textarea id="description" name="description" maxlength="4000" required placeholder="O que você viu e por que acha que o conteúdo viola as regras."></textarea>
+
+        <label for="contact">Seu e-mail (opcional)</label>
+        <input id="contact" name="contact" type="email" maxlength="254" autocomplete="email">
+        <p class="muted">Se informar um e-mail, enviamos a confirmação do código e o resultado da análise. Ele não é exibido publicamente.</p>
+
+        <button type="submit" id="submit">Enviar denúncia</button>
+    </form>
+
+    <div id="result" class="message hidden" role="status" aria-live="polite"></div>
+</main>
+<script src="/report.js"></script>
+</body>
+</html>

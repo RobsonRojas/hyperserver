@@ -39,7 +39,7 @@ activities:
     purpose: "Receber e tratar denúncias de conteúdo abusivo"
     data: [categoria, alvo, descrição, contato opcional do denunciante, código do caso]
     legal_basis: "legítimo interesse e cumprimento de obrigação legal (art. 7º, II e IX)"
-    retention: "casos fechados são mantidos pelo prazo definido em ops/privacy/ABUSE.md; o contato do denunciante é removido após o fechamento"
+    retention: "casos fechados mantêm código, categoria e datas; descrição e contato do denunciante são removidos 90 dias após o fechamento (RETENTION_CASE_DAYS), salvo retenção legal ativa — prazo sujeito à revisão jurídica"
     recipients: [equipe de moderação]
   - id: audit_trail
     purpose: "Rastrear ações administrativas e de moderação, com verificação de integridade"

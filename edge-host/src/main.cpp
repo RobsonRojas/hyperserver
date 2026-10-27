@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstring>
 #include <chrono>
+#include <optional>
 #include <thread>
 
 #include <sys/sendfile.h>
@@ -270,8 +271,9 @@ inline auto init_db() {
                                    make_column("actor_user_id", &DomainAudit::actor_user_id),
                                    make_column("reason", &DomainAudit::reason),
                                    make_column("created_at", &DomainAudit::created_at)));
-    // Runners and the master share the file: wait for the write lock instead of failing.
-    storage.busy_timeout(5000);
+    // Runners and the master share the file: wait for the write lock instead of failing. Set on
+    // every connection the storage opens: a PRAGMA run once here is lost when the storage is moved.
+    storage.on_open = [](sqlite3* db) { sqlite3_busy_timeout(db, 5000); };
     return storage;
 }
 
@@ -297,9 +299,10 @@ inline void best_effort_request_line(const std::string& request,
 }
 
 // Suspended sites answer 410 Gone with no detail (openspec: add-compliance-and-abuse, 2.2).
-inline bool domain_suspended(const std::string& domain) {
-    jobs::Db conn;
-    return conn && abuse::is_suspended(conn.db, domain);
+// The domain is suspended, or this exact path is blocked (openspec: add-compliance-and-abuse, 2.1-2.2).
+inline bool site_blocked(const std::string& domain, const std::string& path) {
+    jobs::Db& conn = jobs::process_connection();
+    return conn && abuse::access_blocked(conn.db, domain, abuse::normalise_path(path));
 }
 
 inline void serve_gone(int client_fd) {
@@ -457,7 +460,7 @@ void worker_process(int server_fd, int worker_slot) {
                 api::send_response(new_socket, ok);
             } else if (path == "/metrics") {
                 // Queue depth is read from the shared database (productionize-runtime-p1, 4.6).
-                jobs::Db queue;
+                jobs::Db& queue = jobs::process_connection();
                 long long queued = queue ? jobs::queued_count(queue.db) : 0;
                 std::string body;
                 std::string content_type = "application/json";
@@ -537,6 +540,11 @@ void worker_process(int server_fd, int worker_slot) {
                 // handled by the API router
             } else if (path == "/privacy") {
                 serve_static_file(new_socket, admin_dir + "/privacy.html");
+            } else if (path == "/abuse/report" && method == "GET") {
+                // Public report form (openspec: add-compliance-and-abuse, 5.2). The POST is handled by the API.
+                serve_static_file(new_socket, admin_dir + "/report.html");
+            } else if (path == "/report.js" && method == "GET") {
+                serve_static_file(new_socket, admin_dir + "/report.js");
             } else if (path.rfind("/site-preview/", 0) == 0) {
                 // Unsaved content preview (task 2.1): the token is the capability, and it expires.
                 std::string rest = path.substr(14);
@@ -562,7 +570,7 @@ void worker_process(int server_fd, int worker_slot) {
                     api::send_response(new_socket, not_found);
                 } else {
                     std::string resolved = api::safe_join(engine_dir + "/output", domain + sub);
-                    if (domain_suspended(domain)) serve_gone(new_socket); else serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
+                    if (site_blocked(domain, sub)) serve_gone(new_socket); else serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
                 }
             } else if (path.find("/admin") == 0) {
                 // "/admin" and "/admin/" both open the panel (the guides use the trailing slash).
@@ -603,7 +611,7 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string resolved = serve_domain.empty()
                     ? std::string("")
                     : api::safe_join(base_dir, serve_domain + path);
-                if (domain_suspended(host) || domain_suspended(serve_domain)) serve_gone(new_socket); else serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
+                if (site_blocked(host, path) || site_blocked(serve_domain, path)) serve_gone(new_socket); else serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
             }
 
             long latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -769,6 +777,9 @@ int main() {
     // thread of the master, started after the fork so workers do not inherit it.
     // Each pass opens its own storage handle and resolver state.
     std::thread([]() {
+        // One storage handle for the life of this thread. Reopening it on every pass makes SQLite
+        // checkpoint the WAL each time, and that competes with the workers and runners for the lock.
+        std::optional<decltype(init_db())> recheck_db;
         while (true) {
             long interval = domain_verify::recheck_interval_seconds();
             // Up to 10% jitter so restarts do not align every deployment's checks.
@@ -776,11 +787,29 @@ int main() {
                                             (interval / 10 + 1));
             std::this_thread::sleep_for(std::chrono::seconds(interval + jitter));
             try {
-                auto recheck_db = init_db();
-                int checked = routes::recheck_verified_domains(recheck_db);
+                if (!recheck_db) recheck_db.emplace(init_db());
+                int checked = routes::recheck_verified_domains(*recheck_db);
                 std::cout << "domain re-check: " << checked << " verified domain(s) checked" << std::endl;
             } catch (const std::exception& e) {
                 std::cerr << "domain re-check failed: " << e.what() << std::endl;
+            }
+        }
+    }).detach();
+
+    // Retention (openspec: add-compliance-and-abuse, group 4): once a day. Purges only when
+    // RETENTION_MODE=enforce; the default report mode changes nothing.
+    std::thread([]() {
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::hours(24));
+            try {
+                jobs::Db conn;
+                if (!conn) continue;
+                abuse::RetentionCounts counts = abuse::retention_apply(conn.db);
+                std::cout << "retention: " << counts.cases << " case(s), " << counts.notifications
+                          << " notification(s) " << (abuse::retention_enforced() ? "purged" : "eligible (report mode)")
+                          << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << "retention failed: " << e.what() << std::endl;
             }
         }
     }).detach();

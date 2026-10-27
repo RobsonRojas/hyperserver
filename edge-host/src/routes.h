@@ -1181,6 +1181,48 @@ bool user_can_moderate(Storage& db, const User& user) {
     }
 }
 
+// Sends one e-mail through the mailer and records the attempt. Best effort: a failure is logged
+// and recorded, never returned to the caller, so a moderation action is not undone by mail trouble.
+// NOTIFY_MAILER overrides the mailer script (tests use a stub).
+inline void notify_by_email(sqlite3* db, const std::string& kind, const std::string& recipient,
+                            const std::string& ref, const std::string& subject, const std::string& body) {
+    std::string status = "skipped";
+    if (recipient.find('@') != std::string::npos && recipient.size() <= 254) {
+        std::string engine = api::engine_dir();
+        const char* override_path = std::getenv("NOTIFY_MAILER");
+        std::string mailer = override_path && *override_path ? std::string(override_path) : engine + "/mailer.py";
+        int rc = -1;
+        api::run_process({"python3", mailer, "--to", recipient, "--subject", subject, "--body", body}, 10, rc);
+        status = rc == 0 ? "sent" : "failed";
+        if (rc != 0) std::cerr << "notification " << kind << " not delivered (code " << rc << ")" << std::endl;
+    }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "INSERT INTO notifications (kind, recipient, subject_ref, status, created_at) VALUES (?,?,?,?,?)",
+                       -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, kind.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, recipient.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, ref.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, status.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+}
+
+// The e-mail of the account that owns a site, or "" when the site has none.
+inline std::string owner_email(sqlite3* db, const std::string& domain) {
+    sqlite3_stmt* st = nullptr;
+    std::string email;
+    sqlite3_prepare_v2(db, "SELECT u.email FROM users u JOIN user_sites s ON s.user_id = u.id WHERE s.domain = ? LIMIT 1",
+                       -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+        email = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    return email;
+}
+
 // POST /abuse/report — public and anonymous. Answers with the case code the reporter keeps.
 inline void handle_abuse_report(int sock, const std::string& client_ip, const json& payload) {
     if (!api::rate_limit_allow("abuse-report:" + client_ip)) {
@@ -1236,6 +1278,10 @@ inline void handle_abuse_report(int sock, const std::string& client_ip, const js
         return;
     }
     abuse::append_audit(queue.db, 0, "report", code, category);
+    notify_by_email(queue.db, "report_received", contact, code,
+                    "Recebemos sua denúncia " + code,
+                    "Sua denúncia foi registrada com o código " + code + ". Prazo de análise: "
+                    + (priority == "urgent" ? "24 horas" : "72 horas") + ".");
     api::send_json(sock, "201 Created",
                    json{{"code", code}, {"priority", priority}, {"due_at", abuse::due_seconds(category, now)},
                         {"message", "Guarde o código para acompanhar a denúncia."}});
@@ -1255,8 +1301,8 @@ void handle_moderation_cases(Storage& db, int sock, const User& user) {
     }
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(queue.db,
-        "SELECT code, category, target, description, contact, status, priority, due_at, created_at"
-        " FROM abuse_cases WHERE status = 'open' ORDER BY (priority = 'urgent') DESC, due_at ASC LIMIT 200",
+        "SELECT code, category, target, description, contact, status, priority, due_at, created_at, assignee_id"
+        " FROM abuse_cases WHERE status IN ('open','in_review') ORDER BY (priority = 'urgent') DESC, due_at ASC LIMIT 200",
         -1, &st, nullptr);
     json cases = json::array();
     auto text = [&](int c) {
@@ -1267,7 +1313,7 @@ void handle_moderation_cases(Storage& db, int sock, const User& user) {
         cases.push_back(json{{"code", text(0)}, {"category", text(1)}, {"target", text(2)},
                              {"description", text(3)}, {"contact", text(4)}, {"status", text(5)},
                              {"priority", text(6)}, {"due_at", sqlite3_column_int64(st, 7)},
-                             {"created_at", text(8)}});
+                             {"created_at", text(8)}, {"assignee_id", sqlite3_column_int64(st, 9)}});
     }
     sqlite3_finalize(st);
     api::ok_json(sock, json{{"cases", cases}});
@@ -1317,15 +1363,20 @@ void handle_moderation_suspend(Storage& db, int sock, const User& user, const st
     sqlite3_bind_text(ins, 5, now_text.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(ins);
     sqlite3_finalize(ins);
-    jobs::exec(queue.db, "BEGIN");
+    jobs::exec(queue.db, "BEGIN IMMEDIATE");
     sqlite3_stmt* upd = nullptr;
-    sqlite3_prepare_v2(queue.db, "UPDATE abuse_cases SET status = 'actioned', updated_at = ? WHERE id = ?", -1, &upd, nullptr);
+    sqlite3_prepare_v2(queue.db, "UPDATE abuse_cases SET status = 'actioned', updated_at = ?, closed_at = ? WHERE id = ?", -1, &upd, nullptr);
     sqlite3_bind_text(upd, 1, now_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(upd, 2, case_id);
+    sqlite3_bind_text(upd, 2, now_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(upd, 3, case_id);
     sqlite3_step(upd);
     sqlite3_finalize(upd);
     abuse::append_audit(queue.db, user.id, "suspend", domain, code + ": " + reason);
     jobs::exec(queue.db, "COMMIT");
+    notify_by_email(queue.db, "site_suspended", owner_email(queue.db, domain), domain,
+                    "Seu site foi suspenso",
+                    "O site " + domain + " foi suspenso. Motivo: " + reason + ". Você pode enviar uma apelação "
+                    "pelo painel (POST /api/sites/" + domain + "/appeal).");
     api::ok_json(sock, json{{"domain", domain}, {"status", "suspended"}, {"case", code}});
 }
 
@@ -1350,6 +1401,10 @@ void handle_moderation_audit(Storage& db, int sock, const User& user) {
 
 // Current version of the data processing agreement that tenants accept (openspec: 3.3).
 inline const char* kDpaVersion = "1.0";
+// Set when a new DPA version is published, with the date it takes effect. Users who accepted the
+// current version see it under "upcoming" until then; leave empty when nothing is scheduled.
+inline const char* kDpaUpcomingVersion = "";
+inline const char* kDpaUpcomingEffective = "";
 
 // The active suspension of a domain, if any: its id and the moderator who applied it.
 inline bool active_suspension(sqlite3* db, const std::string& domain, long long& id, long long& actor) {
@@ -1386,7 +1441,7 @@ void handle_suspension_lift(Storage& db, int sock, const User& user, const std::
         api::error(sock, 404, "no active suspension for this domain");
         return;
     }
-    jobs::exec(queue.db, "BEGIN");
+    jobs::exec(queue.db, "BEGIN IMMEDIATE");
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(queue.db, "UPDATE site_suspensions SET active = 0, lifted_at = ? WHERE id = ?", -1, &st, nullptr);
     std::string now = api::now_string();
@@ -1472,7 +1527,7 @@ void handle_appeal_decide(Storage& db, int sock, const User& user, const std::st
         api::error(sock, 403, "an independent reviewer is required: the moderator who suspended cannot decide");
         return;
     }
-    jobs::exec(queue.db, "BEGIN");
+    jobs::exec(queue.db, "BEGIN IMMEDIATE");
     std::string now = api::now_string();
     std::string new_status = decision == "restore" ? "restored" : "upheld";
     sqlite3_prepare_v2(queue.db,
@@ -1493,6 +1548,11 @@ void handle_appeal_decide(Storage& db, int sock, const User& user, const std::st
     }
     abuse::append_audit(queue.db, user.id, "appeal_" + new_status, domain, note);
     jobs::exec(queue.db, "COMMIT");
+    notify_by_email(queue.db, "appeal_decided", owner_email(queue.db, domain), domain,
+                    "Resultado da sua apelação",
+                    "Sua apelação sobre " + domain + " foi decidida: " +
+                    (decision == "restore" ? "o site foi restaurado." : "a suspensão foi mantida.") +
+                    (note.empty() ? "" : " Nota: " + note));
     api::ok_json(sock, json{{"id", id}, {"status", new_status}, {"domain", domain}});
 }
 
@@ -1526,11 +1586,16 @@ void handle_dpa_status(Storage& db, int sock, const User& user) {
     sqlite3_prepare_v2(queue.db,
         "SELECT dpa_version, accepted_at FROM dpa_acceptances WHERE user_id = ? ORDER BY id DESC LIMIT 1", -1, &st, nullptr);
     sqlite3_bind_int64(st, 1, user.id);
-    json result{{"current_version", kDpaVersion}, {"accepted", false}};
+    json result{{"current_version", kDpaVersion}, {"accepted", false}, {"required", true}};
+    if (kDpaUpcomingVersion[0] != '\0') {
+        // Prior notice (task 3.3): customers see the upcoming version and its date before it applies.
+        result["upcoming"] = json{{"version", kDpaUpcomingVersion}, {"effective_at", kDpaUpcomingEffective}};
+    }
     if (sqlite3_step(st) == SQLITE_ROW) {
         result["accepted"] = std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == kDpaVersion;
         result["accepted_version"] = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
         result["accepted_at"] = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+        result["required"] = !result["accepted"].get<bool>();
     }
     sqlite3_finalize(st);
     api::ok_json(sock, result);
@@ -1697,12 +1762,494 @@ void handle_gdpr_delete(Storage& db, int sock, const User& user, const json& pay
 // --------------------------------------------------------------------------- //
 // Router
 // --------------------------------------------------------------------------- //
+// ---- Moderation workflow (openspec: add-compliance-and-abuse, groups 1-4) ----
+// Every read of a case and every change to it is recorded: moderation_events for the case
+// timeline, admin_audit for the operator trail. Case states: open -> in_review -> actioned | dismissed.
+
+inline bool case_state(sqlite3* db, const std::string& code, std::string& status, long long& id) {
+    sqlite3_stmt* st = nullptr;
+    bool found = false;
+    sqlite3_prepare_v2(db, "SELECT id, status FROM abuse_cases WHERE code = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        found = true;
+        id = sqlite3_column_int64(st, 0);
+        status = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+inline void record_case_event(sqlite3* db, const std::string& code, long long actor, const std::string& event,
+                              const std::string& detail) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "INSERT INTO moderation_events (case_code, actor_id, event, detail, created_at) VALUES (?,?,?,?,?)",
+                       -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, actor);
+    sqlite3_bind_text(st, 3, event.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, detail.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+}
+
+inline bool case_on_hold(sqlite3* db, const std::string& code) {
+    sqlite3_stmt* st = nullptr;
+    bool held = false;
+    sqlite3_prepare_v2(db, "SELECT 1 FROM legal_holds WHERE case_code = ? AND active = 1 LIMIT 1", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    held = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    return held;
+}
+
+// Closes a case with a terminal state and sets closed_at (the retention clock starts here).
+inline void close_case(sqlite3* db, const std::string& code, const std::string& status) {
+    sqlite3_stmt* st = nullptr;
+    std::string now = api::now_string();
+    sqlite3_prepare_v2(db, "UPDATE abuse_cases SET status = ?, updated_at = ?, closed_at = ? WHERE code = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, status.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, code.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+}
+
+// GET /api/moderation/cases/{code} — one case with its timeline. The read itself is audited.
+template <class Storage>
+void handle_case_detail(Storage& db, int sock, const User& user, const std::string& code) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "reports are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT code, category, target, description, contact, status, priority, due_at, created_at, assignee_id, notes, closed_at"
+        " FROM abuse_cases WHERE code = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "case not found"); return; }
+    auto text = [&](int c) {
+        const unsigned char* t = sqlite3_column_text(st, c);
+        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+    };
+    json result{{"code", text(0)}, {"category", text(1)}, {"target", text(2)}, {"description", text(3)},
+                {"contact", text(4)}, {"status", text(5)}, {"priority", text(6)},
+                {"due_at", sqlite3_column_int64(st, 7)}, {"created_at", text(8)},
+                {"assignee_id", sqlite3_column_int64(st, 9)}, {"notes", text(10)}, {"closed_at", text(11)}};
+    sqlite3_finalize(st);
+    result["on_hold"] = case_on_hold(queue.db, code);
+    json events = json::array();
+    sqlite3_prepare_v2(queue.db,
+        "SELECT actor_id, event, detail, created_at FROM moderation_events WHERE case_code = ? ORDER BY id", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        events.push_back(json{{"actor_id", sqlite3_column_int64(st, 0)},
+                              {"event", reinterpret_cast<const char*>(sqlite3_column_text(st, 1))},
+                              {"detail", reinterpret_cast<const char*>(sqlite3_column_text(st, 2))},
+                              {"created_at", reinterpret_cast<const char*>(sqlite3_column_text(st, 3))}});
+    }
+    sqlite3_finalize(st);
+    result["events"] = events;
+    abuse::append_audit(queue.db, user.id, "view_case", code, "");
+    api::ok_json(sock, result);
+}
+
+// POST /api/moderation/cases/{code}/assign — who is working the case. Body: {"assignee_id": n}.
+template <class Storage>
+void handle_case_assign(Storage& db, int sock, const User& user, const std::string& code, const json& payload) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    long long assignee = payload.is_object() && payload.contains("assignee_id") && payload["assignee_id"].is_number_integer()
+        ? payload["assignee_id"].get<long long>() : -1;
+    if (assignee < 0) { api::error(sock, 400, "assignee_id is required"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "reports are not available"); return; }
+    std::string status;
+    long long id = 0;
+    if (!case_state(queue.db, code, status, id)) { api::error(sock, 404, "case not found"); return; }
+    if (assignee > 0 && db.template count<User>(sqlite_orm::where(sqlite_orm::c(&User::id) == assignee)) == 0) {
+        api::error(sock, 400, "assignee does not exist");
+        return;
+    }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "UPDATE abuse_cases SET assignee_id = ?, updated_at = ? WHERE code = ?", -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_int64(st, 1, assignee);
+    sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, code.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    record_case_event(queue.db, code, user.id, "assigned", std::to_string(assignee));
+    api::ok_json(sock, json{{"code", code}, {"assignee_id", assignee}});
+}
+
+// POST /api/moderation/cases/{code}/notes — appends an internal note. Body: {"text": "..."}.
+template <class Storage>
+void handle_case_note(Storage& db, int sock, const User& user, const std::string& code, const json& payload) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    std::string text = payload.is_object() ? payload.value("text", "") : "";
+    if (text.empty() || text.size() > 2000) { api::error(sock, 400, "text is required (up to 2000 characters)"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "reports are not available"); return; }
+    std::string status;
+    long long id = 0;
+    if (!case_state(queue.db, code, status, id)) { api::error(sock, 404, "case not found"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "UPDATE abuse_cases SET notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END, updated_at = ? WHERE code = ?",
+        -1, &st, nullptr);
+    std::string line = api::now_string() + " " + user.username + ": " + text;
+    sqlite3_bind_text(st, 1, line.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, line.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, api::now_string().c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, code.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    record_case_event(queue.db, code, user.id, "note", "");
+    api::ok_json(sock, json{{"code", code}, {"added", true}});
+}
+
+// POST /api/moderation/cases/{code}/state — "in_review" or "open". Closing a case goes through
+// warn, dismiss, path-block or suspend, which record the reason.
+template <class Storage>
+void handle_case_state(Storage& db, int sock, const User& user, const std::string& code, const json& payload) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    std::string next = payload.is_object() ? payload.value("status", "") : "";
+    if (next != "in_review" && next != "open") { api::error(sock, 400, "status must be in_review or open"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "reports are not available"); return; }
+    std::string status;
+    long long id = 0;
+    if (!case_state(queue.db, code, status, id)) { api::error(sock, 404, "case not found"); return; }
+    if (status == "actioned" || status == "dismissed") { api::error(sock, 409, "case is already closed"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "UPDATE abuse_cases SET status = ?, updated_at = ? WHERE code = ?", -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, next.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, code.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    record_case_event(queue.db, code, user.id, "state", next);
+    api::ok_json(sock, json{{"code", code}, {"status", next}});
+}
+
+// Shared shape of the closing actions: an open case, a reason, then the state change.
+inline bool open_case_for_action(sqlite3* db, int sock, const std::string& code, std::string& status, long long& id) {
+    if (!case_state(db, code, status, id)) { api::error(sock, 404, "case not found"); return false; }
+    if (status == "actioned" || status == "dismissed") { api::error(sock, 409, "case is already closed"); return false; }
+    return true;
+}
+
+// POST /api/moderation/cases/{code}/warn — a warning to the site owner; the case is actioned.
+template <class Storage>
+void handle_case_warn(Storage& db, int sock, const User& user, const std::string& code, const json& payload) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    std::string domain = lowercase(payload.is_object() ? payload.value("domain", "") : "");
+    std::string reason = payload.is_object() ? payload.value("reason", "") : "";
+    if (!api::valid_domain(domain)) { api::error(sock, 400, "domain is required"); return; }
+    if (reason.empty() || reason.size() > 1000) { api::error(sock, 400, "reason is required (up to 1000 characters)"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "moderation is not available"); return; }
+    std::string status;
+    long long id = 0;
+    if (!open_case_for_action(queue.db, sock, code, status, id)) return;
+    record_case_event(queue.db, code, user.id, "warning", domain + ": " + reason);
+    abuse::append_audit(queue.db, user.id, "warning", domain, code + ": " + reason);
+    close_case(queue.db, code, "actioned");
+    notify_by_email(queue.db, "site_warned", owner_email(queue.db, domain), domain,
+                    "Aviso sobre o seu site",
+                    "Recebemos uma denúncia sobre " + domain + " e registramos um aviso. Motivo: " + reason +
+                    ". Você pode responder pelo painel.");
+    api::ok_json(sock, json{{"code", code}, {"status", "actioned"}, {"domain", domain}});
+}
+
+// POST /api/moderation/cases/{code}/dismiss — the report is not upheld; the reporter is told when they left a contact.
+template <class Storage>
+void handle_case_dismiss(Storage& db, int sock, const User& user, const std::string& code, const json& payload) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    std::string reason = payload.is_object() ? payload.value("reason", "") : "";
+    if (reason.empty() || reason.size() > 1000) { api::error(sock, 400, "reason is required (up to 1000 characters)"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "moderation is not available"); return; }
+    std::string status;
+    long long id = 0;
+    if (!open_case_for_action(queue.db, sock, code, status, id)) return;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT target, contact FROM abuse_cases WHERE code = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    std::string target, contact;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        target = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+        contact = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+    }
+    sqlite3_finalize(st);
+    record_case_event(queue.db, code, user.id, "dismissed", reason);
+    abuse::append_audit(queue.db, user.id, "dismiss", code, reason);
+    close_case(queue.db, code, "dismissed");
+    notify_by_email(queue.db, "report_dismissed", contact, code,
+                    "Resultado da sua denúncia " + code,
+                    "A denúncia " + code + " sobre " + target + " foi analisada e não foi confirmada. Motivo: " + reason + ".");
+    api::ok_json(sock, json{{"code", code}, {"status", "dismissed"}});
+}
+
+// POST /api/moderation/cases/{code}/path-block — blocks one path of a domain (410 for that path only).
+template <class Storage>
+void handle_case_path_block(Storage& db, int sock, const User& user, const std::string& code, const json& payload) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    std::string domain = lowercase(payload.is_object() ? payload.value("domain", "") : "");
+    std::string path = abuse::normalise_path(payload.is_object() ? payload.value("path", "") : "");
+    std::string reason = payload.is_object() ? payload.value("reason", "") : "";
+    if (!api::valid_domain(domain)) { api::error(sock, 400, "domain is required"); return; }
+    if (path.empty()) { api::error(sock, 400, "path must start with / and must not contain .. or a query string"); return; }
+    if (reason.empty() || reason.size() > 1000) { api::error(sock, 400, "reason is required (up to 1000 characters)"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "moderation is not available"); return; }
+    std::string status;
+    long long case_id = 0;
+    if (!open_case_for_action(queue.db, sock, code, status, case_id)) return;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO path_blocks (domain, path, case_id, actor_id, reason, created_at) VALUES (?,?,?,?,?,?)", -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, case_id);
+    sqlite3_bind_int64(st, 4, user.id);
+    sqlite3_bind_text(st, 5, reason.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 6, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    long long block_id = sqlite3_last_insert_rowid(queue.db);
+    sqlite3_finalize(st);
+    record_case_event(queue.db, code, user.id, "path_blocked", domain + path);
+    abuse::append_audit(queue.db, user.id, "path_block", domain + path, code + ": " + reason);
+    close_case(queue.db, code, "actioned");
+    notify_by_email(queue.db, "path_blocked", owner_email(queue.db, domain), domain,
+                    "Um conteúdo do seu site foi bloqueado",
+                    "O endereço " + path + " de " + domain + " foi bloqueado. Motivo: " + reason +
+                    ". O restante do site continua no ar. Você pode enviar uma apelação pelo painel.");
+    api::send_json(sock, "201 Created", json{{"id", block_id}, {"domain", domain}, {"path", path}, {"case", code}});
+}
+
+// POST /api/moderation/path-blocks/{id}/lift — removes a path block, with a reason.
+template <class Storage>
+void handle_path_block_lift(Storage& db, int sock, const User& user, const std::string& raw_id, const json& payload) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    std::string reason = payload.is_object() ? payload.value("reason", "") : "";
+    if (reason.empty()) { api::error(sock, 400, "reason is required"); return; }
+    long long id = 0;
+    try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "path block not found"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "moderation is not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT domain, path FROM path_blocks WHERE id = ? AND active = 1", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "no active path block with that id"); return; }
+    std::string subject = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    subject += reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(queue.db, "UPDATE path_blocks SET active = 0, lifted_at = ? WHERE id = ?", -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    abuse::append_audit(queue.db, user.id, "path_unblock", subject, reason);
+    api::ok_json(sock, json{{"id", id}, {"status", "lifted"}});
+}
+
+// POST /api/moderation/cases/{code}/hold and .../hold/release — a legal hold keeps the case's
+// personal data out of the retention purge.
+template <class Storage>
+void handle_case_hold(Storage& db, int sock, const User& user, const std::string& code, const json& payload, bool release) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    std::string reason = payload.is_object() ? payload.value("reason", "") : "";
+    if (reason.empty() || reason.size() > 1000) { api::error(sock, 400, "reason is required (up to 1000 characters)"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "moderation is not available"); return; }
+    std::string status;
+    long long id = 0;
+    if (!case_state(queue.db, code, status, id)) { api::error(sock, 404, "case not found"); return; }
+    sqlite3_stmt* st = nullptr;
+    if (release) {
+        if (!case_on_hold(queue.db, code)) { api::error(sock, 404, "no active hold on this case"); return; }
+        sqlite3_prepare_v2(queue.db, "UPDATE legal_holds SET active = 0, released_at = ? WHERE case_code = ? AND active = 1", -1, &st, nullptr);
+        std::string now = api::now_string();
+        sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, code.c_str(), -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_prepare_v2(queue.db, "INSERT INTO legal_holds (case_code, reason, actor_id, created_at) VALUES (?,?,?,?)", -1, &st, nullptr);
+        std::string now = api::now_string();
+        sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, reason.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 3, user.id);
+        sqlite3_bind_text(st, 4, now.c_str(), -1, SQLITE_TRANSIENT);
+    }
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    record_case_event(queue.db, code, user.id, release ? "hold_released" : "hold", reason);
+    abuse::append_audit(queue.db, user.id, release ? "hold_release" : "hold", code, reason);
+    api::ok_json(sock, json{{"code", code}, {"on_hold", !release}});
+}
+
+// POST /api/moderation/retention — {"apply": true} purges, otherwise counts only. The purge needs
+// RETENTION_MODE=enforce as well; in the default report mode the answer is the same count without changes.
+template <class Storage>
+void handle_retention(Storage& db, int sock, const User& user, const json& payload) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    bool apply = payload.is_object() && payload.value("apply", false);
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "retention is not available"); return; }
+    abuse::RetentionCounts counts = apply ? abuse::retention_apply(queue.db) : abuse::retention_report(queue.db);
+    std::string mode = abuse::retention_enforced() ? "enforce" : "report";
+    abuse::append_audit(queue.db, user.id, apply ? "retention_apply" : "retention_report", "retention",
+                        "mode=" + mode + " cases=" + std::to_string(counts.cases) +
+                        " notifications=" + std::to_string(counts.notifications));
+    api::ok_json(sock, json{{"mode", mode}, {"applied", apply && abuse::retention_enforced()},
+                            {"cases", counts.cases}, {"notifications", counts.notifications}, {"held", counts.held}});
+}
+
+// GET /api/privacy/subprocessors — the public list, read from ops/privacy/subprocessors.yaml.
+inline void handle_subprocessors(int sock) {
+    std::string engine = api::engine_dir();
+    std::string file = engine + "/../ops/privacy/subprocessors.yaml";
+    int rc = -1;
+    std::string out = api::run_process({"python3", "-c",
+        "import json,sys,yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding='utf-8'))))", file}, 10, rc);
+    if (rc != 0) { api::error(sock, 500, "subprocessor list is not available"); return; }
+    try {
+        api::ok_json(sock, json::parse(out));
+    } catch (...) {
+        api::error(sock, 500, "subprocessor list is not available");
+    }
+}
+
+// GET /api/moderation/incidents — incidents with their timeline and actions.
+template <class Storage>
+void handle_incident_list(Storage& db, int sock, const User& user) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "incidents are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT id, severity, scope, summary, timeline, actions, opened_at, closed_at FROM incidents ORDER BY id DESC LIMIT 200",
+        -1, &st, nullptr);
+    json incidents = json::array();
+    auto text = [&](int c) {
+        const unsigned char* t = sqlite3_column_text(st, c);
+        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+    };
+    auto list = [](const std::string& raw) {
+        try { return raw.empty() ? json::array() : json::parse(raw); } catch (...) { return json::array(); }
+    };
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        incidents.push_back(json{{"id", sqlite3_column_int64(st, 0)}, {"severity", text(1)}, {"scope", text(2)},
+                                 {"summary", text(3)}, {"timeline", list(text(4))}, {"actions", list(text(5))},
+                                 {"opened_at", text(6)}, {"closed_at", text(7)}});
+    }
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"incidents", incidents}});
+}
+
+// POST /api/moderation/incidents/{id}/entries — adds a timeline entry or an action. Body: {"kind": "timeline"|"action", "text": "..."}.
+template <class Storage>
+void handle_incident_entry(Storage& db, int sock, const User& user, const std::string& raw_id, const json& payload) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    std::string kind = payload.is_object() ? payload.value("kind", "") : "";
+    std::string text = payload.is_object() ? payload.value("text", "") : "";
+    if (kind != "timeline" && kind != "action") { api::error(sock, 400, "kind must be timeline or action"); return; }
+    if (text.empty() || text.size() > 2000) { api::error(sock, 400, "text is required (up to 2000 characters)"); return; }
+    long long id = 0;
+    try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "incident not found"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "incidents are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT timeline, actions, closed_at FROM incidents WHERE id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "incident not found"); return; }
+    std::string column = kind == "timeline" ? "timeline" : "actions";
+    std::string raw = reinterpret_cast<const char*>(sqlite3_column_text(st, kind == "timeline" ? 0 : 1));
+    bool closed = std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 2))) != "";
+    sqlite3_finalize(st);
+    if (closed) { api::error(sock, 409, "incident is closed"); return; }
+    json entries = json::array();
+    try { if (!raw.empty()) entries = json::parse(raw); } catch (...) { entries = json::array(); }
+    std::string now = api::now_string();
+    entries.push_back(json{{"at", now}, {"by", user.id}, {"text", text}});
+    sqlite3_prepare_v2(queue.db, ("UPDATE incidents SET " + column + " = ? WHERE id = ?").c_str(), -1, &st, nullptr);
+    std::string dumped = entries.dump();
+    sqlite3_bind_text(st, 1, dumped.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    abuse::append_audit(queue.db, user.id, "incident_" + kind, "incident-" + std::to_string(id), text);
+    api::ok_json(sock, json{{"id", id}, {"kind", kind}, {"count", entries.size()}});
+}
+
+// POST /api/moderation/incidents/{id}/close — closes the incident; further entries are refused.
+template <class Storage>
+void handle_incident_close(Storage& db, int sock, const User& user, const std::string& raw_id) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    long long id = 0;
+    try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "incident not found"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "incidents are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "UPDATE incidents SET closed_at = ? WHERE id = ? AND closed_at = ''", -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, id);
+    sqlite3_step(st);
+    bool changed = sqlite3_changes(queue.db) > 0;
+    sqlite3_finalize(st);
+    if (!changed) { api::error(sock, 404, "no open incident with that id"); return; }
+    abuse::append_audit(queue.db, user.id, "incident_close", "incident-" + std::to_string(id), "");
+    api::ok_json(sock, json{{"id", id}, {"closed_at", now}});
+}
+
+// GET /api/moderation/suspensions — active suspensions and path blocks, most recent first.
+template <class Storage>
+void handle_suspension_list(Storage& db, int sock, const User& user) {
+    if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "moderation is not available"); return; }
+    json suspensions = json::array();
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT id, domain, reason, case_id, actor_id, created_at FROM site_suspensions WHERE active = 1 ORDER BY id DESC LIMIT 200",
+        -1, &st, nullptr);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        suspensions.push_back(json{{"id", sqlite3_column_int64(st, 0)},
+                                   {"domain", reinterpret_cast<const char*>(sqlite3_column_text(st, 1))},
+                                   {"reason", reinterpret_cast<const char*>(sqlite3_column_text(st, 2))},
+                                   {"case_id", sqlite3_column_int64(st, 3)},
+                                   {"actor_id", sqlite3_column_int64(st, 4)},
+                                   {"created_at", reinterpret_cast<const char*>(sqlite3_column_text(st, 5))}});
+    }
+    sqlite3_finalize(st);
+    json paths = json::array();
+    sqlite3_prepare_v2(queue.db,
+        "SELECT id, domain, path, reason, actor_id, created_at FROM path_blocks WHERE active = 1 ORDER BY id DESC LIMIT 200",
+        -1, &st, nullptr);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        paths.push_back(json{{"id", sqlite3_column_int64(st, 0)},
+                             {"domain", reinterpret_cast<const char*>(sqlite3_column_text(st, 1))},
+                             {"path", reinterpret_cast<const char*>(sqlite3_column_text(st, 2))},
+                             {"reason", reinterpret_cast<const char*>(sqlite3_column_text(st, 3))},
+                             {"actor_id", sqlite3_column_int64(st, 4)},
+                             {"created_at", reinterpret_cast<const char*>(sqlite3_column_text(st, 5))}});
+    }
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"suspensions", suspensions}, {"path_blocks", paths}});
+}
+
 template <class Storage>
 bool handle_api(Storage& db, int sock, const std::string& method, const std::string& path,
                 const std::string& body, const std::string& auth_token,
                 const std::string& client_ip, const std::string& user_agent) {
     // The public abuse report is the one route outside /api/ (openspec: add-compliance-and-abuse, 1.2).
-    if (path.rfind("/api/", 0) != 0 && path != "/abuse/report") return false;
+    if (path.rfind("/api/", 0) != 0 && !(path == "/abuse/report" && method == "POST")) return false;
 
     json payload = json::object();
     if (!body.empty()) {
@@ -1761,6 +2308,11 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     // Public abuse report (no account needed).
     if (path == "/abuse/report" && method == "POST") {
         handle_abuse_report(sock, client_ip, payload);
+        return true;
+    }
+    // Public list of data processors (openspec: add-compliance-and-abuse, 3.2).
+    if (path == "/api/privacy/subprocessors" && method == "GET") {
+        handle_subprocessors(sock);
         return true;
     }
 
@@ -1839,6 +2391,52 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     if (path == "/api/dpa/status" && method == "GET") {
         handle_dpa_status(db, sock, user);
         return true;
+    }
+    // Moderation workflow (openspec: add-compliance-and-abuse, groups 1-4).
+    if (path == "/api/moderation/retention" && method == "POST") {
+        handle_retention(db, sock, user, payload);
+        return true;
+    }
+    if (path == "/api/moderation/suspensions" && method == "GET") {
+        handle_suspension_list(db, sock, user);
+        return true;
+    }
+    if (path == "/api/moderation/incidents" && method == "GET") {
+        handle_incident_list(db, sock, user);
+        return true;
+    }
+    if (path.rfind("/api/moderation/path-blocks/", 0) == 0 && method == "POST" &&
+        path.size() > 28 && path.compare(path.size() - 5, 5, "/lift") == 0) {
+        handle_path_block_lift(db, sock, user, path.substr(28, path.size() - 28 - 5), payload);
+        return true;
+    }
+    if (path.rfind("/api/moderation/incidents/", 0) == 0 && method == "POST") {
+        std::string rest = path.substr(26);
+        size_t slash = rest.find('/');
+        std::string id = slash == std::string::npos ? "" : rest.substr(0, slash);
+        std::string action = slash == std::string::npos ? "" : rest.substr(slash + 1);
+        if (!id.empty() && action == "entries") { handle_incident_entry(db, sock, user, id, payload); return true; }
+        if (!id.empty() && action == "close") { handle_incident_close(db, sock, user, id); return true; }
+    }
+    if (path.rfind("/api/moderation/cases/", 0) == 0) {
+        std::string rest = path.substr(22);
+        size_t slash = rest.find('/');
+        std::string code = slash == std::string::npos ? rest : rest.substr(0, slash);
+        std::string action = slash == std::string::npos ? "" : rest.substr(slash + 1);
+        if (!code.empty() && method == "GET" && action.empty()) {
+            handle_case_detail(db, sock, user, code);
+            return true;
+        }
+        if (!code.empty() && method == "POST") {
+            if (action == "assign") { handle_case_assign(db, sock, user, code, payload); return true; }
+            if (action == "notes") { handle_case_note(db, sock, user, code, payload); return true; }
+            if (action == "state") { handle_case_state(db, sock, user, code, payload); return true; }
+            if (action == "warn") { handle_case_warn(db, sock, user, code, payload); return true; }
+            if (action == "dismiss") { handle_case_dismiss(db, sock, user, code, payload); return true; }
+            if (action == "path-block") { handle_case_path_block(db, sock, user, code, payload); return true; }
+            if (action == "hold") { handle_case_hold(db, sock, user, code, payload, false); return true; }
+            if (action == "hold/release") { handle_case_hold(db, sock, user, code, payload, true); return true; }
+        }
     }
     if (path == "/api/moderation/incidents" && method == "POST") {
         handle_incident_create(db, sock, user, payload);

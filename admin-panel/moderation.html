@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Moderação — SuperServer</title>
+    <style>
+        :root { --bg: #f3f4f6; --fg: #1f2937; --card: #ffffff; --muted: #6b7280; --line: #e5e7eb; --accent: #1f2937; --link: #2563eb; --bad: #991b1b; --ok: #065f46; }
+        @media (prefers-color-scheme: dark) {
+            :root:not([data-theme="light"]) { --bg: #111827; --fg: #e5e7eb; --card: #1f2937; --muted: #9ca3af; --line: #374151; --accent: #e5e7eb; --link: #93c5fd; --bad: #fca5a5; --ok: #6ee7b7; }
+        }
+        body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); }
+        header { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between; padding: 1rem 1.25rem; background: var(--card); border-bottom: 1px solid var(--line); }
+        header h1 { font-size: 1.2rem; margin: 0; }
+        header a { color: var(--link); }
+        main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; padding: 1rem; max-width: 80rem; margin: 0 auto; }
+        @media (min-width: 900px) { main { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); } }
+        section { background: var(--card); border: 1px solid var(--line); border-radius: .5rem; padding: 1rem; min-width: 0; }
+        section h2 { font-size: 1rem; margin: 0 0 .75rem; }
+        table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+        th, td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+        th { color: var(--muted); font-weight: 600; }
+        tr.clickable { cursor: pointer; }
+        tr.clickable:hover { background: rgba(127,127,127,.08); }
+        .muted { color: var(--muted); font-size: .85rem; }
+        .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-top: .5rem; }
+        input, select, textarea { font: inherit; padding: .45rem .55rem; border: 1px solid var(--line); border-radius: .375rem; background: var(--bg); color: var(--fg); min-width: 0; }
+        textarea { width: 100%; box-sizing: border-box; min-height: 4rem; }
+        button { font: inherit; font-weight: 600; padding: .45rem .8rem; border-radius: .375rem; border: 1px solid var(--accent); background: var(--accent); color: var(--card); cursor: pointer; }
+        button.secondary { background: transparent; color: var(--fg); border-color: var(--line); }
+        button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+        button[disabled] { opacity: .5; cursor: default; }
+        .msg { margin-top: .6rem; font-size: .9rem; }
+        .msg.ok { color: var(--ok); }
+        .msg.err { color: var(--bad); }
+        .events li { margin-bottom: .35rem; }
+        .stack > * + * { margin-top: .75rem; }
+        .pill { display: inline-block; padding: .05rem .45rem; border-radius: 999px; border: 1px solid var(--line); font-size: .8rem; }
+        .hidden { display: none; }
+        pre { white-space: pre-wrap; margin: 0; font-size: .85rem; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Moderação</h1>
+    <nav class="muted"><a href="/admin/#/dashboard">Painel</a> · <a href="/privacy">Privacidade</a> · <a href="/abuse/report">Formulário de denúncia</a></nav>
+</header>
+
+<div id="signed-out" class="hidden" style="padding:1rem;max-width:40rem;margin:0 auto">
+    <section>
+        <h2>Entre para continuar</h2>
+        <p class="muted">Esta página é para moderadores. Entre pelo <a href="/admin/#/login">painel</a> e volte aqui.</p>
+    </section>
+</div>
+
+<main id="app">
+    <section class="stack" style="grid-row: span 2">
+        <h2>Fila de denúncias</h2>
+        <div class="row">
+            <button class="secondary" id="refresh-queue">Atualizar</button>
+            <span class="muted" id="queue-count"></span>
+        </div>
+        <div style="overflow-x:auto">
+            <table aria-label="Fila de denúncias">
+                <thead><tr><th>Código</th><th>Motivo</th><th>Alvo</th><th>Prioridade</th><th>Prazo</th><th>Estado</th></tr></thead>
+                <tbody id="queue-body"></tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="stack" id="case-panel">
+        <h2>Caso</h2>
+        <p class="muted" id="case-empty">Escolha uma denúncia na fila.</p>
+        <div id="case-body" class="hidden stack">
+            <div>
+                <strong id="case-code"></strong>
+                <span class="pill" id="case-status"></span>
+                <span class="pill" id="case-hold"></span>
+            </div>
+            <div class="muted" id="case-meta"></div>
+            <div><strong>Descrição</strong><pre id="case-description"></pre></div>
+            <div class="muted" id="case-contact"></div>
+            <div><strong>Notas internas</strong><pre id="case-notes"></pre></div>
+            <div><strong>Linha do tempo</strong><ol class="events" id="case-events"></ol></div>
+
+            <div class="stack">
+                <div class="row">
+                    <input id="assignee" type="number" min="0" placeholder="id do responsável" aria-label="Id do responsável">
+                    <button class="secondary" id="assign">Atribuir</button>
+                    <button class="secondary" id="in-review">Em análise</button>
+                </div>
+                <div>
+                    <textarea id="note" maxlength="2000" placeholder="Nota interna"></textarea>
+                    <div class="row"><button class="secondary" id="add-note">Adicionar nota</button></div>
+                </div>
+                <div>
+                    <strong>Aviso ao dono</strong>
+                    <div class="row"><input id="warn-domain" placeholder="dominio.exemplo" aria-label="Domínio do aviso"></div>
+                    <textarea id="warn-reason" maxlength="1000" placeholder="Motivo do aviso" aria-label="Motivo do aviso"></textarea>
+                    <div class="row"><button id="warn">Enviar aviso</button></div>
+                </div>
+                <div>
+                    <strong>Bloqueio de um caminho</strong>
+                    <div class="row">
+                        <input id="block-domain" placeholder="dominio.exemplo" aria-label="Domínio do bloqueio">
+                        <input id="block-path" placeholder="/pagina.html" aria-label="Caminho a bloquear">
+                    </div>
+                    <textarea id="block-reason" maxlength="1000" placeholder="Motivo do bloqueio" aria-label="Motivo do bloqueio"></textarea>
+                    <div class="row"><button class="danger" id="path-block">Bloquear caminho</button></div>
+                </div>
+                <div>
+                    <strong>Suspender o site inteiro</strong>
+                    <div class="row"><input id="suspend-domain" placeholder="dominio.exemplo" aria-label="Domínio a suspender"></div>
+                    <textarea id="suspend-reason" maxlength="1000" placeholder="Motivo da suspensão" aria-label="Motivo da suspensão"></textarea>
+                    <div class="row"><button class="danger" id="suspend">Suspender</button></div>
+                </div>
+                <div>
+                    <strong>Encerrar sem violação</strong>
+                    <textarea id="dismiss-reason" maxlength="1000" placeholder="Motivo do encerramento" aria-label="Motivo do encerramento"></textarea>
+                    <div class="row"><button class="secondary" id="dismiss">Encerrar</button></div>
+                </div>
+                <div>
+                    <strong>Retenção legal</strong>
+                    <textarea id="hold-reason" maxlength="1000" placeholder="Motivo da retenção" aria-label="Motivo da retenção"></textarea>
+                    <div class="row">
+                        <button class="secondary" id="hold">Reter dados</button>
+                        <button class="secondary" id="release">Liberar retenção</button>
+                    </div>
+                </div>
+            </div>
+            <div class="msg" id="case-msg" role="status" aria-live="polite"></div>
+        </div>
+    </section>
+
+    <section class="stack">
+        <h2>Suspensões e caminhos bloqueados</h2>
+        <div class="row"><button class="secondary" id="refresh-suspensions">Atualizar</button></div>
+        <div style="overflow-x:auto">
+            <table aria-label="Suspensões ativas">
+                <thead><tr><th>Tipo</th><th>Alvo</th><th>Motivo</th><th>Desde</th><th></th></tr></thead>
+                <tbody id="suspension-body"></tbody>
+            </table>
+        </div>
+        <div class="msg" id="suspension-msg" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="stack">
+        <h2>Auditoria</h2>
+        <p class="muted">Cada ação de moderação e cada consulta a um caso fica registrada numa cadeia com hash. Esta verificação recalcula a cadeia inteira.</p>
+        <div class="row"><button class="secondary" id="verify-audit">Verificar cadeia</button></div>
+        <div class="msg" id="audit-msg" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="stack">
+        <h2>Incidentes</h2>
+        <div class="row"><button class="secondary" id="refresh-incidents">Atualizar</button></div>
+        <div class="stack" id="incident-form">
+            <div class="row">
+                <select id="incident-severity" aria-label="Severidade">
+                    <option value="low">Baixa</option><option value="medium">Média</option>
+                    <option value="high">Alta</option><option value="critical">Crítica</option>
+                </select>
+                <input id="incident-scope" placeholder="Escopo (dados ou serviços afetados)" aria-label="Escopo">
+            </div>
+            <textarea id="incident-summary" maxlength="2000" placeholder="Resumo" aria-label="Resumo do incidente"></textarea>
+            <div class="row"><button id="open-incident">Registrar incidente</button></div>
+        </div>
+        <div id="incident-list" class="stack"></div>
+        <div class="msg" id="incident-msg" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="stack">
+        <h2>Retenção</h2>
+        <p class="muted">Modo <span id="retention-mode">—</span>. No modo de relatório a contagem não altera nada.</p>
+        <div class="row">
+            <button class="secondary" id="retention-report">Ver o que seria apagado</button>
+            <button class="danger" id="retention-apply">Aplicar expurgo</button>
+        </div>
+        <div class="msg" id="retention-msg" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="stack">
+        <h2>Subprocessadores</h2>
+        <p class="muted">Provedores que tratam dados em nosso nome. Versão <span id="sub-version">—</span>.</p>
+        <div style="overflow-x:auto">
+            <table aria-label="Subprocessadores">
+                <thead><tr><th>Provedor</th><th>Função</th><th>Dados</th><th>Localização</th></tr></thead>
+                <tbody id="sub-body"></tbody>
+            </table>
+        </div>
+    </section>
+</main>
+<script src="/admin/moderation.js"></script>
+</body>
+</html>

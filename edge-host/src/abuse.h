@@ -5,7 +5,10 @@
 
 #include <openssl/sha.h>
 
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -116,6 +119,135 @@ inline bool is_suspended(sqlite3* db, const std::string& domain) {
     found = sqlite3_step(st) == SQLITE_ROW;
     sqlite3_finalize(st);
     return found;
+}
+
+// ABUSE_ENFORCEMENT=off records suspensions and path blocks but serves the sites anyway. It is the
+// rollback switch: flipping it needs no migration and no data change.
+inline bool enforcement_enabled() {
+    const char* v = std::getenv("ABUSE_ENFORCEMENT");
+    return !(v && std::string(v) == "off");
+}
+
+// How long a worker may reuse a suspension answer before reading the database again. A suspension
+// made by another process therefore takes effect within this many seconds.
+inline long status_cache_seconds() {
+    const char* v = std::getenv("ABUSE_STATUS_CACHE_SECONDS");
+    if (!v) return 1;
+    char* end = nullptr;
+    long parsed = std::strtol(v, &end, 10);
+    return (end == v || parsed < 0) ? 1 : parsed;
+}
+
+// Path as the edge sees it: no query string, leading slash, no traversal. Empty when unusable.
+inline std::string normalise_path(const std::string& raw) {
+    std::string p = raw.substr(0, raw.find('?'));
+    if (p.empty() || p[0] != '/' || p.size() > 512) return "";
+    if (p.find("..") != std::string::npos || p.find('\\') != std::string::npos) return "";
+    return p;
+}
+
+// True when the domain is suspended, or the exact path is blocked. Answers are cached per worker
+// for status_cache_seconds(), so the database is not read on every request.
+inline bool access_blocked_uncached(sqlite3* db, const std::string& domain, const std::string& path) {
+    if (is_suspended(db, domain)) return true;
+    sqlite3_stmt* st = nullptr;
+    bool found = false;
+    sqlite3_prepare_v2(db, "SELECT 1 FROM path_blocks WHERE domain = ? AND path = ? AND active = 1 LIMIT 1", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, path.c_str(), -1, SQLITE_TRANSIENT);
+    found = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    return found;
+}
+
+inline bool access_blocked(sqlite3* db, const std::string& domain, const std::string& path) {
+    if (!enforcement_enabled() || domain.empty()) return false;
+    struct Entry { bool blocked; std::chrono::steady_clock::time_point at; };
+    static std::map<std::string, Entry> cache;
+    const std::string key = domain + "\n" + path;
+    auto now = std::chrono::steady_clock::now();
+    auto hit = cache.find(key);
+    if (hit != cache.end() && now - hit->second.at < std::chrono::seconds(status_cache_seconds())) {
+        return hit->second.blocked;
+    }
+    bool blocked = access_blocked_uncached(db, domain, path);
+    if (cache.size() > 4096) cache.clear();  // bounded memory; a miss only costs one query
+    cache[key] = Entry{blocked, now};
+    return blocked;
+}
+
+// ----- Retention (openspec: add-compliance-and-abuse, group 4) -----
+// Closed cases lose their free-text personal data (description, contact, notes) after the case
+// retention period, unless a legal hold is active. The code, category, status and dates stay, so
+// the audit chain and the statistics keep meaning. Notification log rows expire on their own period.
+// The admin_audit chain is never edited: its rows are kept, and its detail fields carry no contact data.
+struct RetentionCounts {
+    long long cases = 0;
+    long long notifications = 0;
+    long long held = 0;
+};
+
+inline long retention_days(const char* name, long fallback) {
+    const char* v = std::getenv(name);
+    if (!v) return fallback;
+    char* end = nullptr;
+    long parsed = std::strtol(v, &end, 10);
+    return (end == v || parsed <= 0) ? fallback : parsed;
+}
+
+inline bool retention_enforced() {
+    const char* v = std::getenv("RETENTION_MODE");
+    return v && std::string(v) == "enforce";
+}
+
+// Counts what a run would change. Does not modify anything.
+inline RetentionCounts retention_report(sqlite3* db) {
+    RetentionCounts c;
+    std::string case_window = "-" + std::to_string(retention_days("RETENTION_CASE_DAYS", 90)) + " days";
+    std::string note_window = "-" + std::to_string(retention_days("RETENTION_NOTIFICATION_DAYS", 180)) + " days";
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db,
+        "SELECT COUNT(*) FROM abuse_cases WHERE status IN ('actioned','dismissed') AND closed_at != ''"
+        " AND julianday(closed_at) < julianday('now', ?) AND description != '[removido]'"
+        " AND code NOT IN (SELECT case_code FROM legal_holds WHERE active = 1)", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, case_window.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW) c.cases = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(db,
+        "SELECT COUNT(*) FROM abuse_cases WHERE status IN ('actioned','dismissed') AND closed_at != ''"
+        " AND code IN (SELECT case_code FROM legal_holds WHERE active = 1)", -1, &st, nullptr);
+    if (sqlite3_step(st) == SQLITE_ROW) c.held = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM notifications WHERE julianday(created_at) < julianday('now', ?)",
+                       -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, note_window.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW) c.notifications = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return c;
+}
+
+// Applies the purge when RETENTION_MODE=enforce; otherwise behaves like retention_report.
+inline RetentionCounts retention_apply(sqlite3* db) {
+    RetentionCounts c = retention_report(db);
+    if (!retention_enforced()) return c;
+    std::string case_window = "-" + std::to_string(retention_days("RETENTION_CASE_DAYS", 90)) + " days";
+    std::string note_window = "-" + std::to_string(retention_days("RETENTION_NOTIFICATION_DAYS", 180)) + " days";
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db,
+        "UPDATE abuse_cases SET description = '[removido]', contact = '', notes = '', updated_at = ?"
+        " WHERE status IN ('actioned','dismissed') AND closed_at != ''"
+        " AND julianday(closed_at) < julianday('now', ?) AND description != '[removido]'"
+        " AND code NOT IN (SELECT case_code FROM legal_holds WHERE active = 1)", -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, case_window.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(db, "DELETE FROM notifications WHERE julianday(created_at) < julianday('now', ?)", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, note_window.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    return c;
 }
 
 }  // namespace abuse
