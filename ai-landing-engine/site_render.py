@@ -12,6 +12,7 @@ implements (capabilities: site-templates, site-data-model, site-rendering).
 from __future__ import annotations
 
 import compression
+import lead_form
 import seo
 import html
 import importlib.util
@@ -212,6 +213,8 @@ def render_site(name: str, domain: str, data: dict) -> dict[str, str]:
                 pages[asset] = fh.read()
 
     pages = {rel.lstrip("/").replace(os.sep, "/"): content for rel, content in pages.items()}
+    # Lead form when the owner enabled it (add-growth-features, group 1), then SEO artifacts.
+    pages = lead_form.inject(domain, data, pages)
     # SEO artifacts (canonical, metadata, sitemap, robots) are part of every render (add-growth-features, 3.1-3.4).
     return seo.apply(domain, data, pages)
 
@@ -269,7 +272,7 @@ def rerender(
 # --------------------------------------------------------------------------- #
 # Minimal CLI
 # --------------------------------------------------------------------------- #
-def publish_rerender(site_dir: str) -> dict:
+def publish_rerender(site_dir: str, data: dict | None = None) -> dict:
     """Regenerates a site from its stored data and publishes it atomically.
 
     Pages are rendered and written to a staging directory first. The live directory is
@@ -282,7 +285,8 @@ def publish_rerender(site_dir: str) -> dict:
     meta = read_site_meta(site_dir)
     if not meta.get("template") or not meta.get("domain"):
         raise RuntimeError("site has no template metadata to re-render from")
-    data = read_site_data(site_dir)
+    if data is None:
+        data = read_site_data(site_dir)
     pages = render_site(meta["template"], meta["domain"], data)
 
     output_root = os.path.dirname(os.path.abspath(site_dir))
@@ -303,6 +307,13 @@ def publish_rerender(site_dir: str) -> dict:
     return {"pages": sorted(pages), "release": os.path.basename(staging)}
 
 
+def set_form(site_dir: str, form: dict) -> dict:
+    """Saves the owner's lead-form settings in the site data and publishes the site again."""
+    data = read_site_data(site_dir)
+    data.setdefault("site", {})["form"] = lead_form.normalize(form)
+    return publish_rerender(site_dir, data)
+
+
 def _cli(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -321,6 +332,10 @@ def _cli(argv: list[str] | None = None) -> int:
     p_rerender = sub.add_parser("rerender", help="regenerate a site from its data, atomically")
     p_rerender.add_argument("--site-dir", required=True)
     p_rerender.set_defaults(func=lambda a: _cmd_rerender(a))
+
+    p_form = sub.add_parser("form-set", help="save lead-form settings (JSON on stdin) and re-render")
+    p_form.add_argument("--site-dir", required=True)
+    p_form.set_defaults(func=lambda a: _cmd_form_set(a))
 
     p_serve = sub.add_parser("serve", help="serve a generated site directory over HTTP")
     p_serve.add_argument("--dir", required=True)
@@ -348,6 +363,18 @@ def _cmd_rerender(args) -> int:
     import json
 
     print(json.dumps(publish_rerender(args.site_dir), ensure_ascii=False))
+    return 0
+
+
+def _cmd_form_set(args) -> int:
+    import json
+
+    try:
+        result = set_form(args.site_dir, json.load(sys.stdin))
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 3
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
