@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -194,14 +195,43 @@ class PlanEnforcementTests(PlanTestBase):
         self.assertEqual(self.move(account, "canceled")[0], 200)
         self.assertEqual(self.move(account, "active")[0], 409)  # canceled is terminal
 
-    def test_07_past_due_refuses_paid_operations_with_402(self):
+    def test_07_past_due_keeps_paid_operations_during_grace_and_suspension_blocks_them(self):
         token, account = self.account()
         self.publish("pastdue", {"sites": 9}, {"custom_domains": True, "form_leads": True, "ai_customizations": True})
         self.subscribe(account, "pastdue")
         self.move(account, "past_due")
         status, data = self.site(token)
+        self.assertEqual(status, 201, data)  # grace period (design D7)
+        self.move(account, "suspended")
+        status, data = self.site(token)
         self.assertEqual(status, 402, data)
         self.assertEqual(data["code"], "payment_required")
+
+    def test_10_upgrade_ends_the_old_subscription_and_starts_the_new_plan(self):
+        token, account = self.account()
+        self.publish("basico", {"sites": 1}, {"custom_domains": False, "form_leads": False, "ai_customizations": True})
+        self.publish("avancado", {"sites": 5}, {"custom_domains": True, "form_leads": True, "ai_customizations": True})
+        self.subscribe(account, "basico")
+        self.assertEqual(self.subscribe(account, "avancado")[0], 200)
+        status, usage = call("GET", "/api/billing/usage", token=token, port=self.port)
+        self.assertEqual(usage["plan"], "avancado")
+        self.assertEqual(usage["metrics"]["sites"]["limit"], 5)
+        self.assertEqual(self.move(account, "canceled")[0], 200)  # one live subscription at a time
+
+    def test_11_a_billing_cycle_starts_its_counters_from_zero(self):
+        token, account = self.account()
+        self.publish("ciclo", {"sites": 9, "ai_customizations": 3},
+                     {"custom_domains": True, "form_leads": True, "ai_customizations": True})
+        self.subscribe(account, "ciclo")
+        db = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"), timeout=10)
+        try:
+            db.execute("INSERT INTO usage_counters (account_id, metric, cycle_start, value)"
+                       " VALUES (?, 'ai_customizations', '2000-01-01', 99)", (account,))
+            db.commit()
+        finally:
+            db.close()
+        status, usage = call("GET", "/api/billing/usage", token=token, port=self.port)
+        self.assertEqual(usage["metrics"]["ai_customizations"]["used"], 0)  # last cycle's count does not carry over
 
     def test_08_a_feature_the_plan_lacks_is_refused(self):
         token, account = self.account()
@@ -252,6 +282,38 @@ class ObserveModeTests(PlanTestBase):
         self.assertEqual(usage["enforcement"], "observe")
         self.assertEqual(usage["metrics"]["sites"]["used"], 3)
         self.assertTrue(usage["metrics"]["sites"]["warning"])
+
+
+class GraceTests(PlanTestBase):
+    """A failed renewal ends in suspension on its own once the grace period is over (design D7)."""
+    port = PORT + 2
+    extra_env = {"BILLING_GRACE_SECONDS": "2"}
+
+    def test_grace_ends_by_itself(self):
+        self.publish("grace", {"sites": 9}, {"custom_domains": True, "form_leads": True, "ai_customizations": True})
+        token, account = self.account()
+        self.subscribe(account, "grace")
+        self.move(account, "past_due")
+        deadline = time.time() + 20
+        status = None
+        while time.time() < deadline:
+            _, usage = call("GET", "/api/billing/usage", token=token, port=self.port)
+            status = usage["status"]
+            if status == "suspended":
+                break
+            time.sleep(0.5)
+        self.assertEqual(status, "suspended")
+        self.assertEqual(self.site(token)[0], 402)
+
+    def test_regularising_before_the_end_keeps_the_account_active(self):
+        self.publish("grace2", {"sites": 9}, {"custom_domains": True, "form_leads": True, "ai_customizations": True})
+        token, account = self.account()
+        self.subscribe(account, "grace2")
+        self.move(account, "past_due")
+        self.assertEqual(self.move(account, "active")[0], 200)
+        time.sleep(4)
+        _, usage = call("GET", "/api/billing/usage", token=token, port=self.port)
+        self.assertEqual(usage["status"], "active")
 
 
 if __name__ == "__main__":

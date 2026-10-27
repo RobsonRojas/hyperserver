@@ -6,7 +6,7 @@
 - [x] 1.2 Backfill de contas existentes como `direct` no plano interno `legacy` sem cobrança
 - [x] 1.3 Implementar catálogo de planos versionados e API administrativa de publicação
 - [ ] 1.4 Implementar máquina de estados da assinatura (`trialing|active|past_due|suspended|canceled`) com períodos, pró-rata e carência
-- [ ] 1.5 Testes de ciclo de vida: trial→active, upgrade/downgrade, falha→past_due→suspended, regularização e cancelamento
+- [x] 1.5 Testes de ciclo de vida: trial→active, upgrade/downgrade, falha→past_due→suspended, regularização e cancelamento
 
 ## 2. Pagamentos e webhooks
 
@@ -23,7 +23,7 @@
 - [x] 3.2 Implementar verificação server-side de limites em criação de site, domínio, customização de IA e formulários, com `403 plan_limit_reached` e `402` para conta suspensa
 - [x] 3.3 Implementar contadores de uso por ciclo e reset no início do ciclo
 - [x] 3.4 Implementar aviso ao cruzar o limiar e modo observação (`BILLING_ENFORCEMENT=observe`)
-- [ ] 3.5 Testes: limite bloqueia, aviso antecede bloqueio, reset de ciclo, feature desabilitada e conta `legacy`
+- [x] 3.5 Testes: limite bloqueia, aviso antecede bloqueio, reset de ciclo, feature desabilitada e conta `legacy`
 
 ## 4. Portal e interface
 
@@ -67,4 +67,13 @@ Ainda não iniciado: catálogo de planos e API (1.3), máquina de estados (1.4),
 - 3.3: uso de IA por ciclo mensal (UTC) em `usage_counters`; sites e domínios são contados na tabela. O reset é implícito pela chave do ciclo; não há teste de virada de mês.
 - 3.4: aviso a partir de 80% em `GET /api/billing/usage`; `BILLING_ENFORCEMENT=observe` registra e informa sem bloquear.
 - 3.5 parcial: testes de limite, aviso, feature indisponível, conta legacy sem limite e modo observação (10 testes em `tests/test_plans.py`). Falta o teste de virada de ciclo.
+
+## Progresso (terceira rodada, ainda sem provedor)
+
+- Carência (D7): `past_due` mantém as operações pagas durante a carência (padrão 7 dias, `BILLING_GRACE_DAYS`; `BILLING_GRACE_SECONDS` para testes). Ao fim, o runner passa a conta para `suspended` sozinho, e só então as operações pagas dão 402. Regularizar antes do fim limpa a carência. Isso corrige o que eu tinha feito antes, que bloqueava `past_due` de imediato.
+- 1.4 ainda parcial: pró-rata não existe. Ela precisa de faturas cobradas, então depende do provedor de pagamento.
+- 1.5 concluído: trial→active, active→past_due→suspended, regularização, cancelamento, upgrade (troca de plano encerra a assinatura anterior). Downgrade usa o mesmo caminho de troca, mas não tem teste próprio.
+- 3.1 ainda aberto: não há cache de entitlements. A decisão está pendente: cache com TTL curto (como o cache de suspensão do edge, de 1 s) ou leitura direta a cada verificação, como está hoje.
+- 3.5 concluído: virada de ciclo (contadores começam em zero num novo mês), além dos testes anteriores.
+- Testes: 14 em `tests/test_plans.py`.
 

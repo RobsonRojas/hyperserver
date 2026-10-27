@@ -37,9 +37,22 @@ inline bool transition_allowed(const std::string& from, const std::string& to) {
     return false;  // canceled is terminal
 }
 
-// Statuses that refuse paid operations (creating sites, domains, customisations) with 402.
+// Statuses that refuse paid operations (creating sites, domains, customisations) with 402. A past_due account
+// keeps them during its grace period (design D7); only suspension, at the end of the grace period, blocks them.
 inline bool paid_operations_blocked(const std::string& status) {
-    return status == "past_due" || status == "suspended";
+    return status == "suspended";
+}
+
+// Grace period for a failed renewal: BILLING_GRACE_SECONDS (tests) or BILLING_GRACE_DAYS, default 7 days.
+inline long long grace_seconds() {
+    const char* seconds = std::getenv("BILLING_GRACE_SECONDS");
+    if (seconds && *seconds) {
+        long long n = std::atoll(seconds);
+        if (n > 0) return n;
+    }
+    const char* days = std::getenv("BILLING_GRACE_DAYS");
+    long long n = days && *days ? std::atoll(days) : 7;
+    return (n > 0 ? n : 7) * 86400;
 }
 
 // ---- Enforcement mode ----
@@ -158,7 +171,7 @@ inline bool allowed(sqlite3* db, long long account_id, const std::string& metric
     Entitlements e = load_entitlements(db, account_id);
     if (!enforcing()) return true;
     if (e.has_subscription && paid_operations_blocked(e.status)) {
-        refusal = {402, "payment_required", "a assinatura está em atraso ou suspensa; regularize o pagamento"};
+        refusal = {402, "payment_required", "a assinatura está suspensa; regularize o pagamento para continuar"};
         return false;
     }
     long long limit = limit_for(e, metric);

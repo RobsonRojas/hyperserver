@@ -3105,6 +3105,33 @@ inline long long run_lead_retention(sqlite3* db) {
     return removed;
 }
 
+inline void write_entitlements_snapshot(sqlite3* db, long long account);
+
+// Ends grace periods (openspec: add-billing-and-reseller, 1.4): a past_due subscription whose grace ended is
+// suspended. Returns the accounts it suspended.
+inline std::vector<long long> run_grace_once(sqlite3* db) {
+    std::string now = api::now_string();
+    std::vector<long long> accounts;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT id, account_id FROM subscriptions WHERE status = 'past_due' AND grace_until <> ''"
+                           " AND grace_until < ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<std::pair<long long, long long>> due;
+    while (sqlite3_step(st) == SQLITE_ROW) due.emplace_back(sqlite3_column_int64(st, 0), sqlite3_column_int64(st, 1));
+    sqlite3_finalize(st);
+    for (const auto& [sub, account] : due) {
+        sqlite3_prepare_v2(db, "UPDATE subscriptions SET status = 'suspended', updated_at = ?, grace_until = ''"
+                               " WHERE id = ? AND status = 'past_due'", -1, &st, nullptr);
+        sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 2, sub);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+        abuse::append_audit(db, 0, "subscription_suspended", "account-" + std::to_string(account), "grace period ended");
+        accounts.push_back(account);
+    }
+    return accounts;
+}
+
 // Processes queued re-renders. Sets the canonical to the verified custom domain when the owner has none, and
 // clears it again when that domain is revoked. The engine publishes the site, which refreshes the sitemap too.
 inline void run_site_refresh_once(sqlite3* db) {
@@ -3164,6 +3191,7 @@ inline void lead_worker_tick(sqlite3* db) {
     long long now = api::now_epoch();
     try {
         run_site_refresh_once(db);
+        for (long long account : run_grace_once(db)) write_entitlements_snapshot(db, account);
         if (now - last_outbox >= 5) {
             last_outbox = now;
             run_outbox_once(db);
@@ -3612,10 +3640,13 @@ void handle_subscription_state(Storage& db, int sock, const User& user, const st
     }
     sqlite3_stmt* st = nullptr;
     std::string now = api::now_string();
-    sqlite3_prepare_v2(queue.db, "UPDATE subscriptions SET status = ?, updated_at = ? WHERE id = ?", -1, &st, nullptr);
+    // Entering past_due starts the grace period; regularising clears it.
+    std::string grace = to == "past_due" ? api::format_epoch(api::now_epoch() + billing::grace_seconds()) : "";
+    sqlite3_prepare_v2(queue.db, "UPDATE subscriptions SET status = ?, updated_at = ?, grace_until = ? WHERE id = ?", -1, &st, nullptr);
     sqlite3_bind_text(st, 1, to.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 3, e.subscription_id);
+    sqlite3_bind_text(st, 3, grace.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 4, e.subscription_id);
     sqlite3_step(st);
     sqlite3_finalize(st);
     write_entitlements_snapshot(queue.db, account);
