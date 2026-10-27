@@ -1,0 +1,55 @@
+# Registro de atividades de tratamento (RoPA) — versão 1.0 (rascunho técnico).
+# Os prazos e bases legais precisam de revisão jurídica antes de publicar na política.
+# Fonte de verdade dos dados: o código em edge-host/src e ai-landing-engine/. Mantenha alinhado.
+version: "1.0"
+controller: "Superserver (a definir: razão social e CNPJ do controlador)"
+dpo_contact: "a definir"
+activities:
+  - id: account
+    purpose: "Criar e manter a conta do usuário e autenticar o acesso ao painel"
+    data: [username, email, password_hash (SHA-512 crypt, com rehash), session tokens (somente hash), consentimentos]
+    legal_basis: "execução de contrato (art. 7º, V, LGPD)"
+    retention: "enquanto a conta existir; sessões expiram em 7 dias; exclusão a pedido pelo export/exclusão de conta"
+    recipients: [subprocessors.yaml: e-mail transacional]
+  - id: password_recovery
+    purpose: "Recuperar a senha"
+    data: [hash do token de recuperação, e-mail do usuário]
+    legal_basis: "execução de contrato"
+    retention: "token expira em 15 minutos e é de uso único; registros expirados são removidos pelo job de retenção"
+    recipients: [e-mail transacional]
+  - id: sites
+    purpose: "Hospedar e gerar os sites dos clientes"
+    data: [conteúdo do site (textos, imagens referenciadas, configuração), nome e domínio do site, domínios próprios e status de verificação]
+    legal_basis: "execução de contrato"
+    retention: "enquanto o site existir; removido na exclusão do site ou da conta"
+    recipients: [provedor de LLM quando o dono usa o customizador por instrução]
+  - id: customizer_llm
+    purpose: "Interpretar instruções em linguagem natural para alterar o site"
+    data: [texto da instrução, inventário mínimo do site (template, títulos e identificadores dos itens, sem descrições)]
+    legal_basis: "execução de contrato (a pedido do titular)"
+    retention: "não registramos prompts nem respostas por padrão (LLM_LOG_PROMPTS=false)"
+    recipients: [provedor de LLM, ver subprocessors.yaml]
+  - id: access_logs
+    purpose: "Segurança, diagnóstico e métricas de uso"
+    data: [IP do cliente, método, caminho sem query string, status, latência, host]
+    legal_basis: "legítimo interesse (art. 7º, IX, LGPD), com registro do teste"
+    retention: "rotação diária com retenção definida em ops/logrotate-superserver"
+    recipients: [não compartilhado]
+  - id: abuse_reports
+    purpose: "Receber e tratar denúncias de conteúdo abusivo"
+    data: [categoria, alvo, descrição, contato opcional do denunciante, código do caso]
+    legal_basis: "legítimo interesse e cumprimento de obrigação legal (art. 7º, II e IX)"
+    retention: "casos fechados são mantidos pelo prazo definido em ops/privacy/ABUSE.md; o contato do denunciante é removido após o fechamento"
+    recipients: [equipe de moderação]
+  - id: audit_trail
+    purpose: "Rastrear ações administrativas e de moderação, com verificação de integridade"
+    data: [ator (id), ação, alvo, detalhe curto, data e hashes encadeados]
+    legal_basis: "legítimo interesse e obrigação legal"
+    retention: "prazo a definir pela revisão jurídica; a trilha não é reescrita"
+    recipients: [operador, auditoria interna]
+  - id: dpa_acceptance
+    purpose: "Registrar o aceite do acordo de tratamento de dados (DPA)"
+    data: [id do usuário, versão aceita, data]
+    legal_basis: "cumprimento de obrigação legal"
+    retention: "enquanto a conta existir"
+    recipients: [não compartilhado]

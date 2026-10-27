@@ -13,13 +13,13 @@
 - [ ] 2.1 Implementar aviso, suspensão de site/domínio, bloqueio de path e dispensa com motivo, ator e timestamp
 - [ ] 2.2 Integrar suspensão ao roteamento do edge com cache de status e resposta `410` neutra
 - [ ] 2.3 Implementar notificação ao dono (motivo + apelação) e confirmação ao denunciante
-- [ ] 2.4 Implementar apelação com revisor obrigatoriamente diferente do autor da ação e reversão registrada
+- [x] 2.4 Implementar apelação com revisor obrigatoriamente diferente do autor da ação e reversão registrada
 - [ ] 2.5 Implementar auditoria append-only com encadeamento de hash e consulta somente leitura no painel
 - [ ] 2.6 Testes: denúncia sem conta, caso prioritário, suspensão neutraliza conteúdo, outro site segue no ar, revisor independente e reversão
 
 ## 3. Governança de privacidade
 
-- [ ] 3.1 Criar `ops/privacy/ropa.yaml` versionado com finalidades, categorias, base legal, retenção e destinatários
+- [x] 3.1 Criar `ops/privacy/ropa.yaml` versionado com finalidades, categorias, base legal, retenção e destinatários
 - [ ] 3.2 Criar `ops/privacy/subprocessors.yaml` (LLM, e-mail, pagamentos, hospedagem) e renderizar a lista no painel
 - [ ] 3.3 Implementar aceite de DPA por tenant com versão, timestamp e usuário, e aviso prévio de mudança
 - [ ] 3.4 Implementar registro de incidentes (severidade, escopo, linha do tempo, ações) e runbook `ops/privacy/INCIDENT.md`
@@ -51,3 +51,8 @@
 - 2.2: edge responde 410 neutro para domínio suspenso, nas duas rotas. Falta o cache de status.
 - 2.5: auditoria com encadeamento de hash e verificação (GET /api/moderation/audit). Falta a tela no painel.
 - 2.6: testes de denúncia anônima, fila restrita, suspensão, outro site no ar e auditoria adulterada (tests/test_abuse.py). Faltam os testes de apelação e de revisor independente.
+- 2.4: apelação do dono, decisão por revisor independente e reversão registrada (restore). Testado em tests/test_abuse.py.
+- 3.1 e 3.2: ops/privacy/ropa.yaml e ops/privacy/subprocessors.yaml (rascunhos a revisar pelo jurídico). Falta renderizar a lista no painel.
+- 3.3: aceite de DPA com versão, data e usuário (POST /api/dpa/accept). Falta o aviso prévio de mudança.
+- 3.4: registro de incidentes (POST /api/moderation/incidents) e runbook em ops/privacy/INCIDENT.md. Falta endpoint para linha do tempo e ações.
+- 5.3: ops/privacy/ABUSE.md com fluxo, prazos e apelação.

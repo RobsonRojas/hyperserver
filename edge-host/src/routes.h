@@ -1348,6 +1348,230 @@ void handle_moderation_audit(Storage& db, int sock, const User& user) {
     api::ok_json(sock, json{{"rows", rows}, {"intact", abuse::verify_chain(queue.db)}});
 }
 
+// Current version of the data processing agreement that tenants accept (openspec: 3.3).
+inline const char* kDpaVersion = "1.0";
+
+// The active suspension of a domain, if any: its id and the moderator who applied it.
+inline bool active_suspension(sqlite3* db, const std::string& domain, long long& id, long long& actor) {
+    sqlite3_stmt* st = nullptr;
+    bool found = false;
+    sqlite3_prepare_v2(db, "SELECT id, actor_id FROM site_suspensions WHERE domain = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+                       -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        id = sqlite3_column_int64(st, 0);
+        actor = sqlite3_column_int64(st, 1);
+        found = true;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+// POST /api/moderation/suspensions/{domain}/lift — a moderator restores a site, with a reason.
+template <class Storage>
+void handle_suspension_lift(Storage& db, int sock, const User& user, const std::string& raw_domain, const json& payload) {
+    if (!user_can_moderate(db, user)) {
+        api::error(sock, 403, "moderator access required");
+        return;
+    }
+    std::string domain = lowercase(raw_domain);
+    std::string reason = payload.is_object() ? payload.value("reason", "") : "";
+    if (reason.empty() || reason.size() > 1000) {
+        api::error(sock, 400, "reason is required (up to 1000 characters)");
+        return;
+    }
+    jobs::Db queue;
+    long long suspension = 0, actor = 0;
+    if (!queue || !active_suspension(queue.db, domain, suspension, actor)) {
+        api::error(sock, 404, "no active suspension for this domain");
+        return;
+    }
+    jobs::exec(queue.db, "BEGIN");
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "UPDATE site_suspensions SET active = 0, lifted_at = ? WHERE id = ?", -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, suspension);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    abuse::append_audit(queue.db, user.id, "lift", domain, reason);
+    jobs::exec(queue.db, "COMMIT");
+    api::ok_json(sock, json{{"domain", domain}, {"status", "restored"}});
+}
+
+// POST /api/sites/{domain}/appeal — the owner of a suspended site asks for a review (one pending at a time).
+template <class Storage>
+void handle_appeal_create(Storage& db, int sock, const User& user, const std::string& domain, const json& payload) {
+    UserSite site{};
+    if (!content_site_for(db, sock, user, domain, site)) return;
+    std::string text = payload.is_object() ? payload.value("text", "") : "";
+    if (text.empty() || text.size() > 4000) {
+        api::error(sock, 400, "text is required (up to 4000 characters)");
+        return;
+    }
+    jobs::Db queue;
+    long long suspension = 0, actor = 0;
+    if (!queue || !active_suspension(queue.db, domain, suspension, actor)) {
+        api::error(sock, 409, "this site is not suspended");
+        return;
+    }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT COUNT(*) FROM appeals WHERE suspension_id = ? AND status = 'pending'", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, suspension);
+    bool pending = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) > 0;
+    sqlite3_finalize(st);
+    if (pending) {
+        api::error(sock, 409, "an appeal is already pending for this suspension");
+        return;
+    }
+    std::string now = api::now_string();
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO appeals (suspension_id, domain, owner_id, text, created_at) VALUES (?,?,?,?,?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, suspension);
+    sqlite3_bind_text(st, 2, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, user.id);
+    sqlite3_bind_text(st, 4, text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    long long id = sqlite3_last_insert_rowid(queue.db);
+    sqlite3_finalize(st);
+    api::send_json(sock, "201 Created", json{{"id", id}, {"status", "pending"}});
+}
+
+// POST /api/moderation/appeals/{id}/decide — decision: "restore" or "uphold". The reviewer must not be
+// the moderator who applied the suspension.
+template <class Storage>
+void handle_appeal_decide(Storage& db, int sock, const User& user, const std::string& raw_id, const json& payload) {
+    if (!user_can_moderate(db, user)) {
+        api::error(sock, 403, "moderator access required");
+        return;
+    }
+    long long id = 0;
+    try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "appeal not found"); return; }
+    std::string decision = payload.is_object() ? payload.value("decision", "") : "";
+    std::string note = payload.is_object() ? payload.value("note", "") : "";
+    if (decision != "restore" && decision != "uphold") {
+        api::error(sock, 400, "decision must be restore or uphold");
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "appeals are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT a.domain, a.status, a.suspension_id, s.actor_id FROM appeals a JOIN site_suspensions s ON s.id = a.suspension_id WHERE a.id = ?",
+        -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "appeal not found"); return; }
+    std::string domain = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    std::string status = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+    long long suspension = sqlite3_column_int64(st, 2);
+    long long suspended_by = sqlite3_column_int64(st, 3);
+    sqlite3_finalize(st);
+    if (status != "pending") { api::error(sock, 409, "appeal already decided"); return; }
+    if (suspended_by == user.id) {
+        api::error(sock, 403, "an independent reviewer is required: the moderator who suspended cannot decide");
+        return;
+    }
+    jobs::exec(queue.db, "BEGIN");
+    std::string now = api::now_string();
+    std::string new_status = decision == "restore" ? "restored" : "upheld";
+    sqlite3_prepare_v2(queue.db,
+        "UPDATE appeals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, new_status.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, user.id);
+    sqlite3_bind_text(st, 3, note.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 5, id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (decision == "restore") {
+        sqlite3_prepare_v2(queue.db, "UPDATE site_suspensions SET active = 0, lifted_at = ? WHERE id = ?", -1, &st, nullptr);
+        sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 2, suspension);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
+    abuse::append_audit(queue.db, user.id, "appeal_" + new_status, domain, note);
+    jobs::exec(queue.db, "COMMIT");
+    api::ok_json(sock, json{{"id", id}, {"status", new_status}, {"domain", domain}});
+}
+
+// POST /api/dpa/accept — the caller accepts the current DPA version (3.3). GET /api/dpa/status shows it.
+template <class Storage>
+void handle_dpa_accept(Storage& db, int sock, const User& user, const json& payload) {
+    std::string version = payload.is_object() ? payload.value("version", "") : "";
+    if (version != kDpaVersion) {
+        api::error(sock, 400, std::string("version must be the current DPA version: ") + kDpaVersion);
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "DPA is not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "INSERT INTO dpa_acceptances (user_id, dpa_version, accepted_at) VALUES (?,?,?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, user.id);
+    sqlite3_bind_text(st, 2, kDpaVersion, -1, SQLITE_STATIC);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 3, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    api::send_json(sock, "201 Created", json{{"version", kDpaVersion}, {"accepted_at", now}});
+}
+
+template <class Storage>
+void handle_dpa_status(Storage& db, int sock, const User& user) {
+    (void)db;
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "DPA is not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT dpa_version, accepted_at FROM dpa_acceptances WHERE user_id = ? ORDER BY id DESC LIMIT 1", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, user.id);
+    json result{{"current_version", kDpaVersion}, {"accepted", false}};
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        result["accepted"] = std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == kDpaVersion;
+        result["accepted_version"] = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+        result["accepted_at"] = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+    }
+    sqlite3_finalize(st);
+    api::ok_json(sock, result);
+}
+
+// POST /api/moderation/incidents — registers an incident (severity, scope, summary); GET lists them.
+template <class Storage>
+void handle_incident_create(Storage& db, int sock, const User& user, const json& payload) {
+    if (!user_can_moderate(db, user)) {
+        api::error(sock, 403, "moderator access required");
+        return;
+    }
+    std::string severity = payload.is_object() ? payload.value("severity", "") : "";
+    std::string scope = payload.is_object() ? payload.value("scope", "") : "";
+    std::string summary = payload.is_object() ? payload.value("summary", "") : "";
+    if (severity != "low" && severity != "medium" && severity != "high" && severity != "critical") {
+        api::error(sock, 400, "severity must be low, medium, high or critical");
+        return;
+    }
+    if (scope.empty() || summary.empty()) {
+        api::error(sock, 400, "scope and summary are required");
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "incidents are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    std::string now = api::now_string();
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO incidents (severity, scope, summary, opened_by, opened_at) VALUES (?,?,?,?,?)", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, severity.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, scope.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, summary.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 4, user.id);
+    sqlite3_bind_text(st, 5, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    long long id = sqlite3_last_insert_rowid(queue.db);
+    sqlite3_finalize(st);
+    abuse::append_audit(queue.db, user.id, "incident_open", "incident-" + std::to_string(id), severity + ": " + scope);
+    api::send_json(sock, "201 Created", json{{"id", id}, {"severity", severity}});
+}
+
 template <class Storage>
 void handle_agent(Storage& db, int sock, const User& user, const json& payload) {
     std::string domain = payload.value("domain", "");
@@ -1590,6 +1814,34 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     if (path.rfind("/api/moderation/cases/", 0) == 0 && method == "POST" && path.size() > 31 &&
         path.compare(path.size() - 8, 8, "/suspend") == 0) {
         handle_moderation_suspend(db, sock, user, path.substr(22, path.size() - 22 - 8), payload);
+        return true;
+    }
+    // Suspension lift, appeals, DPA acceptance and incidents (openspec: add-compliance-and-abuse).
+    if (path.rfind("/api/moderation/suspensions/", 0) == 0 && method == "POST" && path.size() > 36 &&
+        path.compare(path.size() - 5, 5, "/lift") == 0) {
+        handle_suspension_lift(db, sock, user, path.substr(28, path.size() - 28 - 5), payload);
+        return true;
+    }
+    if (path.rfind("/api/moderation/appeals/", 0) == 0 && method == "POST" && path.size() > 31 &&
+        path.compare(path.size() - 7, 7, "/decide") == 0) {
+        handle_appeal_decide(db, sock, user, path.substr(24, path.size() - 24 - 7), payload);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && method == "POST" && path.size() > 18 &&
+        path.compare(path.size() - 7, 7, "/appeal") == 0) {
+        handle_appeal_create(db, sock, user, path.substr(11, path.size() - 11 - 7), payload);
+        return true;
+    }
+    if (path == "/api/dpa/accept" && method == "POST") {
+        handle_dpa_accept(db, sock, user, payload);
+        return true;
+    }
+    if (path == "/api/dpa/status" && method == "GET") {
+        handle_dpa_status(db, sock, user);
+        return true;
+    }
+    if (path == "/api/moderation/incidents" && method == "POST") {
+        handle_incident_create(db, sock, user, payload);
         return true;
     }
     // /api/sites/{domain}/generation

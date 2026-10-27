@@ -148,7 +148,7 @@ class AbuseTests(unittest.TestCase):
                          {"domain": "x.example.test", "reason": "r"}, token=moderator)
         self.assertEqual(status, 404)
 
-    def test_06_audit_chain_is_intact_then_detects_tampering(self):
+    def test_90_audit_chain_is_intact_then_detects_tampering(self):
         moderator = self.account(role="moderator")
         status, data = call("GET", "/api/moderation/audit", token=moderator)
         self.assertEqual(status, 200)
@@ -160,6 +160,66 @@ class AbuseTests(unittest.TestCase):
         conn.close()
         status, data = call("GET", "/api/moderation/audit", token=moderator)
         self.assertFalse(data["intact"])
+
+
+    def suspended_site(self, moderator_token):
+        owner = self.account()
+        domain = self.site(owner, "Apelacao " + uuid.uuid4().hex[:6])
+        _, reported = call("POST", "/abuse/report", {"category": "harassment", "target": domain,
+                                                     "description": "Assedio de exemplo."})
+        status, _ = call("POST", f"/api/moderation/cases/{reported['code']}/suspend",
+                         {"domain": domain, "reason": "Assedio confirmado."}, token=moderator_token)
+        self.assertEqual(status, 200)
+        return owner, domain
+
+    def test_07_appeal_needs_an_independent_reviewer(self):
+        first = self.account(role="moderator")
+        second = self.account(role="moderator")
+        owner, domain = self.suspended_site(first)
+        status, appeal = call("POST", f"/api/sites/{domain}/appeal", {"text": "Foi um engano."}, token=owner)
+        self.assertEqual(status, 201, appeal)
+        status, _ = call("POST", f"/api/sites/{domain}/appeal", {"text": "De novo."}, token=owner)
+        self.assertEqual(status, 409)
+        status, data = call("POST", f"/api/moderation/appeals/{appeal['id']}/decide",
+                            {"decision": "restore", "note": "ok"}, token=first)
+        self.assertEqual(status, 403, data)  # the moderator who suspended cannot decide
+        status, data = call("POST", f"/api/moderation/appeals/{appeal['id']}/decide",
+                            {"decision": "restore", "note": "Conteudo revisado."}, token=second)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(page(domain)[0], 200)
+
+    def test_08_moderator_can_lift_a_suspension_with_a_reason(self):
+        moderator = self.account(role="moderator")
+        _, domain = self.suspended_site(moderator)
+        self.assertEqual(page(domain)[0], 410)
+        status, _ = call("POST", f"/api/moderation/suspensions/{domain}/lift", {"reason": ""}, token=moderator)
+        self.assertEqual(status, 400)
+        status, data = call("POST", f"/api/moderation/suspensions/{domain}/lift",
+                            {"reason": "Erro de triagem."}, token=moderator)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(page(domain)[0], 200)
+        status, _ = call("POST", f"/api/moderation/suspensions/{domain}/lift",
+                         {"reason": "de novo"}, token=moderator)
+        self.assertEqual(status, 404)
+
+    def test_09_dpa_acceptance_and_incidents_are_restricted(self):
+        user = self.account()
+        status, _ = call("POST", "/api/dpa/accept", {"version": "0.9"}, token=user)
+        self.assertEqual(status, 400)
+        status, _ = call("POST", "/api/dpa/accept", {"version": "1.0"}, token=user)
+        self.assertEqual(status, 201)
+        status, data = call("GET", "/api/dpa/status", token=user)
+        self.assertTrue(data["accepted"])
+        status, _ = call("POST", "/api/moderation/incidents",
+                         {"severity": "high", "scope": "banco", "summary": "teste"}, token=user)
+        self.assertEqual(status, 403)
+        moderator = self.account(role="moderator")
+        status, _ = call("POST", "/api/moderation/incidents",
+                         {"severity": "urgent", "scope": "banco", "summary": "teste"}, token=moderator)
+        self.assertEqual(status, 400)
+        status, data = call("POST", "/api/moderation/incidents",
+                            {"severity": "high", "scope": "banco", "summary": "Lock de escrita"}, token=moderator)
+        self.assertEqual(status, 201, data)
 
 
 if __name__ == "__main__":
