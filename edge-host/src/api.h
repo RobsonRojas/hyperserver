@@ -28,6 +28,11 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <pthread.h>
+#include <chrono>
+#include <cmath>
+
+#include "core/rate_table.h"
 #include <unistd.h>
 #include <vector>
 
@@ -397,7 +402,7 @@ inline double rate_limit_window() {
 }
 
 // Returns true when the operation is allowed, consuming one token.
-inline bool rate_limit_allow(const std::string& key) {
+inline bool rate_limit_local_allow(const std::string& key) {
     double capacity = rate_limit_max();
     double window = rate_limit_window();
     if (capacity <= 0.0 || window <= 0.0) return true; // disabled
@@ -723,6 +728,63 @@ inline void metrics_record(int status) {
         __atomic_add_fetch(&g_metrics->status_other, 1ULL, __ATOMIC_RELAXED);
 }
 
+// Global rate limit (openspec: productionize-runtime-p1, 3.1-3.4). One table lives in
+// shared memory, created by the master before the workers fork, so every worker draws
+// from the same buckets and the limit no longer multiplies by the number of workers.
+// RATE_LIMIT_GLOBAL=false falls back to the per-process buckets above (rollback path).
+struct RateLimitShared {
+    pthread_mutex_t mtx;
+    core::RateTable<4096> table;
+};
+
+inline RateLimitShared* rate_limit_create() {
+    void* mem = mmap(nullptr, sizeof(RateLimitShared), PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return nullptr;
+    auto* r = static_cast<RateLimitShared*>(mem);
+    std::memset(r, 0, sizeof(RateLimitShared));
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(&r->mtx, &attr);
+    pthread_mutexattr_destroy(&attr);
+    return r;
+}
+
+inline RateLimitShared* g_rate_shared = nullptr;
+
+inline void rate_limit_bind(RateLimitShared* r) { g_rate_shared = r; }
+
+inline int64_t monotonic_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline bool rate_limit_allow(const std::string& key) {
+    double capacity = rate_limit_max();
+    double window = rate_limit_window();
+    if (capacity <= 0.0 || window <= 0.0) return true; // disabled
+    if (!g_rate_shared || !env_flag("RATE_LIMIT_GLOBAL", true)) return rate_limit_local_allow(key);
+
+    auto tokens = static_cast<int64_t>(capacity);
+    // Refill rate in micro-tokens per second: capacity tokens every `window` seconds.
+    auto refill = static_cast<int64_t>(std::llround(capacity * 1000000.0 / window));
+    uint64_t hash = core::rate_key_hash(key.data(), key.size());
+    pthread_mutex_lock(&g_rate_shared->mtx);
+    bool allowed = core::rate_table_allow(g_rate_shared->table, hash, tokens, refill, monotonic_ms());
+    pthread_mutex_unlock(&g_rate_shared->mtx);
+    return allowed;
+}
+
+// Requests refused by the global limiter since start (telemetry, 3.4).
+inline uint64_t rate_limit_rejections() {
+    if (!g_rate_shared) return 0;
+    pthread_mutex_lock(&g_rate_shared->mtx);
+    uint64_t n = g_rate_shared->table.rejected;
+    pthread_mutex_unlock(&g_rate_shared->mtx);
+    return n;
+}
+
 inline std::string metrics_json() {
     json m = json::object();
     if (!g_metrics) {
@@ -732,9 +794,11 @@ inline std::string metrics_json() {
         m["workers_total"] = 0;
         m["workers_alive"] = 0;
         m["worker_restarts"] = 0;
+        m["rate_limit_rejections"] = 0;
         return m.dump();
     }
     m["uptime_seconds"] = static_cast<long long>(now_epoch() - g_metrics->start_epoch);
+    m["rate_limit_rejections"] = rate_limit_rejections();
     m["total_requests"] = g_metrics->total_requests;
     json by_class = json::object();
     by_class["2xx"] = g_metrics->status_2xx;

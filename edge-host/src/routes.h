@@ -1198,7 +1198,7 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     }
 
     // Abuse protection for the unauthenticated endpoints (Tasks 5.1/5.2). The
-    // limit is per client IP and per operation, and per worker process.
+    // limit is per client IP and per operation, and shared by all workers (productionize-runtime-p1, 3.1).
     auto limited = [&](const std::string& operation) {
         return !api::rate_limit_allow(client_ip + ":" + operation);
     };

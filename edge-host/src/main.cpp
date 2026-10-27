@@ -694,6 +694,8 @@ int main() {
     // workers inherit the same mapping and increment the same counters.
     api::MetricsShared* metrics = api::metrics_create();
     api::metrics_bind(metrics);
+    // Global rate-limit table, shared by all workers (productionize-runtime-p1, 3.1).
+    api::rate_limit_bind(api::rate_limit_create());
 
     pid_t worker_pids[NUM_WORKERS];
     for (int i = 0; i < NUM_WORKERS; ++i) {

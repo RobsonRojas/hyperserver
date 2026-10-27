@@ -21,10 +21,10 @@
 ## 3. Rate limit global
 
 - [ ] 3.1 Criar segmento compartilhado no master com tabela hash de contadores atômicos e janela deslizante
-- [ ] 3.2 Migrar `api.h` para consultar/atualizar o contador compartilhado preservando granularidade por cliente e operação
-- [ ] 3.3 Implementar expiração por clock sweep e limite de memória configurável
-- [ ] 3.4 Flag `RATE_LIMIT_GLOBAL` para rollback e telemetria de rejeições
-- [ ] 3.5 Testes: limite não multiplica por worker, reset de janela visível a todos, contadores isolados por cliente e sobrevivência a respawn de worker
+- [x] 3.2 Migrar `api.h` para consultar/atualizar o contador compartilhado preservando granularidade por cliente e operação
+- [x] 3.3 Implementar expiração por clock sweep e limite de memória configurável
+- [x] 3.4 Flag `RATE_LIMIT_GLOBAL` para rollback e telemetria de rejeições
+- [x] 3.5 Testes: limite não multiplica por worker, reset de janela visível a todos, contadores isolados por cliente e sobrevivência a respawn de worker
 
 ## 4. Geração assíncrona
 
