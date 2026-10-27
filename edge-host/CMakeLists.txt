@@ -37,3 +37,30 @@ if(BROTLIENC_LIB AND BROTLICOMMON_LIB)
 else()
   message(STATUS "libbrotli not found: .br variants disabled")
 endif()
+
+# Coverage instrumentation for the core tests (openspec: productionize-runtime-p1, 1.4).
+# Used by ops/coverage.sh. Off by default so release builds are unchanged.
+option(EDGE_COVERAGE "Instrument the core tests for gcov coverage" OFF)
+if(EDGE_COVERAGE)
+  add_compile_options(--coverage -O0 -g)
+  add_link_options(--coverage)
+endif()
+
+# Unit tests for the core modules (openspec: productionize-runtime-p1, 1.2).
+# Run with: ctest --output-on-failure
+option(EDGE_BUILD_TESTS "Build the C++ unit tests" ON)
+if(EDGE_BUILD_TESTS)
+  enable_testing()
+  set(EDGE_TEST_SOURCES
+    tests/test_http_request.cpp
+    tests/test_run_process.cpp
+    tests/test_domain_verify.cpp
+    tests/test_core_paths_signature.cpp)
+  foreach(test_src ${EDGE_TEST_SOURCES})
+    get_filename_component(test_name ${test_src} NAME_WE)
+    add_executable(${test_name} ${test_src})
+    target_include_directories(${test_name} PRIVATE src)
+    target_link_libraries(${test_name} PRIVATE OpenSSL::Crypto resolv crypt)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+  endforeach()
+endif()

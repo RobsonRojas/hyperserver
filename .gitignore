@@ -15,3 +15,4 @@ __pycache__/
 ai-landing-engine/output/.locks/
 ai-landing-engine/output/.previews/
 edge-host/brotli_compress
+edge-host/build-coverage/

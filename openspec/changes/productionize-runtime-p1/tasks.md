@@ -4,8 +4,8 @@
 
 - [ ] 1.1 Extrair `edge-host/src/core/` com parser HTTP, confinamento de path, HMAC e roteamento sem dependência de socket
 - [ ] 1.2 Adicionar doctest (header único) e alvo `ctest` no CMake cobrindo parser (CRLF/LF, headers duplicados, malformado), traversal, HMAC e matching de rota
-- [ ] 1.3 Integrar `ctest` ao CI existente e publicar relatório de falhas
-- [ ] 1.4 Adicionar medição de cobertura (`gcovr`) com gate inicial de 60% de linha nos módulos core e ratchet documentado
+- [x] 1.3 Integrar `ctest` ao CI existente e publicar relatório de falhas
+- [x] 1.4 Adicionar medição de cobertura (`gcovr`) com gate inicial de 60% de linha nos módulos core e ratchet documentado
 - [x] 1.5 Criar `docs/traceability.md` e script de CI que exige entrada para cada requirement alterado; documentar no Definition of Done
 - [x] 1.6 Corrigir menções obsoletas de spec (SNI/TLS nativo e LLM no engine) e registrar a checagem no processo de release
 

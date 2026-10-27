@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <string>
 
-#include "../src/http_request.h"
+#include "../src/core/http_request.h"
 
 namespace {
 
