@@ -12,6 +12,7 @@ implements (capabilities: site-templates, site-data-model, site-rendering).
 from __future__ import annotations
 
 import compression
+import seo
 import html
 import importlib.util
 import json
@@ -210,7 +211,9 @@ def render_site(name: str, domain: str, data: dict) -> dict[str, str]:
             with open(asset_path, encoding="utf-8") as fh:
                 pages[asset] = fh.read()
 
-    return {rel.lstrip("/").replace(os.sep, "/"): content for rel, content in pages.items()}
+    pages = {rel.lstrip("/").replace(os.sep, "/"): content for rel, content in pages.items()}
+    # SEO artifacts (canonical, metadata, sitemap, robots) are part of every render (add-growth-features, 3.1-3.4).
+    return seo.apply(domain, data, pages)
 
 
 def _read_text(path: str) -> str:

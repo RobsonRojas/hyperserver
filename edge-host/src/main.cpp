@@ -41,6 +41,8 @@ std::string content_type_for(const std::string& filepath) {
     if (ends_with(".css")) return "text/css; charset=utf-8";
     if (ends_with(".js")) return "application/javascript; charset=utf-8";
     if (ends_with(".json")) return "application/json";
+    if (ends_with(".xml")) return "application/xml; charset=utf-8";  // sitemap.xml
+    if (ends_with(".txt")) return "text/plain; charset=utf-8";       // robots.txt
     if (ends_with(".svg")) return "image/svg+xml";
     if (ends_with(".png")) return "image/png";
     if (ends_with(".jpg") || ends_with(".jpeg")) return "image/jpeg";
