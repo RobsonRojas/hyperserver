@@ -33,6 +33,7 @@
 #include <cmath>
 
 #include "core/rate_table.h"
+#include "core/metrics.h"
 #include <unistd.h>
 #include <vector>
 
@@ -689,6 +690,15 @@ inline void log_access(const std::string& method, const std::string& path,
 // --------------------------------------------------------------------------- //
 constexpr int kMetricsWorkerSlots = 16;
 
+// Per-host request counters. The table has a fixed number of slots; once it is full, new
+// hosts are counted under the last slot, "_other", so label cardinality stays bounded.
+inline constexpr int kMetricsHostSlots = 1025;  // 1024 hosts + "_other"
+struct HostCounter {
+    char host[64];
+    unsigned long long total;
+    unsigned long long status[5];  // 2xx, 3xx, 4xx, 5xx, other
+};
+
 struct MetricsShared {
     long start_epoch;
     unsigned long long total_requests;
@@ -699,6 +709,11 @@ struct MetricsShared {
     unsigned long long status_other;
     unsigned long long worker_restarts;
     pid_t workers[kMetricsWorkerSlots];
+    unsigned long long latency[core::kLatencyBuckets];  // request latency histogram, fixed buckets
+    unsigned long long latency_sum_ms;
+    unsigned long long latency_count;
+    pthread_mutex_t host_mtx;   // guards the host table (process-shared)
+    HostCounter hosts[kMetricsHostSlots];
 };
 
 inline MetricsShared* metrics_create() {
@@ -708,6 +723,11 @@ inline MetricsShared* metrics_create() {
     auto* m = static_cast<MetricsShared*>(mem);
     std::memset(m, 0, sizeof(MetricsShared));
     m->start_epoch = now_epoch();
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(&m->host_mtx, &attr);
+    pthread_mutexattr_destroy(&attr);
     return m;
 }
 
@@ -718,6 +738,35 @@ inline void metrics_bind(MetricsShared* m) { g_metrics = m; }
 inline void metrics_set_worker(int slot, pid_t pid) {
     if (!g_metrics || slot < 0 || slot >= kMetricsWorkerSlots) return;
     __atomic_store_n(&g_metrics->workers[slot], pid, __ATOMIC_RELAXED);
+}
+
+// Records one finished request: status class, latency histogram and the per-host counter.
+// `host` is the lower-case Host header without port; invalid hosts are not counted per host.
+inline void metrics_observe(const std::string& host, int status, long latency_ms) {
+    if (!g_metrics) return;
+    size_t bucket = core::latency_bucket(latency_ms < 0 ? 0 : latency_ms);
+    __atomic_add_fetch(&g_metrics->latency[bucket], 1ULL, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_metrics->latency_sum_ms, static_cast<unsigned long long>(latency_ms < 0 ? 0 : latency_ms), __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_metrics->latency_count, 1ULL, __ATOMIC_RELAXED);
+    if (!core::metric_host_ok(host)) return;
+    pthread_mutex_lock(&g_metrics->host_mtx);
+    HostCounter* slot = nullptr;
+    for (int i = 0; i < kMetricsHostSlots - 1 && !slot; ++i) {
+        HostCounter& h = g_metrics->hosts[i];
+        if (h.host[0] == '\0') {
+            std::strncpy(h.host, host.c_str(), sizeof(h.host) - 1);
+            slot = &h;
+        } else if (host == h.host) {
+            slot = &h;
+        }
+    }
+    if (!slot) {
+        slot = &g_metrics->hosts[kMetricsHostSlots - 1];
+        if (slot->host[0] == '\0') std::strncpy(slot->host, "_other", sizeof(slot->host) - 1);
+    }
+    slot->total += 1;
+    slot->status[core::status_class(status)] += 1;
+    pthread_mutex_unlock(&g_metrics->host_mtx);
 }
 
 inline void metrics_record(int status) {
@@ -825,7 +874,72 @@ inline std::string metrics_json() {
     m["workers_total"] = total;
     m["workers_alive"] = alive;
     m["worker_restarts"] = g_metrics->worker_restarts;
+
+    uint64_t buckets[core::kLatencyBuckets];
+    for (size_t i = 0; i < core::kLatencyBuckets; ++i) {
+        buckets[i] = __atomic_load_n(&g_metrics->latency[i], __ATOMIC_RELAXED);
+    }
+    json latency = json::object();
+    latency["count"] = __atomic_load_n(&g_metrics->latency_count, __ATOMIC_RELAXED);
+    latency["sum_ms"] = __atomic_load_n(&g_metrics->latency_sum_ms, __ATOMIC_RELAXED);
+    latency["p50"] = core::latency_percentile(buckets, 0.50);
+    latency["p95"] = core::latency_percentile(buckets, 0.95);
+    latency["p99"] = core::latency_percentile(buckets, 0.99);
+    m["latency_ms"] = latency;
+
+    json hosts = json::object();
+    pthread_mutex_lock(&g_metrics->host_mtx);
+    for (int i = 0; i < kMetricsHostSlots; ++i) {
+        const HostCounter& h = g_metrics->hosts[i];
+        if (h.host[0] == '\0') continue;
+        hosts[h.host] = json{{"total", h.total}, {"2xx", h.status[0]}, {"3xx", h.status[1]},
+                             {"4xx", h.status[2]}, {"5xx", h.status[3]}};
+    }
+    pthread_mutex_unlock(&g_metrics->host_mtx);
+    m["hosts"] = hosts;
     return m.dump();
+}
+
+// Prometheus text exposition of the same counters (GET /metrics?format=prometheus).
+inline std::string metrics_prometheus(long long jobs_queued) {
+    std::string out;
+    auto line = [&](const std::string& text) { out += text + "\n"; };
+    if (!g_metrics) return out;
+    line("# TYPE superserver_requests_total counter");
+    line("superserver_requests_total " + std::to_string(g_metrics->total_requests));
+    line("# TYPE superserver_responses_total counter");
+    const char* classes[] = {"2xx", "3xx", "4xx", "5xx"};
+    unsigned long long values[] = {g_metrics->status_2xx, g_metrics->status_3xx, g_metrics->status_4xx, g_metrics->status_5xx};
+    for (int i = 0; i < 4; ++i) {
+        line(std::string("superserver_responses_total{class=\"") + classes[i] + "\"} " + std::to_string(values[i]));
+    }
+    line("# TYPE superserver_request_duration_ms histogram");
+    unsigned long long cumulative = 0;
+    for (size_t i = 0; i < core::kLatencyBuckets; ++i) {
+        cumulative += __atomic_load_n(&g_metrics->latency[i], __ATOMIC_RELAXED);
+        std::string le = i < core::kLatencyBuckets - 1 ? std::to_string(core::kLatencyBoundsMs[i]) : "+Inf";
+        line("superserver_request_duration_ms_bucket{le=\"" + le + "\"} " + std::to_string(cumulative));
+    }
+    line("superserver_request_duration_ms_sum " + std::to_string(__atomic_load_n(&g_metrics->latency_sum_ms, __ATOMIC_RELAXED)));
+    line("superserver_request_duration_ms_count " + std::to_string(__atomic_load_n(&g_metrics->latency_count, __ATOMIC_RELAXED)));
+    line("# TYPE superserver_host_requests_total counter");
+    pthread_mutex_lock(&g_metrics->host_mtx);
+    for (int i = 0; i < kMetricsHostSlots; ++i) {
+        const HostCounter& h = g_metrics->hosts[i];
+        if (h.host[0] == '\0') continue;
+        for (int c = 0; c < 5; ++c) {
+            if (h.status[c] == 0) continue;
+            const char* name = c == 0 ? "2xx" : c == 1 ? "3xx" : c == 2 ? "4xx" : c == 3 ? "5xx" : "other";
+            line(std::string("superserver_host_requests_total{host=\"") + h.host + "\",class=\"" + name + "\"} " +
+                 std::to_string(h.status[c]));
+        }
+    }
+    pthread_mutex_unlock(&g_metrics->host_mtx);
+    line("# TYPE superserver_rate_limit_rejections_total counter");
+    line("superserver_rate_limit_rejections_total " + std::to_string(rate_limit_rejections()));
+    line("# TYPE superserver_jobs_queued gauge");
+    line("superserver_jobs_queued " + std::to_string(jobs_queued));
+    return out;
 }
 
 } // namespace api

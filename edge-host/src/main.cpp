@@ -386,6 +386,7 @@ void worker_process(int server_fd, int worker_slot) {
                           std::chrono::steady_clock::now() - req_start).count();
             api::log_access(m, p, "", ms);
             api::metrics_record(code);
+            api::metrics_observe("", code, ms);
             close(new_socket);
         };
         if (status == http::ParseStatus::TooLarge) {
@@ -443,15 +444,20 @@ void worker_process(int server_fd, int worker_slot) {
                 api::record_raw_response(200, 2);
                 api::send_response(new_socket, ok);
             } else if (path == "/metrics") {
-                std::string body = api::metrics_json();
-                {
-                    // Queue depth is read from the shared database (productionize-runtime-p1, 4.6).
-                    json doc = json::parse(body);
-                    jobs::Db queue;
-                    doc["jobs_queued"] = queue ? jobs::queued_count(queue.db) : 0;
+                // Queue depth is read from the shared database (productionize-runtime-p1, 4.6).
+                jobs::Db queue;
+                long long queued = queue ? jobs::queued_count(queue.db) : 0;
+                std::string body;
+                std::string content_type = "application/json";
+                if (req.target.find("format=prometheus") != std::string::npos) {
+                    body = api::metrics_prometheus(queued);
+                    content_type = "text/plain; version=0.0.4";
+                } else {
+                    json doc = json::parse(api::metrics_json());
+                    doc["jobs_queued"] = queued;
                     body = doc.dump();
                 }
-                std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.length()) + "\r\n\r\n" + body;
+                std::string res = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type + "\r\nContent-Length: " + std::to_string(body.length()) + "\r\n\r\n" + body;
                 api::record_raw_response(200, body.length());
                 api::send_response(new_socket, res);
             } else if (path.find("/api/applications") == 0) {
@@ -591,6 +597,7 @@ void worker_process(int server_fd, int worker_slot) {
                                   std::chrono::steady_clock::now() - req_start).count();
             api::log_access(method, path, host_hdr, latency_ms);
             api::metrics_record(api::last_response().status);
+            api::metrics_observe(host_hdr, api::last_response().status, latency_ms);
         }
         
         close(new_socket);

@@ -56,7 +56,8 @@ if(EDGE_BUILD_TESTS)
     tests/test_run_process.cpp
     tests/test_domain_verify.cpp
     tests/test_core_paths_signature.cpp
-    tests/test_rate_table.cpp)
+    tests/test_rate_table.cpp
+    tests/test_core_metrics.cpp)
   foreach(test_src ${EDGE_TEST_SOURCES})
     get_filename_component(test_name ${test_src} NAME_WE)
     add_executable(${test_name} ${test_src})

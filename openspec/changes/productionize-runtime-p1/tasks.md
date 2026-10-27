@@ -38,9 +38,9 @@
 
 ## 5. Métricas de latência e domínio
 
-- [ ] 5.1 Adicionar histograma de latência por buckets fixos no segmento compartilhado
-- [ ] 5.2 Adicionar contadores por host (máx. 1024 + `_other`) e por status, ignorando hosts inválidos
-- [ ] 5.3 Expor percentis p50/p95/p99 e contadores no `/metrics`, com opção de formato Prometheus
+- [x] 5.1 Adicionar histograma de latência por buckets fixos no segmento compartilhado
+- [x] 5.2 Adicionar contadores por host (máx. 1024 + `_other`) e por status, ignorando hosts inválidos
+- [x] 5.3 Expor percentis p50/p95/p99 e contadores no `/metrics`, com opção de formato Prometheus
 - [ ] 5.4 Testes: percentis dentro da faixa observada, separação por host/status, agregação de host desconhecido e cardinalidade limitada
 
 ## 6. Empacotamento container
