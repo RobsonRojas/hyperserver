@@ -329,6 +329,9 @@ void worker_process(int server_fd, int worker_slot) {
         if (new_socket < 0) {
             continue;
         }
+        // One bad request must not take the worker down: exceptions from the database or
+        // the engine are answered with a 500 below (productionize-runtime-p1, group 4 follow-up).
+        try {
         api::reset_response();
         // Latency is measured from the moment the connection is accepted to the
         // moment the response has been sent — not from the previous loop turn,
@@ -591,6 +594,11 @@ void worker_process(int server_fd, int worker_slot) {
         }
         
         close(new_socket);
+        } catch (const std::exception& e) {
+            std::cerr << "request failed: " << e.what() << std::endl;
+            api::error(new_socket, 500, "internal error");
+            close(new_socket);
+        }
     }
 }
 
