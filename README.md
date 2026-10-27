@@ -168,3 +168,10 @@ API: `GET /api/sites/<dominio>/content`, `PUT /api/sites/<dominio>/content` (com
 
 Cada push ou merge na `main` que passa na CI é implantado no servidor de produção, por um runner instalado no próprio servidor. O script `ops/deploy-release.sh` compila, valida o candidato no `/healthz`, troca a release e faz rollback sozinho se a nova versão não responder. Detalhes, layout e rollback manual em [ops/DEPLOY.md](ops/DEPLOY.md).
 
+## Produção: containers e métricas
+
+- **Container:** `docker compose up -d` sobe o edge (sem porta publicada) e o Caddy (portas 80 e 443). Passo a passo, rollback por tag e migração do systemd em [ops/CONTAINERS.md](ops/CONTAINERS.md).
+- **Métricas:** `/metrics` (JSON, com p50/p95/p99 e contagens por host) e `/metrics?format=prometheus`. Só para uso interno.
+- **Geração de sites:** `POST /api/sites/<dominio>/generation` responde 202 com `Location`; o status sai em `GET /api/jobs/<id>`.
+- **Flags:** as variáveis de rollback estão comentadas em `.env.example`.
+

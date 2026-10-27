@@ -51,9 +51,21 @@ inline sqlite3* open_db() {
     return db;
 }
 
+// Owns one connection. Movable, not copyable: two owners of one handle would close it twice.
 struct Db {
     sqlite3* db = nullptr;
     Db() : db(open_db()) {}
+    Db(Db&& other) noexcept : db(other.db) { other.db = nullptr; }
+    Db& operator=(Db&& other) noexcept {
+        if (this != &other) {
+            if (db) sqlite3_close(db);
+            db = other.db;
+            other.db = nullptr;
+        }
+        return *this;
+    }
+    Db(const Db&) = delete;
+    Db& operator=(const Db&) = delete;
     ~Db() { if (db) sqlite3_close(db); }
     explicit operator bool() const { return db != nullptr; }
 };
@@ -232,10 +244,14 @@ inline void run_one(sqlite3* db, const Claimed& job, const std::string& engine_d
 
 // Runner loop, one per runner process forked by the master. Sleeps when the queue is empty.
 inline void runner_loop() {
+    // One connection for the life of the runner. Opening and closing a connection every second
+    // would make SQLite checkpoint the WAL each time, and that competes with the master and the
+    // workers for the write lock.
+    jobs::Db conn;
     while (true) {
-        jobs::Db conn;
         if (!conn) {
             sleep(1);
+            conn = jobs::Db();
             continue;
         }
         auto job = claim_next(conn.db);

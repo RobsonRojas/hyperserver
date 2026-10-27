@@ -57,7 +57,8 @@ if(EDGE_BUILD_TESTS)
     tests/test_domain_verify.cpp
     tests/test_core_paths_signature.cpp
     tests/test_rate_table.cpp
-    tests/test_core_metrics.cpp)
+    tests/test_core_metrics.cpp
+    tests/test_metrics_cardinality.cpp)
   foreach(test_src ${EDGE_TEST_SOURCES})
     get_filename_component(test_name ${test_src} NAME_WE)
     add_executable(${test_name} ${test_src})
@@ -65,4 +66,13 @@ if(EDGE_BUILD_TESTS)
     target_link_libraries(${test_name} PRIVATE OpenSSL::Crypto resolv crypt)
     add_test(NAME ${test_name} COMMAND ${test_name})
   endforeach()
+endif()
+
+# Generation queue tests (openspec: productionize-runtime-p1, 4.7). They open SQLite directly.
+if(EDGE_BUILD_TESTS)
+  add_executable(test_jobs_queue tests/test_jobs_queue.cpp)
+  target_include_directories(test_jobs_queue PRIVATE src)
+  target_compile_definitions(test_jobs_queue PRIVATE MIGRATION_PATH="${CMAKE_CURRENT_SOURCE_DIR}/migrations/014_generation_jobs.sql")
+  target_link_libraries(test_jobs_queue PRIVATE SQLite3 OpenSSL::Crypto resolv crypt)
+  add_test(NAME test_jobs_queue COMMAND test_jobs_queue)
 endif()

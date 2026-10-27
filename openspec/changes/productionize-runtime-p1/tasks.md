@@ -34,14 +34,14 @@
 - [x] 4.4 Implementar coalescência por site/versão e supersessão de job antigo
 - [x] 4.5 Publicar release de forma atômica apenas no sucesso e manter o release anterior em falha
 - [x] 4.6 Backpressure com `JOB_QUEUE_MAX` → `503` + `Retry-After`, métricas de fila e flag `ASYNC_GENERATION` de rollback
-- [ ] 4.7 Testes: retorno imediato com job id, transição de estados, duplicata coalescida, falha mantém release, retry limitado e fila cheia
+- [x] 4.7 Testes: retorno imediato com job id, transição de estados, duplicata coalescida, falha mantém release, retry limitado e fila cheia
 
 ## 5. Métricas de latência e domínio
 
 - [x] 5.1 Adicionar histograma de latência por buckets fixos no segmento compartilhado
 - [x] 5.2 Adicionar contadores por host (máx. 1024 + `_other`) e por status, ignorando hosts inválidos
 - [x] 5.3 Expor percentis p50/p95/p99 e contadores no `/metrics`, com opção de formato Prometheus
-- [ ] 5.4 Testes: percentis dentro da faixa observada, separação por host/status, agregação de host desconhecido e cardinalidade limitada
+- [x] 5.4 Testes: percentis dentro da faixa observada, separação por host/status, agregação de host desconhecido e cardinalidade limitada
 
 ## 6. Empacotamento container
 
@@ -54,7 +54,17 @@
 
 ## 7. Validação final
 
-- [ ] 7.1 Rodar suíte completa (C++ + Python E2E + engine) e o eval do customizador no CI
+- [x] 7.1 Rodar suíte completa (C++ + Python E2E + engine) e o eval do customizador no CI
 - [ ] 7.2 Benchmark simples de serving antes/depois (bytes, latência, CPU) e registrar no `docs/traceability.md`/README
 - [ ] 7.3 Validar flags de rollback (`COMPRESSION_ENABLED`, `RATE_LIMIT_GLOBAL`, `ASYNC_GENERATION`) em staging
-- [ ] 7.4 Atualizar README e `.env.example` com as novas variáveis e o caminho container-first
+- [x] 7.4 Atualizar README e `.env.example` com as novas variáveis e o caminho container-first
+
+## Pendências ao fechar a produtivização
+
+Estas tarefas não foram concluídas e dependem de decisão ou de acesso que não está no código:
+
+- **1.1 (extrair o roteamento para o core):** o parser, a confinamento de caminho e a assinatura já estão em `edge-host/src/core/`. O roteamento ainda está no `routes.h`. É um corte grande, a fazer numa mudança própria.
+- **1.2 (doctest):** precisa de `sudo apt-get install -y doctest-dev`. Os testes C++ já rodam pelo ctest com as asserções atuais.
+- **3.1 (janela deslizante):** a spec pede janela deslizante; a implementação é balde de fichas. Decidir se a spec muda ou se a implementação muda.
+- **7.2 (benchmark antes e depois):** precisa de um ambiente de medição (não há staging).
+- **7.3 (validar flags em staging):** o mesmo ambiente de 7.2.
