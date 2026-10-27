@@ -202,11 +202,13 @@ inline void error(int fd, int code, const std::string& message) {
         case 404: status = "404 Not Found"; break;
         case 408: status = "408 Request Timeout"; break;
         case 409: status = "409 Conflict"; break;
+        case 410: status = "410 Gone"; break;
         case 413: status = "413 Payload Too Large"; break;
         case 422: status = "422 Unprocessable Entity"; break;
         case 429: status = "429 Too Many Requests"; break;
         case 431: status = "431 Request Header Fields Too Large"; break;
         case 500: status = "500 Internal Server Error"; break;
+        case 504: status = "504 Gateway Timeout"; break;
         default: status = "500 Internal Server Error"; break;
     }
     send_json(fd, status, json{{"error", message}});

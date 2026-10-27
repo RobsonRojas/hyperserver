@@ -53,3 +53,9 @@ activities:
     legal_basis: "cumprimento de obrigação legal"
     retention: "enquanto a conta existir"
     recipients: [não compartilhado]
+  - id: site_import
+    purpose: "Importar um site público informado pelo usuário, copiando textos, cores, menu, serviços e itens de catálogo para um site local"
+    data: [endereço informado, textos e itens extraídos da página de origem, domínio de origem, declaração de titularidade (versão e data)]
+    legal_basis: "execução do contrato (art. 7º, V) e legítimo interesse (art. 7º, IX); o usuário declara ser o dono ou ter permissão"
+    retention: "prévias expiram em 30 minutos e guardam só os dados extraídos, não o HTML; o site criado segue a retenção da conta; o registro de auditoria guarda o domínio de origem"
+    recipients: [não compartilhado; a página de origem recebe uma requisição do servidor da plataforma, sem cookies nem credenciais]

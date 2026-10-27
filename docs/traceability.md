@@ -36,3 +36,9 @@ faltar entrada.
 | Single Deploy At A Time | add-auto-deploy-on-main | `.github/workflows/deploy.yml` (`concurrency`) | `tests/deploy/test_workflow.py` |
 | Secrets Stay On The Server | add-auto-deploy-on-main | `ops/deploy-release.sh` | `tests/deploy/test_deploy_release.py` |
 | JSON Schema Validation | productionize-runtime-p1 (corrigido) | `ai-landing-engine/content_api.py`, `ai-landing-engine/site_agent.py` | `ai-landing-engine/tests/test_content_api.py` |
+| Fetch Public Page Under Safety Limits | add-site-migration-import | `edge-host/src/import_fetch.h` | `edge-host/tests/test_import_fetch.cpp`, `tests/test_site_import.py` |
+| Analyse And Map Content To A Template | add-site-migration-import | `ai-landing-engine/site_import.py`, `edge-host/src/routes.h` (`handle_import_preview`) | `ai-landing-engine/tests/test_site_import.py`, `tests/test_site_import.py` |
+| Confirm Before Creating | add-site-migration-import | `edge-host/src/routes.h` (`handle_import_create`) | `tests/test_site_import.py` |
+| Imported Site Is Ordinary And Self-Contained | add-site-migration-import | `ai-landing-engine/site_import.py` (`create`), `edge-host/src/routes.h` | `tests/test_site_import.py` |
+| Import Rate Limit | add-site-migration-import | `edge-host/src/routes.h` (`handle_import_preview`) | `tests/test_site_import.py` (`SiteImportRateLimitTests`) |
+| Migrate Site From URL Option | add-site-migration-import | `admin-panel/index.html` (Migrar site) | `tests/test_site_import.py` |

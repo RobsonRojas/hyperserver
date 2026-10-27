@@ -18,6 +18,7 @@
 #include "api.h"
 #include "auth.h"
 #include "domain_verify.h"
+#include "import_fetch.h"
 #include "jobs.h"
 #include "abuse.h"
 #include "models.h"
@@ -2244,6 +2245,201 @@ void handle_suspension_list(Storage& db, int sock, const User& user) {
     api::ok_json(sock, json{{"suspensions", suspensions}, {"path_blocks", paths}});
 }
 
+// ---- Site import (openspec: add-site-migration-import, groups 3 and 4) ----
+// Preview: fetch the page (import_fetch.h), extract facts and map them. Create: consume the preview
+// token, map the stored facts for the chosen template, write the site and record the ownership
+// statement. The engine does the parsing; the edge does the fetch and the bookkeeping.
+constexpr int kImportPreviewSeconds = 1800;
+constexpr const char* kImportStatementVersion = "v1";
+
+inline std::string engine_stdin(const std::string& arg, const json& payload, int timeout, int& rc, const std::string& engine) {
+    return api::run_process({"python3", engine + "/site_import.py", arg}, timeout, rc, 512 * 1024, payload.dump());
+}
+
+// Removes previews past their expiry. Cheap; runs on every import request.
+template <class Storage>
+void purge_import_previews(Storage& db) {
+    (void)db;
+    jobs::Db queue;
+    if (!queue) return;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "DELETE FROM import_previews WHERE expires_at < ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, api::now_epoch());
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+}
+
+// Loads a preview owned by this user. Returns 0 when found, otherwise the HTTP status to answer with.
+inline int load_import_preview(sqlite3* db, const User& user, const std::string& token, std::string& facts_text,
+                               std::string& source_host, std::string& error) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT user_id, facts_json, source_host, expires_at FROM import_previews WHERE token = ?",
+                       -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, token.c_str(), -1, SQLITE_TRANSIENT);
+    int status = 0;
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        status = 404;
+        error = "a prévia não existe ou já foi usada";
+    } else if (sqlite3_column_int64(st, 0) != user.id) {
+        status = 403;
+        error = "esta prévia pertence a outra conta";
+    } else if (sqlite3_column_int64(st, 3) < api::now_epoch()) {
+        status = 410;
+        error = "a prévia expirou; envie o endereço de novo";
+    } else {
+        facts_text = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+        source_host = reinterpret_cast<const char*>(sqlite3_column_text(st, 2));
+    }
+    sqlite3_finalize(st);
+    return status;
+}
+
+// POST /api/sites/import/preview — body: {"url": "https://..."}. Answers with the mapping report and a token.
+template <class Storage>
+void handle_import_preview(Storage& db, int sock, const User& user, const json& payload) {
+    purge_import_previews(db);
+    if (!api::rate_limit_allow("site-import:" + std::to_string(user.id))) {
+        api::send_json(sock, "429 Too Many Requests", json{{"error", "too many imports, try again later"}});
+        return;
+    }
+    std::string url = payload.is_object() ? payload.value("url", "") : "";
+    auto fetched = import_fetch::fetch_page(url);
+    if (fetched.code != 0) {
+        api::error(sock, fetched.code, fetched.error);
+        return;
+    }
+    std::string engine = api::engine_dir();
+    if (engine.empty()) { api::error(sock, 500, "site engine is not available"); return; }
+
+    int rc = -1;
+    std::string out = engine_stdin("extract", json{{"html", fetched.body}, {"url", fetched.final_url}}, 20, rc, engine);
+    json facts;
+    try { facts = json::parse(out); } catch (...) { rc = -1; }
+    if (rc != 0 || !facts.is_object()) { api::error(sock, 500, "não foi possível analisar a página"); return; }
+
+    out = engine_stdin("map", json{{"facts", facts}}, 20, rc, engine);
+    json report;
+    try { report = json::parse(out); } catch (...) { rc = -1; }
+    if (rc != 0 || !report.is_object()) { api::error(sock, 500, "não foi possível analisar a página"); return; }
+    if (!report.value("usable", false)) {
+        api::error(sock, 422, report.value("reason", "A página não tem conteúdo que possamos importar."));
+        return;
+    }
+
+    std::string token = api::random_token("imp_");
+    std::string host = facts.value("source_host", "");
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "site import is not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO import_previews (token, user_id, source_url, source_host, facts_json, expires_at, created_at) VALUES (?,?,?,?,?,?,?)",
+        -1, &st, nullptr);
+    std::string now = api::now_string();
+    std::string facts_text = facts.dump();
+    sqlite3_bind_text(st, 1, token.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, user.id);
+    sqlite3_bind_text(st, 3, fetched.final_url.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, host.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, facts_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 6, api::now_epoch() + kImportPreviewSeconds);
+    sqlite3_bind_text(st, 7, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+
+    api::send_json(sock, "201 Created", json{
+        {"token", token}, {"expires_in", kImportPreviewSeconds}, {"source_host", host},
+        {"template", report["template"]}, {"data", report["data"]}, {"mapped", report["mapped"]},
+        {"unmapped", report["unmapped"]}, {"errors", report["errors"]}});
+}
+
+// POST /api/sites/import/map — body: {"token": "...", "template": "..."}. Maps the same facts onto another template.
+template <class Storage>
+void handle_import_map(Storage& db, int sock, const User& user, const json& payload) {
+    (void)db;
+    std::string token = payload.is_object() ? payload.value("token", "") : "";
+    std::string tpl = payload.is_object() ? payload.value("template", "") : "";
+    if (!api::valid_template_name(tpl)) { api::error(sock, 400, "invalid template name"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "site import is not available"); return; }
+    std::string facts_text, host, why;
+    int status = load_import_preview(queue.db, user, token, facts_text, host, why);
+    if (status) { api::error(sock, status, why); return; }
+    std::string engine = api::engine_dir();
+    int rc = -1;
+    std::string out = engine_stdin("map", json{{"facts", json::parse(facts_text)}, {"template", tpl}}, 20, rc, engine);
+    json report;
+    try { report = json::parse(out); } catch (...) { rc = -1; }
+    if (rc != 0 || !report.is_object()) { api::error(sock, 500, "não foi possível mapear a página"); return; }
+    api::ok_json(sock, report);
+}
+
+// POST /api/sites/import — body: {"token", "template", "owner_statement": true}. Creates the site.
+template <class Storage>
+void handle_import_create(Storage& db, int sock, const User& user, const json& payload) {
+    std::string token = payload.is_object() ? payload.value("token", "") : "";
+    std::string tpl = payload.is_object() ? payload.value("template", "") : "";
+    bool statement = payload.is_object() && payload.value("owner_statement", false);
+    if (!statement) {
+        api::error(sock, 400, "confirme que você é o dono do site ou tem permissão para copiá-lo");
+        return;
+    }
+    if (!api::valid_template_name(tpl)) { api::error(sock, 400, "invalid template name"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "site import is not available"); return; }
+    std::string facts_text, host, why;
+    int status = load_import_preview(queue.db, user, token, facts_text, host, why);
+    if (status) { api::error(sock, status, why); return; }
+
+    // Single use: the row goes before the site is written, so a repeated confirm cannot create twice.
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "DELETE FROM import_previews WHERE token = ? AND user_id = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, token.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, user.id);
+    sqlite3_step(st);
+    bool consumed = sqlite3_changes(queue.db) > 0;
+    sqlite3_finalize(st);
+    if (!consumed) { api::error(sock, 409, "a prévia já foi usada"); return; }
+
+    std::string engine = api::engine_dir();
+    int rc = -1;
+    std::string out = engine_stdin("map", json{{"facts", json::parse(facts_text)}, {"template", tpl}}, 20, rc, engine);
+    json report;
+    try { report = json::parse(out); } catch (...) { rc = -1; }
+    if (rc != 0 || !report.is_object() || !report.value("usable", false)) {
+        api::error(sock, 422, "não foi possível mapear a página para este template");
+        return;
+    }
+    if (!report["errors"].empty()) {
+        api::send_json(sock, "422 Unprocessable Entity", json{{"error", "o conteúdo importado não passou na validação"},
+                                                             {"errors", report["errors"]}});
+        return;
+    }
+
+    std::string name = report["data"]["site"]["title"].get<std::string>();
+    if (name.size() > 64) name = name.substr(0, 64);
+    std::string base = api::slugify(name.empty() ? host : name) + "-u" + std::to_string(user.id);
+    std::string domain = base;
+    for (int i = 2; i < 200; ++i) {
+        auto clash = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+        std::error_code ec;
+        bool dir_exists = std::filesystem::exists(engine + "/output/" + domain, ec);
+        if (clash.empty() && !dir_exists) break;
+        domain = base + "-" + std::to_string(i);
+    }
+
+    out = engine_stdin("create", json{{"template", tpl}, {"domain", domain}, {"data", report["data"]}}, 60, rc, engine);
+    if (rc != 0 || !std::filesystem::exists(engine + "/output/" + domain + "/index.html")) {
+        api::error(sock, 500, "não foi possível criar o site importado");
+        return;
+    }
+
+    UserSite site{-1, user.id, name.empty() ? host : name, domain, tpl, api::now_string(), 1};
+    site.id = db.insert(site);
+    abuse::append_audit(queue.db, user.id, "site_import", domain,
+                        std::string("statement=") + kImportStatementVersion + " source=" + host);
+    api::send_json(sock, "201 Created", json{{"site", site_json(site)}, {"unmapped", report["unmapped"]}});
+}
+
 template <class Storage>
 bool handle_api(Storage& db, int sock, const std::string& method, const std::string& path,
                 const std::string& body, const std::string& auth_token,
@@ -2345,6 +2541,18 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         json arr = json::array();
         for (auto& s : sites) arr.push_back(site_json(s));
         api::ok_json(sock, arr);
+        return true;
+    }
+    if (path == "/api/sites/import/preview" && method == "POST") {
+        handle_import_preview(db, sock, user, payload);
+        return true;
+    }
+    if (path == "/api/sites/import/map" && method == "POST") {
+        handle_import_map(db, sock, user, payload);
+        return true;
+    }
+    if (path == "/api/sites/import" && method == "POST") {
+        handle_import_create(db, sock, user, payload);
         return true;
     }
     if (path == "/api/sites" && method == "POST") {

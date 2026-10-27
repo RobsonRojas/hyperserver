@@ -25,7 +25,7 @@ endif()
 
 add_executable(edge_host src/main.cpp)
 
-target_link_libraries(edge_host PRIVATE sqlite_orm SQLite3 crypt OpenSSL::Crypto resolv)
+target_link_libraries(edge_host PRIVATE sqlite_orm SQLite3 crypt OpenSSL::SSL OpenSSL::Crypto resolv)
 
 # Brotli helper used by ai-landing-engine/compression.py to write .br variants.
 # Optional: without libbrotli the engine simply writes gzip variants only.
@@ -58,12 +58,13 @@ if(EDGE_BUILD_TESTS)
     tests/test_core_paths_signature.cpp
     tests/test_rate_table.cpp
     tests/test_core_metrics.cpp
-    tests/test_metrics_cardinality.cpp)
+    tests/test_metrics_cardinality.cpp
+    tests/test_import_fetch.cpp)
   foreach(test_src ${EDGE_TEST_SOURCES})
     get_filename_component(test_name ${test_src} NAME_WE)
     add_executable(${test_name} ${test_src})
     target_include_directories(${test_name} PRIVATE src)
-    target_link_libraries(${test_name} PRIVATE OpenSSL::Crypto resolv crypt)
+    target_link_libraries(${test_name} PRIVATE OpenSSL::SSL OpenSSL::Crypto resolv crypt)
     add_test(NAME ${test_name} COMMAND ${test_name})
   endforeach()
 endif()

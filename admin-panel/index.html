@@ -300,6 +300,61 @@
                         Criar site
                     </button>
                 </form>
+
+                <!-- Migrate an existing public site (openspec: add-site-migration-import, 4.1-4.3) -->
+                <div class="max-w-lg mt-10 pt-6 border-t">
+                    <h2 class="text-xl font-bold mb-2">Migrar site</h2>
+                    <p class="text-gray-600 text-sm mb-4">
+                        Informe o endereço de um site público que você já tem. Analisamos a página e criamos uma cópia
+                        editável aqui. São importados textos, cores, menu, serviços e itens de catálogo. Imagens não são copiadas.
+                    </p>
+
+                    <form v-if="!importPreview" @submit.prevent="previewImport">
+                        <label for="import-url" class="block text-gray-700 font-bold mb-1">Endereço do site</label>
+                        <input id="import-url" v-model="importForm.url" class="shadow border rounded w-full py-2 px-3 mb-3"
+                               type="url" placeholder="https://exemplo.com.br" required :disabled="importBusy">
+                        <button :disabled="importBusy" class="bg-gray-800 hover:bg-black disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="submit">
+                            {{ importBusy ? 'Analisando…' : 'Analisar site' }}
+                        </button>
+                    </form>
+
+                    <div v-else class="space-y-4">
+                        <p class="text-sm text-gray-600">Origem: <strong>{{ importPreview.source_host }}</strong></p>
+                        <div>
+                            <label for="import-template" class="block text-gray-700 font-bold mb-1">Template</label>
+                            <select id="import-template" v-model="importPreview.template" @change="remapImport"
+                                    class="shadow border rounded w-full py-2 px-3" :disabled="importBusy">
+                                <option v-for="tpl in templates" :key="tpl.name" :value="tpl.name">{{ tpl.name }}</option>
+                            </select>
+                        </div>
+                        <div>
+                            <h3 class="font-semibold">Será importado</h3>
+                            <ul class="list-disc pl-5 text-sm">
+                                <li v-for="item in importPreview.mapped" :key="item">{{ item }}</li>
+                                <li v-if="!importPreview.mapped.length" class="text-gray-500">Nada identificado.</li>
+                            </ul>
+                        </div>
+                        <div>
+                            <h3 class="font-semibold">Não será importado</h3>
+                            <ul class="list-disc pl-5 text-sm text-gray-600">
+                                <li v-for="item in importPreview.unmapped" :key="item">{{ item }}</li>
+                                <li v-if="!importPreview.unmapped.length">Nada.</li>
+                            </ul>
+                        </div>
+                        <label class="flex items-start gap-2 text-sm">
+                            <input type="checkbox" v-model="importForm.statement" class="mt-1">
+                            <span>Declaro que sou o dono deste site ou tenho permissão para copiá-lo.</span>
+                        </label>
+                        <div class="flex gap-3">
+                            <button @click="confirmImport" :disabled="!importForm.statement || importBusy"
+                                    class="bg-green-500 hover:bg-green-700 disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="button">
+                                {{ importBusy ? 'Criando…' : 'Criar site importado' }}
+                            </button>
+                            <button @click="cancelImport" :disabled="importBusy" class="border py-2 px-4 rounded" type="button">Cancelar</button>
+                        </div>
+                    </div>
+                    <p v-if="importError" role="alert" class="text-red-600 text-sm mt-3">{{ importError }}</p>
+                </div>
             </section>
 
             <!-- Site view + AI agent -->
@@ -402,6 +457,10 @@ createApp({
         const flashType = ref('info')
         const recoveryToken = ref('')
         const selectedTemplate = ref('')
+        const importForm = reactive({ url: '', statement: false })
+        const importPreview = ref(null)
+        const importBusy = ref(false)
+        const importError = ref('')
 
         const loginForm = reactive({ login: '', password: '' })
         const registerForm = reactive({ username: '', email: '', password: '', consent: false })
@@ -601,6 +660,69 @@ createApp({
             } else handleFailure(result)
         }
 
+        // Site import: preview the page, map it to a template, then create once the user confirms.
+        const importFailure = (result) => {
+            importError.value = (result.data && result.data.error) || 'Não foi possível importar o site.'
+            if (result.data && result.data.errors) {
+                importError.value += ' (' + Object.keys(result.data.errors).join(', ') + ')'
+            }
+        }
+
+        const previewImport = async () => {
+            importBusy.value = true
+            importError.value = ''
+            const result = await api('/api/sites/import/preview', {
+                method: 'POST', body: JSON.stringify({ url: importForm.url.trim() })
+            })
+            importBusy.value = false
+            if (result.status === 401) { handleFailure(result); return }
+            if (!result.ok) { importFailure(result); return }
+            importPreview.value = { token: result.data.token, source_host: result.data.source_host,
+                                    template: result.data.template, mapped: result.data.mapped,
+                                    unmapped: result.data.unmapped }
+            importForm.statement = false
+        }
+
+        const remapImport = async () => {
+            if (!importPreview.value) return
+            importBusy.value = true
+            importError.value = ''
+            const result = await api('/api/sites/import/map', {
+                method: 'POST', body: JSON.stringify({ token: importPreview.value.token, template: importPreview.value.template })
+            })
+            importBusy.value = false
+            if (!result.ok) { importFailure(result); return }
+            importPreview.value.mapped = result.data.mapped
+            importPreview.value.unmapped = result.data.unmapped
+        }
+
+        const confirmImport = async () => {
+            importBusy.value = true
+            importError.value = ''
+            const result = await api('/api/sites/import', {
+                method: 'POST',
+                body: JSON.stringify({ token: importPreview.value.token, template: importPreview.value.template,
+                                       owner_statement: importForm.statement === true })
+            })
+            importBusy.value = false
+            if (result.ok) {
+                notify('Site importado! Abrindo o editor…')
+                importPreview.value = null
+                importForm.url = ''
+                importForm.statement = false
+                openSite(result.data.site)
+                return
+            }
+            if (result.status === 401) { handleFailure(result); return }
+            importFailure(result)
+        }
+
+        const cancelImport = () => {
+            importPreview.value = null
+            importForm.statement = false
+            importError.value = ''
+        }
+
         const deleteSite = async (site) => {
             if (!confirm('Excluir o site “' + site.name + '”?')) return
             const result = await api('/api/sites/' + encodeURIComponent(site.domain), { method: 'DELETE' })
@@ -797,6 +919,7 @@ createApp({
             loadSites, loadDomains, addDomain, removeDomain, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount,
             editor, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
+            importForm, importPreview, importBusy, importError, previewImport, remapImport, confirmImport, cancelImport,
         }
     }
 }).mount('#app')
