@@ -76,6 +76,8 @@ STAGING="$TARGET.staging"
 rm -rf "$STAGING"
 mkdir -p "$STAGING/edge-host"
 cp "$SOURCE_DIR/edge-host/edge_host" "$STAGING/edge-host/edge_host"
+# Optional brotli helper: the engine writes .br variants when it is present.
+[ -f "$SOURCE_DIR/edge-host/brotli_compress" ] && cp "$SOURCE_DIR/edge-host/brotli_compress" "$STAGING/edge-host/brotli_compress" || true
 cp -r "$SOURCE_DIR/edge-host/migrations" "$STAGING/edge-host/migrations"
 cp -r "$SOURCE_DIR/edge-host/seeds" "$STAGING/edge-host/seeds"
 cp -r "$SOURCE_DIR/admin-panel" "$STAGING/admin-panel"

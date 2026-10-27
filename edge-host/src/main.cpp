@@ -50,10 +50,111 @@ std::string content_type_for(const std::string& filepath) {
     return "application/octet-stream";
 }
 
-void serve_static_file(int client_fd, const std::string& filepath) {
+// Compressed variants, negotiation and caching (openspec: productionize-runtime-p1, 2.2-2.4).
+// The renderer writes <file>.br and <file>.gz next to textual files (ai-landing-engine/compression.py).
+inline bool compression_enabled() { return api::env_flag("COMPRESSION_ENABLED", true); }
+
+inline bool is_textual_path(const std::string& path) {
+    static const char* suffixes[] = {".html", ".htm", ".css", ".js", ".json", ".svg", ".txt", ".xml"};
+    for (const char* suffix : suffixes) {
+        size_t n = strlen(suffix);
+        if (path.size() >= n && path.compare(path.size() - n, n, suffix) == 0) return true;
+    }
+    return false;
+}
+
+// q-value of `coding` in an Accept-Encoding header. An explicit entry wins over "*".
+// Returns -1 when the coding is not mentioned at all.
+inline double accept_encoding_q(const std::string& accept, const std::string& coding) {
+    double exact = -1, wildcard = -1;
+    size_t start = 0;
+    while (start <= accept.size()) {
+        size_t comma = accept.find(',', start);
+        std::string item = accept.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        start = comma == std::string::npos ? accept.size() + 1 : comma + 1;
+        std::string lower;
+        for (char c : item) lower += static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        size_t semi = lower.find(';');
+        std::string name = lower.substr(0, semi);
+        name.erase(0, name.find_first_not_of(" \t"));
+        name.erase(name.find_last_not_of(" \t") + 1);
+        double q = 1.0;
+        if (semi != std::string::npos) {
+            size_t qpos = lower.find("q=", semi);
+            if (qpos != std::string::npos) q = strtod(lower.c_str() + qpos + 2, nullptr);
+        }
+        if (name == coding) exact = q;
+        else if (name == "*") wildcard = q;
+    }
+    return exact >= 0 ? exact : wildcard;
+}
+
+struct StaticVariant {
+    std::string path;      // file to read
+    std::string encoding;  // Content-Encoding value, "" for the plain file
+};
+
+// Picks the best pre-compressed variant the client accepts. Brotli wins ties with gzip.
+inline StaticVariant choose_static_variant(const std::string& filepath, const std::string& accept) {
+    StaticVariant plain{filepath, ""};
+    if (filepath.empty() || accept.empty() || !compression_enabled() || !is_textual_path(filepath)) return plain;
+    StaticVariant pick = plain;
+    double best = 0;
+    const std::pair<const char*, const char*> codings[] = {{"br", ".br"}, {"gzip", ".gz"}};
+    for (const auto& [coding, suffix] : codings) {
+        double q = accept_encoding_q(accept, coding);
+        std::string candidate = filepath + suffix;
+        struct stat st {};
+        if (q > best && stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            best = q;
+            pick = {candidate, coding};
+        }
+    }
+    return pick;
+}
+
+// Cache policy by type: HTML must be revalidated, other textual assets are short-lived,
+// and everything else gets a short default.
+inline std::string cache_control_for(const std::string& filepath) {
+    auto ends = [&](const char* suffix) {
+        size_t n = strlen(suffix);
+        return filepath.size() >= n && filepath.compare(filepath.size() - n, n, suffix) == 0;
+    };
+    if (ends(".html") || ends(".htm")) return "no-cache";
+    if (ends(".css") || ends(".js")) return "public, max-age=3600";
+    return "public, max-age=300";
+}
+
+// A strong validator per variant: the variant's size and modification time.
+inline std::string etag_for(const struct stat& st) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "\"%llx-%llx\"", static_cast<unsigned long long>(st.st_size),
+             static_cast<unsigned long long>(st.st_mtime));
+    return buf;
+}
+
+inline bool if_none_match_hits(const std::string& header, const std::string& etag) {
+    if (header.empty()) return false;
+    if (header.find('*') != std::string::npos) return true;
+    size_t start = 0;
+    while (start <= header.size()) {
+        size_t comma = header.find(',', start);
+        std::string item = header.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        start = comma == std::string::npos ? header.size() + 1 : comma + 1;
+        item.erase(0, item.find_first_not_of(" \t"));
+        item.erase(item.find_last_not_of(" \t") + 1);
+        if (item.rfind("W/", 0) == 0) item.erase(0, 2);
+        if (item == etag) return true;
+    }
+    return false;
+}
+
+void serve_static_file(int client_fd, const std::string& filepath, const std::string& accept_encoding = "",
+                       const std::string& if_none_match = "") {
+    StaticVariant variant = choose_static_variant(filepath, accept_encoding);
     // An empty path means the request was rejected by path confinement; return
     // 404 with no body so we never disclose whether the target file exists.
-    int file_fd = filepath.empty() ? -1 : open(filepath.c_str(), O_RDONLY);
+    int file_fd = variant.path.empty() ? -1 : open(variant.path.c_str(), O_RDONLY);
     if (file_fd < 0) {
         const char *not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         api::record_raw_response(404, 0);
@@ -63,9 +164,21 @@ void serve_static_file(int client_fd, const std::string& filepath) {
 
     struct stat stat_buf;
     fstat(file_fd, &stat_buf);
+    std::string etag = etag_for(stat_buf);
+    std::string vary = (compression_enabled() && is_textual_path(filepath)) ? "Vary: Accept-Encoding\r\n" : "";
+    std::string cache = "Cache-Control: " + cache_control_for(filepath) + "\r\n";
 
-    std::string header = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type_for(filepath) +
-                         "\r\nContent-Length: " + std::to_string(stat_buf.st_size) + "\r\n\r\n";
+    if (if_none_match_hits(if_none_match, etag)) {
+        std::string res = "HTTP/1.1 304 Not Modified\r\nETag: " + etag + "\r\n" + vary + cache + "Content-Length: 0\r\n\r\n";
+        api::record_raw_response(304, 0);
+        api::send_response(client_fd, res);
+        close(file_fd);
+        return;
+    }
+
+    std::string header = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type_for(filepath) + "\r\n";
+    if (!variant.encoding.empty()) header += "Content-Encoding: " + variant.encoding + "\r\n";
+    header += "Content-Length: " + std::to_string(stat_buf.st_size) + "\r\nETag: " + etag + "\r\n" + vary + cache + "\r\n";
     api::record_raw_response(200, static_cast<size_t>(stat_buf.st_size));
     api::send_response(client_fd, header);
 
@@ -416,7 +529,7 @@ void worker_process(int server_fd, int worker_slot) {
                     api::send_response(new_socket, not_found);
                 } else {
                     std::string resolved = api::safe_join(engine_dir + "/output", domain + sub);
-                    serve_static_file(new_socket, resolved);
+                    serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
                 }
             } else if (path.find("/admin") == 0) {
                 if (path == "/admin") path = "/admin/index.html";
@@ -456,7 +569,7 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string resolved = serve_domain.empty()
                     ? std::string("")
                     : api::safe_join(base_dir, serve_domain + path);
-                serve_static_file(new_socket, resolved);
+                serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
             }
 
             long latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

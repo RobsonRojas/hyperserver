@@ -14,3 +14,4 @@ __pycache__/
 # Runtime state of the content editor (locks and live previews), not site content
 ai-landing-engine/output/.locks/
 ai-landing-engine/output/.previews/
+edge-host/brotli_compress

@@ -11,12 +11,12 @@
 
 ## 2. Compressão, ETag e cache
 
-- [ ] 2.1 Gerar variantes `.gz` (zlib) e `.br` (brotli) no render para textuais > 1 KB e limpar variantes órfãs
-- [ ] 2.2 Implementar negociação de `Accept-Encoding` com q-values, `Vary: Accept-Encoding` e fallback para o arquivo plano
-- [ ] 2.3 Emitir `ETag` forte por variante e responder `304` a `If-None-Match` correspondente
-- [ ] 2.4 Aplicar política de `Cache-Control` por tipo (HTML revalidável, asset com hash imutável, demais curto)
-- [ ] 2.5 Flag `COMPRESSION_ENABLED` e job de re-render dos sites existentes para gerar variantes
-- [ ] 2.6 Testes: brotli preferido sobre gzip, fallback sem encoding, 304 com ETag, novo ETag após re-render, cache headers corretos
+- [x] 2.1 Gerar variantes `.gz` (zlib) e `.br` (brotli) no render para textuais > 1 KB e limpar variantes órfãs
+- [x] 2.2 Implementar negociação de `Accept-Encoding` com q-values, `Vary: Accept-Encoding` e fallback para o arquivo plano
+- [x] 2.3 Emitir `ETag` forte por variante e responder `304` a `If-None-Match` correspondente
+- [x] 2.4 Aplicar política de `Cache-Control` por tipo (HTML revalidável, asset com hash imutável, demais curto)
+- [x] 2.5 Flag `COMPRESSION_ENABLED` e job de re-render dos sites existentes para gerar variantes
+- [x] 2.6 Testes: brotli preferido sobre gzip, fallback sem encoding, 304 com ETag, novo ETag após re-render, cache headers corretos
 
 ## 3. Rate limit global
 

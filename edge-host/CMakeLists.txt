@@ -26,3 +26,14 @@ endif()
 add_executable(edge_host src/main.cpp)
 
 target_link_libraries(edge_host PRIVATE sqlite_orm SQLite3 crypt OpenSSL::Crypto resolv)
+
+# Brotli helper used by ai-landing-engine/compression.py to write .br variants.
+# Optional: without libbrotli the engine simply writes gzip variants only.
+find_library(BROTLIENC_LIB brotlienc)
+find_library(BROTLICOMMON_LIB brotlicommon)
+if(BROTLIENC_LIB AND BROTLICOMMON_LIB)
+  add_executable(brotli_compress tools/brotli_compress.c)
+  target_link_libraries(brotli_compress PRIVATE ${BROTLIENC_LIB} ${BROTLICOMMON_LIB})
+else()
+  message(STATUS "libbrotli not found: .br variants disabled")
+endif()
