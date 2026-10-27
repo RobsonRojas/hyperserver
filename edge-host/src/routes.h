@@ -19,6 +19,7 @@
 #include "auth.h"
 #include "domain_verify.h"
 #include "jobs.h"
+#include "abuse.h"
 #include "models.h"
 
 namespace routes {
@@ -1166,6 +1167,187 @@ void handle_job_status(Storage& db, int sock, const User& user, const std::strin
     api::ok_json(sock, result);
 }
 
+// --------------------------------------------------------------------------- //
+// Abuse reports and moderation (openspec: add-compliance-and-abuse, groups 1-2)
+// --------------------------------------------------------------------------- //
+// Moderators and admins work the queue. Both roles share the same rights here.
+template <class Storage>
+bool user_can_moderate(Storage& db, const User& user) {
+    if (user_is_admin(db, user)) return true;
+    try {
+        return db.template get<Role>(user.role_id).name == "moderator";
+    } catch (...) {
+        return false;
+    }
+}
+
+// POST /abuse/report — public and anonymous. Answers with the case code the reporter keeps.
+inline void handle_abuse_report(int sock, const std::string& client_ip, const json& payload) {
+    if (!api::rate_limit_allow("abuse-report:" + client_ip)) {
+        api::send_json(sock, "429 Too Many Requests", json{{"error", "too many reports, try again later"}});
+        return;
+    }
+    std::string category = payload.is_object() ? payload.value("category", "") : "";
+    std::string target = lowercase(payload.is_object() ? payload.value("target", "") : "");
+    std::string description = payload.is_object() ? payload.value("description", "") : "";
+    std::string contact = payload.is_object() ? payload.value("contact", "") : "";
+    if (!abuse::valid_category(category)) {
+        api::error(sock, 400, "category must be one of illegal, fraud, impersonation, malware, copyright, harassment, other");
+        return;
+    }
+    if (target.empty() || target.size() > 253) {
+        api::error(sock, 400, "target is required (a domain or site name, up to 253 characters)");
+        return;
+    }
+    if (description.empty() || description.size() > 4000) {
+        api::error(sock, 400, "description is required (up to 4000 characters)");
+        return;
+    }
+    if (contact.size() > 200) {
+        api::error(sock, 400, "contact is too long");
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) {
+        api::error(sock, 500, "reports are not available");
+        return;
+    }
+    long long now = jobs::now_seconds();
+    std::string code = abuse::new_case_code();
+    std::string now_text = api::now_string();
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO abuse_cases (code, category, target, description, contact, priority, due_at, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?)", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, category.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, target.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, description.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, contact.c_str(), -1, SQLITE_TRANSIENT);
+    std::string priority = abuse::is_urgent(category) ? "urgent" : "normal";
+    sqlite3_bind_text(st, 6, priority.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 7, abuse::due_seconds(category, now));
+    sqlite3_bind_text(st, 8, now_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 9, now_text.c_str(), -1, SQLITE_TRANSIENT);
+    bool stored = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    if (!stored) {
+        api::error(sock, 500, "report could not be stored");
+        return;
+    }
+    abuse::append_audit(queue.db, 0, "report", code, category);
+    api::send_json(sock, "201 Created",
+                   json{{"code", code}, {"priority", priority}, {"due_at", abuse::due_seconds(category, now)},
+                        {"message", "Guarde o código para acompanhar a denúncia."}});
+}
+
+// GET /api/moderation/cases — the open queue, most urgent first.
+template <class Storage>
+void handle_moderation_cases(Storage& db, int sock, const User& user) {
+    if (!user_can_moderate(db, user)) {
+        api::error(sock, 403, "moderator access required");
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) {
+        api::error(sock, 500, "reports are not available");
+        return;
+    }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT code, category, target, description, contact, status, priority, due_at, created_at"
+        " FROM abuse_cases WHERE status = 'open' ORDER BY (priority = 'urgent') DESC, due_at ASC LIMIT 200",
+        -1, &st, nullptr);
+    json cases = json::array();
+    auto text = [&](int c) {
+        const unsigned char* t = sqlite3_column_text(st, c);
+        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+    };
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        cases.push_back(json{{"code", text(0)}, {"category", text(1)}, {"target", text(2)},
+                             {"description", text(3)}, {"contact", text(4)}, {"status", text(5)},
+                             {"priority", text(6)}, {"due_at", sqlite3_column_int64(st, 7)},
+                             {"created_at", text(8)}});
+    }
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"cases", cases}});
+}
+
+// POST /api/moderation/cases/{code}/suspend — suspends a domain for the case. The domain then
+// answers 410 Gone to visitors. Recorded in the audit chain.
+template <class Storage>
+void handle_moderation_suspend(Storage& db, int sock, const User& user, const std::string& code, const json& payload) {
+    if (!user_can_moderate(db, user)) {
+        api::error(sock, 403, "moderator access required");
+        return;
+    }
+    std::string domain = lowercase(payload.is_object() ? payload.value("domain", "") : "");
+    std::string reason = payload.is_object() ? payload.value("reason", "") : "";
+    if (!api::valid_domain(domain)) {
+        api::error(sock, 400, "domain is required");
+        return;
+    }
+    if (reason.empty() || reason.size() > 1000) {
+        api::error(sock, 400, "reason is required (up to 1000 characters)");
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) {
+        api::error(sock, 500, "moderation is not available");
+        return;
+    }
+    sqlite3_stmt* find = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT id FROM abuse_cases WHERE code = ? AND status = 'open'", -1, &find, nullptr);
+    sqlite3_bind_text(find, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    long long case_id = sqlite3_step(find) == SQLITE_ROW ? sqlite3_column_int64(find, 0) : 0;
+    sqlite3_finalize(find);
+    if (case_id == 0) {
+        api::error(sock, 404, "open case not found");
+        return;
+    }
+    std::string now_text = api::now_string();
+    sqlite3_stmt* ins = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO site_suspensions (domain, reason, case_id, actor_id, active, created_at) VALUES (?,?,?,?,1,?)",
+        -1, &ins, nullptr);
+    sqlite3_bind_text(ins, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(ins, 2, reason.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(ins, 3, case_id);
+    sqlite3_bind_int64(ins, 4, user.id);
+    sqlite3_bind_text(ins, 5, now_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(ins);
+    sqlite3_finalize(ins);
+    jobs::exec(queue.db, "BEGIN");
+    sqlite3_stmt* upd = nullptr;
+    sqlite3_prepare_v2(queue.db, "UPDATE abuse_cases SET status = 'actioned', updated_at = ? WHERE id = ?", -1, &upd, nullptr);
+    sqlite3_bind_text(upd, 1, now_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(upd, 2, case_id);
+    sqlite3_step(upd);
+    sqlite3_finalize(upd);
+    abuse::append_audit(queue.db, user.id, "suspend", domain, code + ": " + reason);
+    jobs::exec(queue.db, "COMMIT");
+    api::ok_json(sock, json{{"domain", domain}, {"status", "suspended"}, {"case", code}});
+}
+
+// GET /api/moderation/audit — whether the audit chain is intact, and how many rows it holds.
+template <class Storage>
+void handle_moderation_audit(Storage& db, int sock, const User& user) {
+    if (!user_can_moderate(db, user)) {
+        api::error(sock, 403, "moderator access required");
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) {
+        api::error(sock, 500, "audit is not available");
+        return;
+    }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT COUNT(*) FROM admin_audit", -1, &st, nullptr);
+    long long rows = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"rows", rows}, {"intact", abuse::verify_chain(queue.db)}});
+}
+
 template <class Storage>
 void handle_agent(Storage& db, int sock, const User& user, const json& payload) {
     std::string domain = payload.value("domain", "");
@@ -1295,7 +1477,8 @@ template <class Storage>
 bool handle_api(Storage& db, int sock, const std::string& method, const std::string& path,
                 const std::string& body, const std::string& auth_token,
                 const std::string& client_ip, const std::string& user_agent) {
-    if (path.rfind("/api/", 0) != 0) return false;
+    // The public abuse report is the one route outside /api/ (openspec: add-compliance-and-abuse, 1.2).
+    if (path.rfind("/api/", 0) != 0 && path != "/abuse/report") return false;
 
     json payload = json::object();
     if (!body.empty()) {
@@ -1350,6 +1533,13 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         return true;
     }
 
+    // Public routes that take no session (the abuse report, openspec: add-compliance-and-abuse, 1.2).
+    // Public abuse report (no account needed).
+    if (path == "/abuse/report" && method == "POST") {
+        handle_abuse_report(sock, client_ip, payload);
+        return true;
+    }
+
     // ---- Everything below requires an authenticated session. ----
     User user{};
     if (!auth_user(db, auth_token, user)) {
@@ -1387,6 +1577,19 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     }
     if (path.rfind("/api/sites/", 0) == 0 && method == "DELETE") {
         handle_delete_site(db, sock, user, path.substr(11));
+        return true;
+    }
+    if (path == "/api/moderation/cases" && method == "GET") {
+        handle_moderation_cases(db, sock, user);
+        return true;
+    }
+    if (path == "/api/moderation/audit" && method == "GET") {
+        handle_moderation_audit(db, sock, user);
+        return true;
+    }
+    if (path.rfind("/api/moderation/cases/", 0) == 0 && method == "POST" && path.size() > 31 &&
+        path.compare(path.size() - 8, 8, "/suspend") == 0) {
+        handle_moderation_suspend(db, sock, user, path.substr(22, path.size() - 22 - 8), payload);
         return true;
     }
     // /api/sites/{domain}/generation

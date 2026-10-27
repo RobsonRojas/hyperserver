@@ -296,6 +296,18 @@ inline void best_effort_request_line(const std::string& request,
     path = p;
 }
 
+// Suspended sites answer 410 Gone with no detail (openspec: add-compliance-and-abuse, 2.2).
+inline bool domain_suspended(const std::string& domain) {
+    jobs::Db conn;
+    return conn && abuse::is_suspended(conn.db, domain);
+}
+
+inline void serve_gone(int client_fd) {
+    const char* gone = "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n";
+    api::record_raw_response(410, 0);
+    api::send_response(client_fd, gone);
+}
+
 void worker_process(int server_fd, int worker_slot) {
 
     api::metrics_set_worker(worker_slot, getpid());
@@ -550,7 +562,7 @@ void worker_process(int server_fd, int worker_slot) {
                     api::send_response(new_socket, not_found);
                 } else {
                     std::string resolved = api::safe_join(engine_dir + "/output", domain + sub);
-                    serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
+                    if (domain_suspended(domain)) serve_gone(new_socket); else serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
                 }
             } else if (path.find("/admin") == 0) {
                 // "/admin" and "/admin/" both open the panel (the guides use the trailing slash).
@@ -591,7 +603,7 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string resolved = serve_domain.empty()
                     ? std::string("")
                     : api::safe_join(base_dir, serve_domain + path);
-                serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
+                if (domain_suspended(host) || domain_suspended(serve_domain)) serve_gone(new_socket); else serve_static_file(new_socket, resolved, req.header("accept-encoding"), req.header("if-none-match"));
             }
 
             long latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

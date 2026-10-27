@@ -76,3 +76,5 @@ if(EDGE_BUILD_TESTS)
   target_link_libraries(test_jobs_queue PRIVATE SQLite3 OpenSSL::Crypto resolv crypt)
   add_test(NAME test_jobs_queue COMMAND test_jobs_queue)
 endif()
+
+# Abuse module compiles with the edge (no separate test target yet).
