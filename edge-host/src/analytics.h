@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <string>
@@ -40,13 +41,23 @@ inline SaltShared* salt_create() {
 
 inline long long utc_day(long long epoch) { return epoch / 86400; }
 
+// The salt lives for one period, a UTC day by default. ANALYTICS_SALT_PERIOD_SECONDS shortens it for tests.
+inline long long salt_period_seconds() {
+    const char* v = std::getenv("ANALYTICS_SALT_PERIOD_SECONDS");
+    long long n = v ? std::atoll(v) : 86400;
+    return n > 0 ? n : 86400LL;
+}
+
+// How often the master checks whether the period changed: at most once a minute.
+inline long long salt_check_seconds() { return std::min<long long>(60, salt_period_seconds()); }
+
 // Called by the master's rotation thread, and once at start. Only the master writes the salt.
 inline void rotate_salt_if_needed(SaltShared* s) {
     if (!s) return;
-    long long today = utc_day(api::now_epoch());
-    if (s->day == today) return;
+    long long period = api::now_epoch() / salt_period_seconds();
+    if (s->day == period) return;
     RAND_bytes(s->salt, sizeof(s->salt));
-    s->day = today;
+    s->day = period;
 }
 
 // Visitor key for one IP today: SHA-256(salt || ip), truncated. Empty when analytics is not running.

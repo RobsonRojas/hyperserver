@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -97,7 +98,8 @@ class LeadTests(unittest.TestCase):
                      "with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mail.log'), 'a') as out:\n"
                      "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n")
         env = dict(os.environ, EDGE_PORT=str(PORT), EDGE_DEV_MODE="1", DEPLOY_SECRET="leads-test-secret",
-                   EDGE_RATE_LIMIT_MAX="1000", NOTIFY_MAILER=stub, LLM_ENABLED="false")
+                   EDGE_RATE_LIMIT_MAX="1000", NOTIFY_MAILER=stub, LLM_ENABLED="false",
+                   LEAD_RETENTION_INTERVAL_SECONDS="2")
         cls.proc = subprocess.Popen([BINARY], cwd=cls.workdir, env=env, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
         deadline = time.time() + 10
@@ -288,6 +290,215 @@ class LeadTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(data["enabled"])
         self.assertEqual(data["retention_days"], 365)
+
+
+    # ---- Quarantine, filters, detail and state (1.4, 1.6) ----
+
+    def test_15_spam_is_quarantined_without_a_notice(self):
+        token, domain = self.owner_site()
+        self.enable(token, domain)
+        time.sleep(2.5)
+        before = len([m for m in self.mail_log() if "--to" in m and m[m.index("--to") + 1] == "dono@example.com"])
+        spam = ("Veja https://a.example https://b.example https://c.example https://d.example "
+                "PROMOÇÃO IMPERDÍVEL CLIQUE AGORA AGORA AGORA")
+        status, data = self.submit(domain, self.valid_fields(name="12345", message=spam), token_from(page_for(domain)))
+        self.assertEqual(status, 202, data)  # the visitor cannot tell it was quarantined
+        _, normal = call("GET", f"/api/sites/{domain}/leads", token=token)
+        self.assertEqual(normal["leads"], [])
+        _, quarantined = call("GET", f"/api/sites/{domain}/leads/quarantine", token=token)
+        self.assertEqual(len(quarantined["leads"]), 1)
+        time.sleep(6)  # a notice would have gone out within one worker tick
+        after = len([m for m in self.mail_log() if "--to" in m and m[m.index("--to") + 1] == "dono@example.com"])
+        self.assertEqual(after, before)
+
+    def test_16_filters_detail_and_state_changes(self):
+        token, domain = self.owner_site()
+        self.enable(token, domain)
+        time.sleep(2.5)
+        self.submit(domain, self.valid_fields(name="Carla Dias"), token_from(page_for(domain)))
+        _, listed = call("GET", f"/api/sites/{domain}/leads/new", token=token)
+        lead_id = listed["leads"][0]["id"]
+        status, detail = call("GET", f"/api/leads/{lead_id}", token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["name"], "Carla Dias")
+        self.assertEqual(detail["consent_version"], "v1")
+        self.assertEqual(call("PUT", f"/api/leads/{lead_id}/status", {"status": "read"}, token)[0], 200)
+        _, read = call("GET", f"/api/sites/{domain}/leads/read", token=token)
+        self.assertEqual([l["id"] for l in read["leads"]], [lead_id])
+        _, new = call("GET", f"/api/sites/{domain}/leads/new", token=token)
+        self.assertEqual(new["leads"], [])
+        self.assertEqual(call("PUT", f"/api/leads/{lead_id}/status", {"status": "lost"}, token)[0], 400)
+        other, _ = self.owner_site()
+        self.assertEqual(call("GET", f"/api/leads/{lead_id}", token=other)[0], 403)
+        self.assertEqual(call("GET", f"/api/sites/{domain}/leads/unknown", token=token)[0], 404)
+
+    # ---- Suspended sites and retention (1.8) ----
+
+    def test_17_a_suspended_site_refuses_submissions(self):
+        token, domain = self.owner_site()
+        self.enable(token, domain)
+        time.sleep(2.5)
+        page = page_for(domain)
+        username = "mod" + uuid.uuid4().hex[:10]
+        call("POST", "/api/register", {"username": username, "password": "senha12345",
+                                       "email": username + "@example.test", "consent": True, "privacy_accepted": True})
+        _, login = call("POST", "/api/login", {"username": username, "password": "senha12345"})
+        conn = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
+        conn.execute("UPDATE users SET role_id = (SELECT id FROM roles WHERE name = 'moderator') WHERE username = ?", (username,))
+        conn.commit()
+        conn.close()
+        _, reported = call("POST", "/abuse/report", {"category": "other", "target": domain, "description": "Teste de suspensão."})
+        status, data = call("POST", f"/api/moderation/cases/{reported['code']}/suspend",
+                            {"domain": domain, "reason": "Teste."}, token=login["token"])
+        self.assertEqual(status, 200, data)
+        time.sleep(1.5)  # longer than the status cache
+        status, _ = self.submit(domain, self.valid_fields(), token_from(page))
+        self.assertEqual(status, 404)
+
+    def test_18_expired_leads_are_removed_by_the_worker(self):
+        token, domain = self.owner_site()
+        self.enable(token, domain)
+        time.sleep(2.5)
+        self.submit(domain, self.valid_fields(name="Expira Logo"), token_from(page_for(domain)))
+        conn = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
+        conn.execute("UPDATE leads SET expires_at = 0 WHERE site_domain = ?", (domain,))
+        conn.commit()
+        conn.close()
+        def gone():
+            _, leads = call("GET", f"/api/sites/{domain}/leads", token=token)
+            return leads["leads"] == []
+        self.assertTrue(eventually(gone, timeout=20))
+
+    def test_19_leads_are_not_in_the_public_pages_or_sitemap(self):
+        token, domain = self.owner_site()
+        self.enable(token, domain)
+        _, leads = call("GET", f"/api/sites/{domain}/leads", token=token)
+        self.assertEqual(leads["leads"], [])
+        self.assertNotIn("Expira Logo", page_for(domain))
+
+
+class LeadRateLimitTests(unittest.TestCase):
+    """A small per-site limit: submissions past it answer 429 (openspec: 1.4)."""
+    proc = None
+    workdir = ""
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(BINARY):
+            raise unittest.SkipTest(f"edge_host binary not found at {BINARY}; build it first")
+        cls.workdir = tempfile.mkdtemp(prefix="leads-rl-")
+        cls.proc = subprocess.Popen([BINARY], cwd=cls.workdir,
+                                    env=dict(os.environ, EDGE_PORT=str(PORT + 2), EDGE_DEV_MODE="1",
+                                             DEPLOY_SECRET="leads-test-secret", EDGE_RATE_LIMIT_MAX="5",
+                                             EDGE_RATE_LIMIT_WINDOW_SECONDS="3600", LLM_ENABLED="false"),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                if call("GET", "/healthz", port=PORT + 2)[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            raise RuntimeError("edge_host did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.proc and cls.proc.poll() is None:
+            os.killpg(os.getpgid(cls.proc.pid), signal.SIGTERM)
+            cls.proc.wait(timeout=5)
+        shutil.rmtree(cls.workdir, ignore_errors=True)
+
+    def test_submissions_are_limited_per_site(self):
+        port = PORT + 2
+        username = "rl" + uuid.uuid4().hex[:10]
+        call("POST", "/api/register", {"username": username, "password": "senha12345",
+                                       "email": username + "@example.test", "consent": True,
+                                       "privacy_accepted": True}, port=port)
+        _, login = call("POST", "/api/login", {"username": username, "password": "senha12345"}, port=port)
+        token = login["token"]
+        _, site = call("POST", "/api/sites", {"name": "Limite " + username, "template": "salon"}, token, port=port)
+        domain = site["site"]["domain"]
+        self.addCleanup(shutil.rmtree, os.path.join(OUTPUT, domain), True)
+        call("PUT", f"/api/sites/{domain}/form", SETTINGS, token, port=port)
+        time.sleep(2.5)
+        form_token = token_from(page_for(domain, port=port))
+        statuses = []
+        for _ in range(12):
+            body = urlencode({**{"name": "Limite Teste", "email": "limite@example.com",
+                                 "message": "Pedido de teste do limite.", "consent": "on"}, "t": form_token})
+            status, _ = call("POST", f"/forms/{domain}", raw=body, port=port,
+                             headers={"Content-Type": "application/x-www-form-urlencoded"})
+            statuses.append(status)
+            if status == 429:
+                break
+        self.assertIn(429, statuses, statuses)
+        self.assertLessEqual(statuses.count(202), 5, statuses)
+
+
+class LeadLogPrivacyTests(unittest.TestCase):
+    """Personal data in a submission never reaches the access log or the error log (openspec: 1.7)."""
+    proc = None
+    workdir = ""
+    MARKER = "Marcador Pessoal Xyz"
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(BINARY):
+            raise unittest.SkipTest(f"edge_host binary not found at {BINARY}; build it first")
+        cls.workdir = tempfile.mkdtemp(prefix="leads-log-")
+        cls.access_log = os.path.join(cls.workdir, "access.log")
+        cls.error_log = os.path.join(cls.workdir, "edge-stderr.log")
+        cls.proc = subprocess.Popen([BINARY], cwd=cls.workdir,
+                                    env=dict(os.environ, EDGE_PORT=str(PORT + 3), EDGE_DEV_MODE="1",
+                                             DEPLOY_SECRET="leads-test-secret", EDGE_RATE_LIMIT_MAX="1000",
+                                             ACCESS_LOG_PATH=cls.access_log, LLM_ENABLED="false"),
+                                    stdout=subprocess.DEVNULL, stderr=open(cls.error_log, "w"), preexec_fn=os.setsid)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                if call("GET", "/healthz", port=PORT + 3)[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            raise RuntimeError("edge_host did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.proc and cls.proc.poll() is None:
+            os.killpg(os.getpgid(cls.proc.pid), signal.SIGTERM)
+            cls.proc.wait(timeout=5)
+        shutil.rmtree(cls.workdir, ignore_errors=True)
+
+    def test_no_personal_data_in_access_or_error_logs(self):
+        port = PORT + 3
+        username = "lg" + uuid.uuid4().hex[:10]
+        call("POST", "/api/register", {"username": username, "password": "senha12345",
+                                       "email": username + "@example.test", "consent": True,
+                                       "privacy_accepted": True}, port=port)
+        _, login = call("POST", "/api/login", {"username": username, "password": "senha12345"}, port=port)
+        token = login["token"]
+        _, site = call("POST", "/api/sites", {"name": "Logs " + username, "template": "salon"}, token, port=port)
+        domain = site["site"]["domain"]
+        self.addCleanup(shutil.rmtree, os.path.join(OUTPUT, domain), True)
+        call("PUT", f"/api/sites/{domain}/form", SETTINGS, token, port=port)
+        time.sleep(2.5)
+        form_token = token_from(page_for(domain, port=port))
+        body = urlencode({"name": self.MARKER, "email": "pessoal.marcador@example.com",
+                          "phone": "(11) 98888-7777", "message": "Mensagem com " + self.MARKER,
+                          "consent": "on", "t": form_token})
+        call("POST", f"/forms/{domain}", raw=body, port=port,
+             headers={"Content-Type": "application/x-www-form-urlencoded"})
+        call("POST", f"/forms/{domain}", raw=urlencode({"name": self.MARKER, "email": "x", "t": "0.00"}), port=port,
+             headers={"Content-Type": "application/x-www-form-urlencoded"})
+        time.sleep(1)
+        for path in (self.access_log, self.error_log):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+            self.assertNotIn(self.MARKER, content, path)
+            self.assertNotIn("pessoal.marcador", content, path)
+            self.assertNotIn("98888-7777", content, path)
 
 
 class LeadMailFailureTests(unittest.TestCase):

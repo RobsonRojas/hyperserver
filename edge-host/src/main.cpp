@@ -811,7 +811,7 @@ int main() {
     // Rotates the analytics salt when the UTC day changes. Only writes shared memory; never forks.
     std::thread([]() {
         while (true) {
-            std::this_thread::sleep_for(std::chrono::seconds(60));
+            std::this_thread::sleep_for(std::chrono::seconds(analytics::salt_check_seconds()));
             analytics::rotate_salt_if_needed(analytics::g_salt);
         }
     }).detach();

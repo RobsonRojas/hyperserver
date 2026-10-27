@@ -130,7 +130,22 @@
                 <tbody id="pages-body"></tbody>
             </table>
         </div>
+        <div class="grid2">
+            <div style="overflow-x:auto">
+                <table aria-label="Origem das visitas">
+                    <thead><tr><th>Origem</th><th>Visualizações</th></tr></thead>
+                    <tbody id="referrers-body"></tbody>
+                </table>
+            </div>
+            <div style="overflow-x:auto">
+                <table aria-label="Dispositivos">
+                    <thead><tr><th>Dispositivo</th><th>Visualizações</th></tr></thead>
+                    <tbody id="devices-body"></tbody>
+                </table>
+            </div>
+        </div>
         <p class="muted">Sem cookies e sem IP guardado. Visitantes são contados por dia.</p>
+        <div><button class="secondary" id="analytics-export">Exportar CSV</button></div>
     </section>
 </main>
 <script src="/admin/site-settings.js"></script>

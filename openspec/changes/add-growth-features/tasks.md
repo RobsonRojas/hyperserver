@@ -5,11 +5,11 @@
 - [x] 1.1 Migrações: `form_config`, `leads` (consentimento, origem, status, retenção), `email_outbox` e índice por site/data
 - [x] 1.2 Renderizar formulário acessível quando habilitado, com labels, consentimento, honeypot e token de tempo assinado
 - [x] 1.3 Implementar `POST /forms/<host>` com resolução de site, validação server-side, limite de corpo/content-type e erros por campo
-- [ ] 1.4 Aplicar rate limit global por IP+site e por site, tempo mínimo de preenchimento e quarentena de spam
+- [x] 1.4 Aplicar rate limit global por IP+site e por site, tempo mínimo de preenchimento e quarentena de spam
 - [x] 1.5 Gravar lead + outbox de notificação na mesma transação e implementar worker com retry/backoff
-- [ ] 1.6 Implementar lista, filtro, detalhe, exclusão e exportação CSV de leads com escopo de dono
-- [ ] 1.7 Implementar expurgo por retenção e garantir ausência de PII em access/error logs
-- [ ] 1.8 Testes: submissão válida, erros por campo, honeypot, rate limit, site suspenso, falha de e-mail sem perder lead e retenção
+- [x] 1.6 Implementar lista, filtro, detalhe, exclusão e exportação CSV de leads com escopo de dono
+- [x] 1.7 Implementar expurgo por retenção e garantir ausência de PII em access/error logs
+- [x] 1.8 Testes: submissão válida, erros por campo, honeypot, rate limit, site suspenso, falha de e-mail sem perder lead e retenção
 
 ## 2. Analytics
 
@@ -17,8 +17,8 @@
 - [x] 2.2 Implementar hash de IP com salt diário em memória compartilhada e rotação/descarte do salt
 - [x] 2.3 Implementar agregador diário com filtro de bots, deduplicação e expurgo de eventos brutos em 48 h
 - [x] 2.4 Criar tabela `analytics_daily` e consultas por site/período com paginação
-- [ ] 2.5 Implementar relatório no dashboard (visitas, top páginas, referrers, dispositivos) e exportação
-- [ ] 2.6 Testes: contagem sem cookies, salt muda entre dias, bots excluídos, nenhum perfil individual e escopo por site
+- [x] 2.5 Implementar relatório no dashboard (visitas, top páginas, referrers, dispositivos) e exportação
+- [x] 2.6 Testes: contagem sem cookies, salt muda entre dias, bots excluídos, nenhum perfil individual e escopo por site
 
 ## 3. SEO técnico
 
@@ -26,7 +26,7 @@
 - [x] 3.2 Gerar `robots.txt` padrão (allow público, disallow admin, referência ao sitemap) preservando customização do dono
 - [x] 3.3 Adicionar canonical, meta description, Open Graph, Twitter Cards e JSON-LD por template
 - [x] 3.4 Implementar token de verificação do Search Console (meta/arquivo) e status no painel
-- [ ] 3.5 Disparar re-render quando um domínio for verificado/revogado para atualizar canonical e sitemap
+- [x] 3.5 Disparar re-render quando um domínio for verificado/revogado para atualizar canonical e sitemap
 - [x] 3.6 Testes: sitemap sem URLs quebradas, remoção de item sai do sitemap, robots preservado, metadata válida e verificação servida
 
 ## 4. Configuração, privacidade e validação
@@ -79,13 +79,18 @@ Correções encontradas no grupo: requisições a diretório (ex.: /site/<domain
 - 4.3: chaves `LEAD_FORMS_ENABLED`, `ANALYTICS_ENABLED` e `SEO_GENERATION_ENABLED` (edge e motor, mesmas regras de valor). Rollback em `ops/GROWTH.md`.
 - 4.4: validação ponta a ponta: formulário → lead → aviso ao dono → exportação (`tests/test_leads.py`); visita → relatório (`tests/test_analytics.py`); flags desligadas (`tests/test_growth_settings.py`). Suíte afetada: 165 testes do edge e 94 do motor, todos passando.
 
-## Pendências da mudança (ainda abertas)
+## Fechamento
 
-- 3.5: re-render disparado pela verificação ou revogação de domínio (não feito).
-- 1.4: pontuação mínima de spam (não feita).
-- 1.6: filtro por status e tela de detalhe de lead (não feitos).
-- 1.8: testes de rate limit, site suspenso e expurgo de leads (não feitos).
-- 2.5: relatório de analytics com referrers e dispositivos na tela (hoje a tela mostra visitas e páginas; referrers e dispositivos só pela API).
-- 2.6: teste de troca de salt entre dias e de expurgo de 48 horas (dependem de relógio).
-- 1.7: verificação automatizada de que não há dados pessoais nos logs de acesso e de erro.
+Todas as tarefas do change estão marcadas. Detalhes do que foi feito em cada grupo estão nas notas acima.
 
+- 1.4: pontuação de spam; mensagem suspeita fica em quarentena, sem aviso ao dono (`tests/test_leads.py`).
+- 1.6: filtros por estado, detalhe do lead e troca de estado (`GET /api/sites/<domain>/leads/<estado>`, `GET /api/leads/<id>`, `PUT /api/leads/<id>/status`).
+- 1.7: teste que procura dados pessoais no log de acesso e no log de erro do edge (`LeadLogPrivacyTests`).
+- 1.8: testes de limite de taxa por site, site suspenso, expurgo de lead vencido, quarentena e troca de estado.
+- 2.5: tela com visitas, páginas, origens e dispositivos, e exportação CSV (`GET /api/sites/<domain>/analytics.csv`).
+- 2.6: troca de salt entre períodos (dois visitantes para o mesmo IP) e agregação com expurgo dos eventos com mais de 48 horas (`AnalyticsRotationTests`).
+- 3.5: domínio verificado vira canonical do site, revogado limpa o canonical, e a re-renderização passa pela fila `site_refresh` processada no runner (`tests/test_domain_refresh.py`). Um canonical escolhido pelo dono não é sobrescrito.
+
+Pontos conhecidos:
+- Um 401 isolado no login de um teste apareceu enquanto um edge antigo ainda ocupava a porta do teste; depois de encerrar esse processo, não se repetiu. Não investiguei além disso.
+- Intervalos de retenção, agregação e rotação de salt são configuráveis por variável de ambiente (`LEAD_RETENTION_INTERVAL_SECONDS`, `ANALYTICS_ROLLUP_SECONDS`, `ANALYTICS_SALT_PERIOD_SECONDS`) para os testes; os padrões são os de produção.

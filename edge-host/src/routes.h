@@ -23,6 +23,7 @@
 #include <openssl/crypto.h>
 #include <openssl/hmac.h>
 #include <algorithm>
+#include <filesystem>
 #include <cstring>
 #include <map>
 #include "jobs.h"
@@ -664,6 +665,30 @@ void record_domain_audit(Storage& db, const std::string& domain, const std::stri
     db.insert(DomainAudit{-1, domain, action, actor_user_id, reason, api::now_string()});
 }
 
+// Queues a re-render of the site that owns this custom domain (openspec: add-growth-features, 3.5). The
+// runner processes the queue; nothing here forks, so the master can call it from its re-check thread.
+template <class Storage>
+void queue_site_refresh(Storage& db, const CustomDomain& d, const std::string& action) {
+    std::string site_domain;
+    try {
+        site_domain = db.template get<UserSite>(d.site_id).domain;
+    } catch (...) {
+        return;  // the site is gone; nothing to refresh
+    }
+    jobs::Db queue;
+    if (!queue) return;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "INSERT INTO site_refresh (site_domain, custom_domain, action, created_at) VALUES (?,?,?,?)", -1, &st, nullptr);
+    std::string now = api::now_string();
+    sqlite3_bind_text(st, 1, site_domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, d.domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, action.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+}
+
 // Runs one TXT check and applies the outcome to the binding. A verified domain
 // whose record disappears becomes failed (lost ownership). A pending domain stays
 // pending until the record appears. A DNS failure keeps the previous state.
@@ -671,6 +696,7 @@ void record_domain_audit(Storage& db, const std::string& domain, const std::stri
 template <class Storage>
 std::string apply_dns_check(Storage& db, CustomDomain& d) {
     d.last_checked_at = api::now_string();
+    const std::string before = d.verification_status;
     domain_verify::Check result = domain_verify::check_token(d.domain, d.verification_token);
     std::string outcome;
     switch (result) {
@@ -695,6 +721,10 @@ std::string apply_dns_check(Storage& db, CustomDomain& d) {
             break;
     }
     db.update(d);
+    if (before != d.verification_status) {
+        if (d.verification_status == domain_verify::kStatusVerified) queue_site_refresh(db, d, "verified");
+        else if (before == domain_verify::kStatusVerified) queue_site_refresh(db, d, "revoked");
+    }
     return outcome;
 }
 
@@ -752,6 +782,7 @@ void handle_domain_override(Storage& db, int sock, const User& user, const std::
         return;
     }
     CustomDomain d = bindings.front();
+    const std::string before = d.verification_status;
     d.verification_method = "admin";
     if (action == "verify") {
         d.verification_status = domain_verify::kStatusVerified;
@@ -762,6 +793,10 @@ void handle_domain_override(Storage& db, int sock, const User& user, const std::
         record_domain_audit(db, domain, "revoke", user.id, reason);
     }
     db.update(d);
+    if (before != d.verification_status) {
+        if (d.verification_status == domain_verify::kStatusVerified) queue_site_refresh(db, d, "verified");
+        else if (before == domain_verify::kStatusVerified) queue_site_refresh(db, d, "revoked");
+    }
     std::string site_domain;
     try {
         site_domain = db.template get<UserSite>(d.site_id).domain;
@@ -2620,6 +2655,37 @@ inline std::string trimmed(const std::map<std::string, std::string>& fields, con
     return it->second.substr(start, end - start + 1);
 }
 
+// Spam score (openspec: add-growth-features, 1.4). Links, a name without letters and shouting are the
+// usual signs. A score of kSpamThreshold or more quarantines the lead: it is stored for the owner to look at,
+// but no notice is sent. The visitor is answered the same way either way.
+constexpr int kSpamThreshold = 3;
+
+inline int spam_score(const std::string& name, const std::string& message) {
+    int score = 0;
+    size_t links = 0;
+    for (const char* marker : {"http://", "https://", "www."}) {
+        size_t pos = 0;
+        while ((pos = message.find(marker, pos)) != std::string::npos) { ++links; pos += std::strlen(marker); }
+    }
+    if (links >= 4) score += 3;
+    else if (links >= 2) score += 2;
+    bool name_has_letter = false;
+    for (char c : name) if (std::isalpha(static_cast<unsigned char>(c))) { name_has_letter = true; break; }
+    if (!name.empty() && !name_has_letter) score += 2;
+    int run = 1, longest = 1;
+    for (size_t i = 1; i < message.size(); ++i) {
+        run = message[i] == message[i - 1] ? run + 1 : 1;
+        longest = std::max(longest, run);
+    }
+    if (longest >= 8) score += 1;
+    size_t letters = 0, upper = 0;
+    for (char c : message) {
+        if (std::isalpha(static_cast<unsigned char>(c))) { ++letters; if (std::isupper(static_cast<unsigned char>(c))) ++upper; }
+    }
+    if (letters >= 20 && upper * 10 >= letters * 9) score += 1;
+    return score;
+}
+
 // POST /forms/{host} — the public submission. Accepts the lead and its owner notice in one transaction.
 inline void handle_form_submit(int sock, const std::string& raw_domain, const std::string& body,
                                const std::string& content_type, const std::string& client_ip) {
@@ -2691,11 +2757,12 @@ inline void handle_form_submit(int sock, const std::string& raw_domain, const st
 
     long long now = api::now_epoch();
     std::string timestamp = api::now_string();
+    bool quarantined = spam_score(name, message) >= kSpamThreshold;
     sqlite3_stmt* st = nullptr;
     jobs::exec(queue.db, "BEGIN IMMEDIATE");
     sqlite3_prepare_v2(queue.db,
         "INSERT INTO leads (site_domain, name, email, phone, message, consent_text, consent_version, source_page, status, created_at, expires_at)"
-        " VALUES (?,?,?,?,?,?,?,'/','new',?,?)", -1, &st, nullptr);
+        " VALUES (?,?,?,?,?,?,?,'/',?,?,?)", -1, &st, nullptr);
     sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 3, email.c_str(), -1, SQLITE_TRANSIENT);
@@ -2703,13 +2770,20 @@ inline void handle_form_submit(int sock, const std::string& raw_domain, const st
     sqlite3_bind_text(st, 5, message.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 6, settings.consent_text.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 7, settings.consent_version.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 8, timestamp.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 9, now + static_cast<long long>(settings.retention_days) * 86400);
+    std::string state = quarantined ? "quarantine" : "new";
+    sqlite3_bind_text(st, 8, state.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 9, timestamp.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 10, now + static_cast<long long>(settings.retention_days) * 86400);
     sqlite3_step(st);
     long long lead_id = sqlite3_last_insert_rowid(queue.db);
     sqlite3_finalize(st);
 
-    // The notice carries no lead data: it says a lead arrived and where to read it.
+    // The notice carries no lead data: it says a lead arrived and where to read it. Quarantined leads get none.
+    if (quarantined) {
+        jobs::exec(queue.db, "COMMIT");
+        api::send_json(sock, "202 Accepted", json{{"status", "received"}});
+        return;
+    }
     sqlite3_prepare_v2(queue.db,
         "INSERT INTO email_outbox (lead_id, recipient, subject, body, status, attempts, next_attempt_at, created_at)"
         " VALUES (?,?,?,?,'pending',0,?,?)", -1, &st, nullptr);
@@ -2792,17 +2866,26 @@ void handle_form_put(Storage& db, int sock, const User& user, const std::string&
 }
 
 // GET /api/sites/{domain}/leads — the owner's leads, newest first.
+// Lead states the owner can filter by. "all" leaves out quarantined leads; "quarantine" shows only those.
+inline bool lead_filter_ok(const std::string& f) {
+    return f == "all" || f == "new" || f == "read" || f == "archived" || f == "quarantine";
+}
+
 template <class Storage>
-void handle_leads_list(Storage& db, int sock, const User& user, const std::string& domain) {
+void handle_leads_list(Storage& db, int sock, const User& user, const std::string& domain,
+                       const std::string& filter = "all") {
     if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    if (!lead_filter_ok(filter)) { api::error(sock, 404, "unknown lead state"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "leads are not available"); return; }
     json leads = json::array();
     sqlite3_stmt* st = nullptr;
+    std::string where = filter == "all" ? "status <> 'quarantine'" : "status = ?";
     sqlite3_prepare_v2(queue.db,
-        "SELECT id, name, email, phone, message, consent_version, status, created_at FROM leads"
-        " WHERE site_domain = ? ORDER BY id DESC LIMIT 500", -1, &st, nullptr);
+        ("SELECT id, name, email, phone, message, consent_version, status, created_at FROM leads"
+         " WHERE site_domain = ? AND " + where + " ORDER BY id DESC LIMIT 500").c_str(), -1, &st, nullptr);
     sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    if (filter != "all") sqlite3_bind_text(st, 2, filter.c_str(), -1, SQLITE_TRANSIENT);
     auto text = [&](int c) {
         const unsigned char* t = sqlite3_column_text(st, c);
         return std::string(t ? reinterpret_cast<const char*>(t) : "");
@@ -2950,6 +3033,56 @@ inline long long run_lead_retention(sqlite3* db) {
     return removed;
 }
 
+// Processes queued re-renders. Sets the canonical to the verified custom domain when the owner has none, and
+// clears it again when that domain is revoked. The engine publishes the site, which refreshes the sitemap too.
+inline void run_site_refresh_once(sqlite3* db) {
+    std::string engine = api::engine_dir();
+    if (engine.empty()) return;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db,
+        "SELECT id, site_domain, custom_domain, action, attempts FROM site_refresh"
+        " WHERE status = 'pending' AND attempts < 5 ORDER BY id LIMIT 10", -1, &st, nullptr);
+    struct Item { long long id; std::string site, custom, action; long long attempts; };
+    std::vector<Item> items;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        items.push_back(Item{sqlite3_column_int64(st, 0),
+                             reinterpret_cast<const char*>(sqlite3_column_text(st, 1)),
+                             reinterpret_cast<const char*>(sqlite3_column_text(st, 2)),
+                             reinterpret_cast<const char*>(sqlite3_column_text(st, 3)),
+                             sqlite3_column_int64(st, 4)});
+    }
+    sqlite3_finalize(st);
+    for (const auto& item : items) {
+        bool ok = false;
+        std::string dir = engine + "/output/" + item.site;
+        if (api::valid_domain(item.site) && api::valid_domain(item.custom) && std::filesystem::is_directory(dir)) {
+            int rc = -1;
+            std::string out = api::run_process({"python3", engine + "/site_render.py", "settings-get", "--site-dir", dir}, 30, rc);
+            json settings;
+            try { settings = json::parse(out); } catch (...) { rc = -1; }
+            if (rc == 0 && settings.is_object()) {
+                json seo = settings.value("seo", json::object());
+                std::string canonical = seo.value("canonical", "");
+                std::string own = "https://" + item.custom;
+                if (item.action == "verified" && canonical.empty()) canonical = own;
+                if (item.action == "revoked" && canonical == own) canonical = "";
+                json payload{{"verification", seo.value("verification", "")}, {"canonical", canonical},
+                             {"robots", seo.value("robots", "")}};
+                out = api::run_process({"python3", engine + "/site_render.py", "seo-set", "--site-dir", dir}, 60, rc,
+                                       256 * 1024, payload.dump());
+                ok = rc == 0;
+            }
+        }
+        sqlite3_stmt* up = nullptr;
+        std::string status = ok ? "done" : (item.attempts + 1 >= 5 ? "failed" : "pending");
+        sqlite3_prepare_v2(db, "UPDATE site_refresh SET status = ?, attempts = attempts + 1 WHERE id = ?", -1, &up, nullptr);
+        sqlite3_bind_text(up, 1, status.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(up, 2, item.id);
+        sqlite3_step(up);
+        sqlite3_finalize(up);
+    }
+}
+
 // Called by an idle runner (jobs::runner_loop). Sends due lead notices every few seconds and runs lead
 // retention hourly. Runs in a runner, not in the master, so its child processes are never reaped by the
 // master's waitpid loop.
@@ -2958,16 +3091,27 @@ inline void lead_worker_tick(sqlite3* db) {
     static long long last_retention = 0;
     long long now = api::now_epoch();
     try {
+        run_site_refresh_once(db);
         if (now - last_outbox >= 5) {
             last_outbox = now;
             run_outbox_once(db);
         }
         static long long last_rollup = 0;
-        if (now - last_rollup >= 300) {
+        static const long long rollup_every = [] {  // every five minutes; ANALYTICS_ROLLUP_SECONDS for tests
+            const char* v = std::getenv("ANALYTICS_ROLLUP_SECONDS");
+            long long n = v ? std::atoll(v) : 300;
+            return n > 0 ? n : 300LL;
+        }();
+        if (now - last_rollup >= rollup_every) {
             last_rollup = now;
             analytics::rollup_once(db);
         }
-        if (now - last_retention >= 3600) {
+        static const long long retention_every = [] {
+            const char* v = std::getenv("LEAD_RETENTION_INTERVAL_SECONDS");
+            long long n = v ? std::atoll(v) : 3600;
+            return n > 0 ? n : 3600LL;
+        }();
+        if (now - last_retention >= retention_every) {
             last_retention = now;
             long long removed = run_lead_retention(db);
             if (removed > 0) std::cout << "lead retention: " << removed << " lead(s) removed" << std::endl;
@@ -3074,6 +3218,97 @@ void handle_seo_put(Storage& db, int sock, const User& user, const std::string& 
     jobs::Db queue;
     if (queue) abuse::append_audit(queue.db, user.id, "seo_settings", domain, "updated");
     api::ok_json(sock, json{{"seo", result["seo"]}});
+}
+
+// GET /api/leads/{id} — one lead, owner only.
+template <class Storage>
+void handle_lead_detail(Storage& db, int sock, const User& user, const std::string& raw_id) {
+    long long id = 0;
+    try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "lead not found"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "leads are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT site_domain, name, email, phone, message, consent_text, consent_version, source_page, status, created_at, expires_at"
+        " FROM leads WHERE id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "lead not found"); return; }
+    auto text = [&](int c) {
+        const unsigned char* t = sqlite3_column_text(st, c);
+        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+    };
+    std::string domain = text(0);
+    if (!owns_site(db, user, domain)) { sqlite3_finalize(st); api::error(sock, 403, "you do not own this site"); return; }
+    json lead{{"id", id}, {"site_domain", domain}, {"name", text(1)}, {"email", text(2)}, {"phone", text(3)},
+              {"message", text(4)}, {"consent_text", text(5)}, {"consent_version", text(6)},
+              {"source_page", text(7)}, {"status", text(8)}, {"created_at", text(9)},
+              {"expires_at", sqlite3_column_int64(st, 10)}};
+    sqlite3_finalize(st);
+    api::ok_json(sock, lead);
+}
+
+// PUT /api/leads/{id}/status — body {"status": "new" | "read" | "archived"}. Quarantined leads are released
+// to "new" by the owner when they are not spam after all.
+template <class Storage>
+void handle_lead_status(Storage& db, int sock, const User& user, const std::string& raw_id, const json& payload) {
+    long long id = 0;
+    try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "lead not found"); return; }
+    std::string next = payload.is_object() ? payload.value("status", "") : "";
+    if (next != "new" && next != "read" && next != "archived") {
+        api::error(sock, 400, "status must be new, read or archived");
+        return;
+    }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "leads are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT site_domain FROM leads WHERE id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "lead not found"); return; }
+    std::string domain = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    sqlite3_finalize(st);
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    sqlite3_prepare_v2(queue.db, "UPDATE leads SET status = ? WHERE id = ?", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, next.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, id);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"id", id}, {"status", next}});
+}
+
+// GET /api/sites/{domain}/analytics.csv — the last 30 days as rows: day, page, referrer class, device class,
+// views and visitors. Completed days come from the rollup, today from the raw events.
+template <class Storage>
+void handle_analytics_export(Storage& db, int sock, const User& user, const std::string& domain) {
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "analytics are not available"); return; }
+    long long today = analytics::utc_day(api::now_epoch());
+    std::string csv = "day,path,referrer,device,views,visitors\n";
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT day, path, referrer_class, device_class, views, visitors FROM analytics_daily"
+        " WHERE site_domain = ? AND day >= ? AND day < ?"
+        " UNION ALL"
+        " SELECT day, path, referrer_class, device_class, COUNT(*), COUNT(DISTINCT visitor_hash) FROM analytics_events"
+        " WHERE site_domain = ? AND day >= ? AND day = ? GROUP BY day, path, referrer_class, device_class"
+        " ORDER BY 1, 2, 3, 4", -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, today - 29);
+    sqlite3_bind_int64(st, 3, today);
+    sqlite3_bind_text(st, 4, domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 5, today - 29);
+    sqlite3_bind_int64(st, 6, today);
+    auto text = [&](int c) {
+        const unsigned char* t = sqlite3_column_text(st, c);
+        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+    };
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        csv += std::to_string(sqlite3_column_int64(st, 0)) + "," + csv_cell(text(1)) + "," + csv_cell(text(2)) + "," +
+               csv_cell(text(3)) + "," + std::to_string(sqlite3_column_int64(st, 4)) + "," +
+               std::to_string(sqlite3_column_int64(st, 5)) + "\n";
+    }
+    sqlite3_finalize(st);
+    api::send_raw(sock, "200 OK", csv, "text/csv; charset=utf-8");
 }
 
 template <class Storage>
@@ -3194,6 +3429,11 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         else handle_seo_put(db, sock, user, domain, payload);
         return true;
     }
+    if (path.rfind("/api/sites/", 0) == 0 && method == "GET" && path.size() > 25 &&
+        path.compare(path.size() - 14, 14, "/analytics.csv") == 0) {
+        handle_analytics_export(db, sock, user, path.substr(11, path.size() - 11 - 14));
+        return true;
+    }
     if (path.rfind("/api/sites/", 0) == 0 && method == "GET" && path.size() > 21 &&
         path.compare(path.size() - 10, 10, "/analytics") == 0) {
         handle_analytics_report(db, sock, user, path.substr(11, path.size() - 11 - 10));
@@ -3216,6 +3456,24 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         path.compare(path.size() - 6, 6, "/leads") == 0) {
         handle_leads_list(db, sock, user, path.substr(11, path.size() - 11 - 6));
         return true;
+    }
+    if (path.rfind("/api/leads/", 0) == 0 && method == "GET" && path.find('/', 11) == std::string::npos) {
+        handle_lead_detail(db, sock, user, path.substr(11));
+        return true;
+    }
+    if (path.rfind("/api/leads/", 0) == 0 && method == "PUT" && path.size() > 18 &&
+        path.compare(path.size() - 7, 7, "/status") == 0) {
+        handle_lead_status(db, sock, user, path.substr(11, path.size() - 11 - 7), payload);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && method == "GET" && path.find("/leads/") != std::string::npos) {
+        size_t cut = path.find("/leads/");
+        std::string domain = path.substr(11, cut - 11);
+        std::string filter = path.substr(cut + 7);
+        if (filter.find('/') == std::string::npos && !domain.empty()) {
+            handle_leads_list(db, sock, user, domain, filter);
+            return true;
+        }
     }
     if (path.rfind("/api/leads/", 0) == 0 && method == "DELETE") {
         handle_lead_delete(db, sock, user, path.substr(11));
