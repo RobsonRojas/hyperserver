@@ -8,7 +8,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function api(path, body, token, method = "POST") {
   const headers = { "Content-Type": "application/json" };
   if (token) headers.Authorization = "Bearer " + token;
-  const res = await fetch(EDGE + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  // The edge closes idle keep-alive connections, and node may reuse one that just closed (ECONNRESET): retry once.
+  let res;
+  try { res = await fetch(EDGE + path, { method, headers, body: body ? JSON.stringify(body) : undefined }); }
+  catch (e) { res = await fetch(EDGE + path, { method, headers, body: body ? JSON.stringify(body) : undefined }); }
   const text = await res.text();
   let data = null;
   try { data = JSON.parse(text); } catch (e) { data = text; }

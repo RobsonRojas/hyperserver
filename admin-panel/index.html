@@ -21,8 +21,8 @@
                 <input v-model="loginForm.login" class="shadow border rounded w-full py-2 px-3" type="text" required>
             </div>
             <div class="mb-6">
-                <label class="block text-gray-700 font-bold mb-2">Senha</label>
-                <input v-model="loginForm.password" class="shadow border rounded w-full py-2 px-3" type="password" required>
+                <label for="login-password" class="block text-gray-700 font-bold mb-2">Senha</label>
+                <password-field id="login-password" v-model="loginForm.password" autocomplete="current-password"></password-field>
             </div>
             <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Entrar</button>
             <div class="flex justify-between mt-4 text-sm">
@@ -45,8 +45,8 @@
                 <input v-model="registerForm.email" class="shadow border rounded w-full py-2 px-3" type="email" required>
             </div>
             <div class="mb-3">
-                <label class="block text-gray-700 font-bold mb-1">Senha (mínimo 8 caracteres)</label>
-                <input v-model="registerForm.password" class="shadow border rounded w-full py-2 px-3" type="password" required>
+                <label for="register-password" class="block text-gray-700 font-bold mb-1">Senha (mínimo 8 caracteres)</label>
+                <password-field id="register-password" v-model="registerForm.password" autocomplete="new-password"></password-field>
             </div>
             <label class="flex items-start gap-2 text-sm text-gray-700 mb-5">
                 <input v-model="registerForm.consent" type="checkbox" class="mt-1" required>
@@ -82,8 +82,8 @@
         <div class="py-4 px-6 bg-blue-600 text-white text-lg font-bold text-center">Definir nova senha</div>
         <form @submit.prevent="resetPassword" class="p-6">
             <div class="mb-4">
-                <label class="block text-gray-700 font-bold mb-2">Nova senha</label>
-                <input v-model="resetForm.password" class="shadow border rounded w-full py-2 px-3" type="password" required>
+                <label for="reset-password" class="block text-gray-700 font-bold mb-2">Nova senha</label>
+                <password-field id="reset-password" v-model="resetForm.password" autocomplete="new-password"></password-field>
             </div>
             <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Salvar</button>
             <p class="text-sm mt-4 text-center"><a href="#/login" class="text-blue-600 hover:underline">Voltar ao login</a></p>
@@ -148,12 +148,12 @@
                 <h2 class="text-2xl font-bold mb-4">Alterar senha</h2>
                 <form @submit.prevent="changePassword">
                     <div class="mb-3">
-                        <label class="block text-gray-700 font-bold mb-1">Senha atual</label>
-                        <input v-model="passwordForm.current" class="shadow border rounded w-full py-2 px-3" type="password" required>
+                        <label for="change-current-password" class="block text-gray-700 font-bold mb-1">Senha atual</label>
+                        <password-field id="change-current-password" v-model="passwordForm.current" autocomplete="current-password"></password-field>
                     </div>
                     <div class="mb-4">
-                        <label class="block text-gray-700 font-bold mb-1">Nova senha</label>
-                        <input v-model="passwordForm.next" class="shadow border rounded w-full py-2 px-3" type="password" required>
+                        <label for="change-new-password" class="block text-gray-700 font-bold mb-1">Nova senha</label>
+                        <password-field id="change-new-password" v-model="passwordForm.next" autocomplete="new-password"></password-field>
                     </div>
                     <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded" type="submit">Alterar</button>
                 </form>
@@ -451,7 +451,7 @@
 <script>
 const { createApp, ref, reactive, onMounted, computed, watch } = Vue
 
-createApp({
+const app = createApp({
     setup() {
         const view = ref('login')
         const token = ref(localStorage.getItem('token') || '')
@@ -1027,7 +1027,34 @@ createApp({
             importForm, importPreview, importBusy, importError, previewImport, remapImport, confirmImport, cancelImport,
         }
     }
-}).mount('#app')
+})
+
+// Password input with a show/hide button (openspec: add-show-password-toggle). Hidden by default; goes back to
+// hidden when the form is submitted, when the value is cleared, and when the screen is left (the component is
+// unmounted with its view). The button never submits the form and does not touch the value.
+app.component('password-field', {
+    props: { modelValue: { type: String, default: '' }, id: { type: String, required: true },
+             autocomplete: { type: String, default: 'current-password' } },
+    emits: ['update:modelValue'],
+    data() { return { shown: false } },
+    watch: { modelValue(v) { if (!v) this.shown = false } },
+    mounted() {
+        const form = this.$el.closest('form')
+        this._form = form
+        this._hide = () => { this.shown = false }
+        if (form) form.addEventListener('submit', this._hide)
+    },
+    beforeUnmount() { if (this._form) this._form.removeEventListener('submit', this._hide) },
+    template: `<div class="flex gap-2">
+        <input :id="id" :value="modelValue" @input="$emit('update:modelValue', $event.target.value)"
+               :type="shown ? 'text' : 'password'" :autocomplete="autocomplete" required
+               class="shadow border rounded w-full py-2 px-3">
+        <button type="button" @click="shown = !shown" :aria-pressed="shown ? 'true' : 'false'" :aria-controls="id"
+                class="shrink-0 border rounded px-3 text-sm text-blue-700 hover:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-300">{{ shown ? 'Ocultar' : 'Mostrar' }}</button>
+    </div>`,
+})
+
+app.mount('#app')
 </script>
 
 <style>

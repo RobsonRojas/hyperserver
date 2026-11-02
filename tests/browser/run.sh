@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Browser checks for the admin panel: create-site flow and content editor.
+# Browser checks for the admin panel: create-site flow, content editor and password toggles.
 # Needs: a built edge-host, Chrome/Chromium (CHROME_BIN), Node 22+ (global WebSocket).
 # Starts its own edge host and Chrome, runs the checks, then stops both and removes the
 # sites the run created under ai-landing-engine/output.
@@ -45,4 +45,6 @@ EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
   node "$HERE/create_site_check.mjs" || status=1
 EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
   node "$HERE/content_editor_check.mjs" || status=1
+EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
+  node "$HERE/password_toggle_check.mjs" || status=1
 exit $status
