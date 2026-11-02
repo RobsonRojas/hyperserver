@@ -43,3 +43,10 @@ commit `.env`.
 - `git ls-files | xargs grep -l "ADMIN_PASSWORD="` must return nothing other
   than `.env.example`.
 - `git check-ignore -v .env` must print a match.
+
+## DNS API token (wildcard certificate)
+
+`DNS_API_TOKEN` is read by Caddy only (never by the edge) for the ACME DNS-01 challenge of
+`*.PLATFORM_BASE_DOMAIN` (openspec: add-host-based-routing). Scope it to the single DNS zone with
+edit-records permission only, keep it outside the repository like the other secrets, and rotate it by
+updating the value and restarting the `caddy` service.

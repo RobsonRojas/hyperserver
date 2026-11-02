@@ -22,6 +22,7 @@
 #include "models.h"
 #include "api.h"
 #include "core/http_request.h"
+#include "core/host_routing.h"
 #include "routes.h"
 #include "analytics.h"
 #include "auth.h"
@@ -231,7 +232,8 @@ inline auto init_db() {
                                    // ("token") but now stores a hash of the token.
                                    make_column("token", &Session::token_hash, primary_key()),
                                    make_column("user_id", &Session::user_id),
-                                   make_column("expires_at", &Session::expires_at)),
+                                   make_column("expires_at", &Session::expires_at),
+                                   make_column("surface", &Session::surface, default_value(""))),
                         make_table("password_resets",
                                    make_column("id", &PasswordReset::id, primary_key().autoincrement()),
                                    make_column("user_id", &PasswordReset::user_id),
@@ -444,7 +446,6 @@ void worker_process(int server_fd, int worker_slot) {
         if (status == http::ParseStatus::Ok) {
             std::string method = req.method;
             std::string path = req.path;   // query already dropped by the parser
-            api::set_request_is_panel(path == "/admin" || path.rfind("/admin/", 0) == 0);
             api::set_request_idempotency_key(req.header("idempotency-key"));
             std::string body = req.body;
 
@@ -464,6 +465,32 @@ void worker_process(int server_fd, int worker_slot) {
             if (cpos != std::string::npos) host_hdr = host_hdr.substr(0, cpos);
             for (char& c : host_hdr) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
 
+            // Host surface (openspec: add-host-based-routing). With HOST_ROUTING_ENFORCE off the
+            // dispatch stays path-based, so development and legacy setups behave as before.
+            const bool host_enforced = host_routing::enforce_enabled();
+            const host_routing::Surface surface = host_routing::classify(host_hdr);
+            const bool panel_surface = surface != host_routing::Surface::Site;
+            bool legacy_panel_redirect = false;
+            if (host_enforced) {
+                // Panels are served from the root of their own host.
+                if (panel_surface && path == "/") path = "/admin/index.html";
+                // The old shared host may send panel visitors to the user panel for a while.
+                const char* legacy_host = std::getenv("LEGACY_PANEL_HOST");
+                legacy_panel_redirect = legacy_host && *legacy_host &&
+                                        host_hdr == host_routing::lower(legacy_host) &&
+                                        (path == "/admin" || path.rfind("/admin/", 0) == 0);
+            }
+            const bool host_blocked = host_enforced && !legacy_panel_redirect && path != "/deploy" &&
+                                      path != "/internal/tls-ask" &&
+                                      path != "/healthz" && path != "/metrics" &&
+                                      !host_routing::route_allowed(surface, path);
+            api::set_request_is_panel(host_enforced
+                                          ? (panel_surface && !host_blocked)
+                                          : (path == "/admin" || path.rfind("/admin/", 0) == 0));
+
+            // Tokens are bound to the surface that issued them (4.1/4.2); recorded only when enforced.
+            host_routing::set_request_surface(host_enforced ? host_routing::surface_name(surface) : "");
+
             std::string engine_dir = api::engine_dir();
             std::string admin_dir = api::admin_dir();
 
@@ -472,9 +499,36 @@ void worker_process(int server_fd, int worker_slot) {
             // Signed deploy webhook. It is authenticated by an HMAC signature
             // over "<timestamp>.<body>" (not by a session token), so it must be
             // handled before the session-authenticated API router.
-            if (path == "/deploy" && method == "POST") {
+            if (legacy_panel_redirect) {
+                std::string res = "HTTP/1.1 302 Found\r\nLocation: https://" + host_routing::user_host() +
+                                  "/\r\nContent-Length: 0\r\n\r\n";
+                api::record_raw_response(302, 0);
+                api::send_response(new_socket, res);
+            } else if (host_blocked) {
+                // Same neutral 404 for every route a surface does not own: it never reveals
+                // that the route exists on another host.
+                const char* not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                api::record_raw_response(404, 0);
+                api::send_response(new_socket, not_found);
+            } else if (path == "/deploy" && method == "POST") {
                 std::string output_root = engine_dir.empty() ? "" : engine_dir + "/output";
                 deploy::handle_deploy(new_socket, request, body, output_root);
+            } else if (path == "/internal/tls-ask") {
+                // Caddy asks before issuing a certificate on demand. Only Caddy's own request on the
+                // internal network may ask: anything that went through the public proxy carries a
+                // forwarding header and gets the neutral 404.
+                std::string asked;
+                size_t q = req.target.find("domain=");
+                if (q != std::string::npos) {
+                    asked = req.target.substr(q + 7);
+                    asked = asked.substr(0, asked.find('&'));
+                }
+                bool via_proxy = !req.header("x-forwarded-for").empty() || !req.header("x-forwarded-proto").empty();
+                bool allowed = !via_proxy && routes::tls_ask_allowed(db, asked);
+                const char* res = allowed ? "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                                          : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                api::record_raw_response(allowed ? 200 : 404, 0);
+                api::send_response(new_socket, res);
             } else if (path == "/healthz") {
                 const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nok";
                 api::record_raw_response(200, 2);
@@ -691,6 +745,7 @@ int main() {
 
     // Domain verification grace period for bindings that predate it (task 1.6).
     routes::start_legacy_grace(db);
+    routes::migrate_platform_domains(db);
     
     // Task 3.2: Implement super user seeding logic.
     // Task 6.2: credentials come only from the environment and there is no

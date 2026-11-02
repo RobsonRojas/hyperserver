@@ -39,3 +39,49 @@ again.
 
 The check uses `DOMAIN_VERIFY_NAMESERVER` only in tests. In production it uses the
 system resolver. The timeout is short and each lookup makes at most two attempts.
+
+## Subdomínio grátis da plataforma
+
+Cada site pode ter um subdomínio `<rótulo>.ideiasemacao.com.br` (`PLATFORM_BASE_DOMAIN`), sem TXT nem DNS do
+cliente: a plataforma controla a zona.
+
+1. `POST /api/domains` com `{"domain": "loja.ideiasemacao.com.br", "site_domain": "<site>"}`. O vínculo nasce
+   `verified` (método `platform`) e não conta no limite de domínios próprios do plano.
+2. Respostas: `400` (rótulo inválido, reservado ou aninhado), `403` (site de outro usuário), `409` (rótulo em
+   uso, ou o site já tem um subdomínio da plataforma).
+3. `DELETE /api/domains/<domínio>` libera o rótulo.
+
+Rótulos reservados: `admin`, `usuario`, `www`, `api`, `mail`, `static`, `app`, `painel`, `dashboard`, `ftp`,
+`smtp`, `imap`, `pop`, `ns1`, `ns2`, `cdn`, `assets`, `status`, `webmail` e os de `RESERVED_LABELS`
+(lista separada por vírgula).
+
+No boot, vínculos antigos sob o domínio da plataforma são migrados: rótulo válido vira subdomínio da
+plataforma; rótulo reservado ou inválido fica `failed` (não é servido) e é listado no log
+(`host-routing: binding ...`). Renomeie-os antes de ativar `HOST_ROUTING_ENFORCE`.
+
+## Roteamento por host
+
+| Host | Superfície | O que serve |
+| --- | --- | --- |
+| `ADMIN_HOST` (`admin.<base>`) | admin | painel e API (inclui `/api/admin/*`) |
+| `USER_HOST` (`usuario.<base>`) | usuário | painel e API, exceto `/api/admin/*` |
+| qualquer outro | site | conteúdo do site, `/forms/*`, `/privacy`, `/abuse/report` |
+
+Rotas fora da superfície respondem `404`. Variáveis: `PLATFORM_BASE_DOMAIN`, `ADMIN_HOST`, `USER_HOST`,
+`RESERVED_LABELS`, `HOST_ROUTING_ENFORCE` (padrão `false`: despacho por caminho, como antes) e
+`LEGACY_PANEL_HOST` (host antigo cujo `/admin*` redireciona `302` ao painel do usuário).
+
+### DNS
+
+```
+admin.ideiasemacao.com.br.    A  <IP do edge>
+usuario.ideiasemacao.com.br.  A  <IP do edge>
+*.ideiasemacao.com.br.        A  <IP do edge>
+```
+
+### Rollout e rollback
+
+1. Publicar o DNS e subir com `HOST_ROUTING_ENFORCE=false`; validar os painéis nos novos hosts.
+2. Resolver os avisos `host-routing:` do boot (rótulos reservados).
+3. Ativar `HOST_ROUTING_ENFORCE=true` (e `LEGACY_PANEL_HOST` durante a transição).
+4. Rollback: `HOST_ROUTING_ENFORCE=false` restaura o despacho por caminho.

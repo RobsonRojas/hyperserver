@@ -89,3 +89,10 @@ Ver `ops/PRODUCTION_PENDING.md`, seção de deploy automático. Resumo:
   `journalctl -u superserver-edge -n 100` e corrija manualmente antes de qualquer novo
   deploy.
 - **Runner offline:** o job fica pendente. Verifique o serviço do runner no servidor.
+
+## Roteamento por host (admin / usuário / sites)
+
+Antes de ativar `HOST_ROUTING_ENFORCE=true`: DNS dos três nomes publicado, wildcard emitido (veja
+`ops/TLS.md`) e avisos `host-routing:` do boot resolvidos. A webhook `/deploy` continua no host
+`SUPERSERVER_HOST`, que não é bloqueado pela superfície. Rollback: `HOST_ROUTING_ENFORCE=false`.
+Detalhes e tabela de hosts em `ops/DOMAINS.md`.

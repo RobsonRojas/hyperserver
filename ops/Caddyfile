@@ -10,29 +10,51 @@
 
 {
   email admin@your-domain.example
+  on_demand_tls {
+    ask http://127.0.0.1:8080/internal/tls-ask
+  }
   # Para testes locais, descomente a linha abaixo (certificados autoassinados não funcionam bem com ACME challenge em staging
   # se não for o Let's Encrypt; normalmente use produção/staging real)
   # acme_ca https://acme-staging-v02.api.letsencrypt.org/directory
 }
 
-# Exemplo de domínio (substitua pelo seu domínio real)
-your-domain.example, www.your-domain.example {
+# Painéis e subdomínios da plataforma (openspec: add-host-based-routing, 5.2).
+# Um certificado wildcard para *.ideiasemacao.com.br exige ACME DNS-01: instale um Caddy com o módulo do
+# provedor DNS (xcaddy build --with github.com/caddy-dns/<provedor>) e exporte DNS_API_TOKEN.
+admin.ideiasemacao.com.br, usuario.ideiasemacao.com.br, *.ideiasemacao.com.br {
+  tls {
+    dns godaddy {env.DNS_API_TOKEN}
+  }
   encode gzip
   log {
     output file /var/log/caddy/superserver.access.log
     format json
   }
 
+  # /internal/* (TLS ask) nunca é roteado pelo lado público.
   @not_internal {
-    not path /healthz /metrics
+    not path /healthz /metrics /internal/*
   }
 
   reverse_proxy @not_internal 127.0.0.1:8080 {
     header_up X-Forwarded-Proto https
     header_up X-Forwarded-For {remote_host}
   }
+}
 
-  # Redirecionar raiz/paths desconhecidos apenas via HTTPS já tratado; 80 tratado globalmente
+# Domínios próprios dos clientes: certificado sob demanda, só se o edge aprovar (domínio verificado).
+https:// {
+  tls {
+    on_demand
+  }
+  encode gzip
+  @not_internal {
+    not path /healthz /metrics /internal/*
+  }
+  reverse_proxy @not_internal 127.0.0.1:8080 {
+    header_up X-Forwarded-Proto https
+    header_up X-Forwarded-For {remote_host}
+  }
 }
 
 # Redirecionamento global HTTP->HTTPS (preserva path e query)

@@ -39,6 +39,7 @@ struct Session {
     std::string token_hash;
     int user_id;
     std::optional<long> expires_at; // unix epoch seconds
+    std::string surface;            // admin | user | "" (migration 024)
 };
 
 // Password recovery (LGPD: token is single-use and expires quickly). Only the

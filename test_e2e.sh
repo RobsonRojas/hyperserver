@@ -21,4 +21,9 @@ cd ai-landing-engine
 python main.py
 cd ..
 
-echo "4. Testing complete."
+echo "4. Host-based routing: admin, user and site hosts (openspec: add-host-based-routing, 5.5)"
+tests/host_routing_smoke.sh edge-host/edge_host
+tests/platform_subdomain_smoke.sh edge-host/edge_host
+tests/session_surface_smoke.sh edge-host/edge_host
+
+echo "5. Testing complete."

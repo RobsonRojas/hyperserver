@@ -30,6 +30,7 @@
 #include "abuse.h"
 #include "billing.h"
 #include "models.h"
+#include "core/host_routing.h"
 
 namespace routes {
 
@@ -59,6 +60,8 @@ bool auth_user(Storage& db, const std::string& token, User& out) {
     if (sessions.empty()) return false;
     // Expired sessions (and legacy rows with no expires_at) are rejected.
     if (sessions.front().expires_at <= api::now_epoch()) return false;
+    // A token works only on the surface that issued it; older tokens (no surface) stay valid.
+    if (!host_routing::token_surface_ok(sessions.front().surface)) return false;
     try {
         out = db.template get<User>(sessions.front().user_id);
     } catch (...) {
@@ -73,7 +76,8 @@ template <class Storage>
 std::string issue_session(Storage& db, int user_id) {
     std::string token = api::random_token("tok_");
     db.template replace(Session{hash_session_token(token), user_id,
-                                api::now_epoch() + SESSION_TTL_SECONDS});
+                                api::now_epoch() + SESSION_TTL_SECONDS,
+                                host_routing::request_surface()});
     return token;
 }
 
@@ -521,7 +525,10 @@ long long owned_sites(Storage& db, const User& user) {
 
 template <class Storage>
 long long owned_domains(Storage& db, const User& user) {
-    return static_cast<long long>(db.template count<CustomDomain>(sqlite_orm::where(sqlite_orm::c(&CustomDomain::user_id) == user.id)));
+    // Free platform subdomains do not count against the custom-domain limit.
+    return static_cast<long long>(db.template count<CustomDomain>(sqlite_orm::where(
+        sqlite_orm::c(&CustomDomain::user_id) == user.id &&
+        sqlite_orm::c(&CustomDomain::verification_method) != "platform")));
 }
 
 template <class Storage>
@@ -636,8 +643,77 @@ void handle_domains_list(Storage& db, int sock, const User& user) {
 }
 
 // POST /api/domains — bind a domain/subdomain to a site the caller owns.
+// Claims <label>.<platform base domain> for a site (openspec: add-host-based-routing, 3.1-3.2). The
+// platform controls that zone, so the binding is verified at once and never checked through DNS.
+template <class Storage>
+void handle_platform_subdomain_claim(Storage& db, int sock, const User& user, const std::string& domain,
+                                     const std::string& label, const std::string& site_domain) {
+    if (!host_routing::valid_label(label) || host_routing::is_reserved_label(label)) {
+        api::error(sock, 400, "subdomain is not available");
+        return;
+    }
+    if (site_domain.empty()) {
+        api::error(sock, 400, "site_domain is required");
+        return;
+    }
+    UserSite site{};
+    if (!find_site(db, site_domain, site)) {
+        api::error(sock, 404, "site not found");
+        return;
+    }
+    if (site.user_id != user.id && !user_is_admin(db, user)) {
+        api::error(sock, 403, "you do not own this site");
+        return;
+    }
+    auto clash = db.template get_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+    if (!clash.empty()) {
+        api::error(sock, 409, "subdomain already in use");
+        return;
+    }
+    // One free subdomain per site: release the current one before claiming another.
+    auto existing = db.template get_all<CustomDomain>(sqlite_orm::where(
+        sqlite_orm::c(&CustomDomain::site_id) == site.id &&
+        sqlite_orm::c(&CustomDomain::verification_method) == "platform"));
+    if (!existing.empty()) {
+        api::error(sock, 409, "this site already has a platform subdomain");
+        return;
+    }
+    CustomDomain binding{};
+    binding.id = -1;
+    binding.user_id = site.user_id;
+    binding.site_id = site.id;
+    binding.domain = domain;
+    binding.created_at = api::now_string();
+    binding.verification_status = domain_verify::kStatusVerified;
+    binding.verification_token = "";
+    binding.verification_method = "platform";
+    binding.verified_at = api::now_string();
+    binding.last_checked_at = "";
+    binding.grace_until = 0;
+    binding.id = db.insert(binding);
+    api::send_json(sock, "201 Created", json{{"domain", custom_domain_json(binding, site.domain)}});
+}
+
+// POST /api/domains — bind a domain/subdomain to a site the caller owns.
 template <class Storage>
 void handle_domain_create(Storage& db, int sock, const User& user, const json& payload) {
+    {
+        // Free platform subdomains are handled before the custom-domain plan checks.
+        std::string requested = lowercase(payload.value("domain", ""));
+        std::string suffix = "." + host_routing::base_domain();
+        bool under_base = requested.size() > suffix.size() &&
+                          requested.compare(requested.size() - suffix.size(), suffix.size(), suffix) == 0;
+        if (requested == host_routing::base_domain() || under_base) {
+            std::string label = host_routing::platform_label(requested);
+            if (label.empty()) {
+                api::error(sock, 400, "invalid domain");  // the base itself or a nested name
+                return;
+            }
+            handle_platform_subdomain_claim(db, sock, user, requested, label, payload.value("site_domain", ""));
+            return;
+        }
+    }
     {
         // Plan limit and feature for custom domains (openspec: add-billing-and-reseller, 3.2).
         jobs::Db queue;
@@ -757,6 +833,8 @@ void queue_site_refresh(Storage& db, const CustomDomain& d, const std::string& a
 // Returns the coarse result for the caller: published, missing or unavailable.
 template <class Storage>
 std::string apply_dns_check(Storage& db, CustomDomain& d) {
+    // The platform zone is ours: a platform subdomain has no TXT record to check.
+    if (d.verification_method == "platform") return "published";
     d.last_checked_at = api::now_string();
     const std::string before = d.verification_status;
     domain_verify::Check result = domain_verify::check_token(d.domain, d.verification_token);
@@ -892,6 +970,54 @@ void start_legacy_grace(Storage& db) {
         d.grace_until = deadline;
         db.update(d);
     }
+}
+
+// Answer for Caddy's on-demand TLS "ask" (openspec: add-host-based-routing, 5.1): a certificate may be
+// issued only for the panel hosts, an assigned platform subdomain, or a custom domain that is served.
+template <class Storage>
+bool tls_ask_allowed(Storage& db, const std::string& raw_host) {
+    std::string host = host_routing::normalize_host(raw_host);
+    if (host.empty() || !api::valid_domain(host)) return false;
+    if (host == host_routing::admin_host() || host == host_routing::user_host()) return true;
+    auto bindings = db.template get_all<CustomDomain>(
+        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == host));
+    if (bindings.empty()) return false;
+    const CustomDomain& b = bindings.front();
+    return domain_verify::servable(b.verification_status, b.grace_until, api::now_epoch());
+}
+
+// Boot-time clean-up of bindings under the platform base domain (openspec: add-host-based-routing, 3.4).
+// Before platform subdomains existed, such a binding went through the TXT flow and could never verify.
+// A valid, unreserved single label becomes a platform subdomain (verified, no DNS check); a reserved
+// or malformed one is marked failed so it stops being served, and is reported for the operator.
+// Returns the number of bindings changed. Bindings already marked "platform" are left alone.
+template <class Storage>
+int migrate_platform_domains(Storage& db) {
+    std::string suffix = "." + host_routing::base_domain();
+    int changed = 0;
+    for (auto& d : db.template get_all<CustomDomain>()) {
+        if (d.verification_method == "platform") continue;
+        if (d.domain.size() <= suffix.size() ||
+            d.domain.compare(d.domain.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+        std::string label = host_routing::platform_label(d.domain);
+        if (!label.empty() && !host_routing::is_reserved_label(label)) {
+            d.verification_status = domain_verify::kStatusVerified;
+            d.verification_method = "platform";
+            d.verification_token = "";
+            d.verified_at = api::now_string();
+            d.grace_until = 0;
+            record_domain_audit(db, d.domain, "platform_backfill", 0, "moved to platform subdomain");
+        } else {
+            d.verification_status = domain_verify::kStatusFailed;
+            d.grace_until = 0;
+            std::cerr << "host-routing: binding '" << d.domain << "' (site " << d.site_id
+                      << ") uses a reserved or invalid label under the platform domain; rename it\n";
+            record_domain_audit(db, d.domain, "platform_reserved", 0, "reserved or invalid label");
+        }
+        db.update(d);
+        ++changed;
+    }
+    return changed;
 }
 
 // --------------------------------------------------------------------------- //

@@ -105,3 +105,24 @@ curl -I http://127.0.0.1:8080/healthz
 
 - Instalação **nativa**, sem Docker. Unit `caddy.service` é fornecido pelo pacote oficial (documentado aqui para dependência com `edge_host`).
 - O `ops/caddy.service` (opcional) foi omitido intencionalmente — prefira a unit do pacote oficial; este documento cobre a configuração necessária.
+
+## Hosts do painel, subdomínios e domínios próprios (host-based routing)
+
+O Caddy atende três grupos de nomes (ver `ops/Caddyfile` e `ops/Caddyfile.compose`):
+
+| Nome | Certificado | Quem usa |
+| --- | --- | --- |
+| `admin.ideiasemacao.com.br`, `usuario.ideiasemacao.com.br` | wildcard `*.ideiasemacao.com.br` (DNS-01) | painéis |
+| `<sub>.ideiasemacao.com.br` | o mesmo wildcard, sem emissão por site | sites com subdomínio grátis |
+| domínio próprio do cliente | sob demanda (HTTP-01/TLS-ALPN), só se o edge aprovar | sites com domínio próprio |
+
+- **Wildcard exige DNS-01.** Use um Caddy com o módulo do provedor DNS (`ops/caddy/Dockerfile`, argumento
+  `DNS_MODULE`) e defina `DNS_API_TOKEN` (token com escopo só da zona). O provedor é a **GoDaddy** (`dns godaddy`); para outro
+  provedor, troque o módulo e a linha `dns` nos Caddyfiles. O formato do token do módulo `caddy-dns/godaddy`
+  (chave e segredo da API) deve ser conferido no README do módulo. A API de DNS da GoDaddy pode estar
+  restrita a contas elegíveis: se a emissão falhar com 403, veja a nota em `design.md` da change.
+- **Emissão sob demanda controlada.** O Caddy consulta `GET /internal/tls-ask?domain=<nome>` no edge antes de
+  emitir. A resposta é `200` só para os hosts de painel, subdomínio atribuído ou domínio verificado; qualquer
+  outro nome recebe `404` e nenhum certificado é emitido. O endpoint responde `404` a pedidos que passaram
+  pelo proxy público (cabeçalhos `X-Forwarded-*`) e o Caddy o bloqueia em `/internal/*`.
+- **Teste:** `curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/internal/tls-ask?domain=loja.ideiasemacao.com.br'`.

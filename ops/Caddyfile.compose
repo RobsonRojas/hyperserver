@@ -1,18 +1,24 @@
-# Caddy in front of the edge container (openspec: productionize-runtime-p1, 6.3).
+# Caddy in front of the edge container (openspec: productionize-runtime-p1, 6.3; add-host-based-routing, 5.2).
 # Only Caddy publishes ports; the edge is reached on the internal network as edge:8080.
 {
   email {$CADDY_EMAIL}
+
+  # Certificates for customer domains are issued on demand, and only when the edge says the domain is
+  # verified (the ask endpoint is reachable on the internal network only, never through the proxy below).
+  on_demand_tls {
+    ask http://edge:8080/internal/tls-ask
+  }
 }
 
-{$SUPERSERVER_HOST} {
+(edge_proxy) {
   encode gzip
   log {
     output file /var/log/caddy/superserver.access.log
     format json
   }
 
-  # Health and metrics stay internal: they are not routed from the public side.
-  @internal path /healthz /metrics
+  # Health, metrics and the TLS ask stay internal: they are not routed from the public side.
+  @internal path /healthz /metrics /internal/*
   respond @internal 404
 
   reverse_proxy edge:8080 {
@@ -21,6 +27,28 @@
   }
 }
 
-http://{$SUPERSERVER_HOST} {
+# Panels and platform subdomains: one wildcard certificate for *.PLATFORM_BASE_DOMAIN (DNS-01).
+# The module name after `dns` must match the provider built in ops/caddy/Dockerfile.
+{$ADMIN_HOST}, {$USER_HOST}, *.{$PLATFORM_BASE_DOMAIN} {
+  tls {
+    dns godaddy {env.DNS_API_TOKEN}
+  }
+  import edge_proxy
+}
+
+# Legacy shared host: keeps the deploy webhook, and redirects old panel links while LEGACY_PANEL_HOST is set.
+{$SUPERSERVER_HOST} {
+  import edge_proxy
+}
+
+# Customer custom domains: any other name, certificate only after the ask approves it.
+https:// {
+  tls {
+    on_demand
+  }
+  import edge_proxy
+}
+
+http:// {
   redir https://{host}{uri} permanent
 }

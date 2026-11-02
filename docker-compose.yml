@@ -11,6 +11,12 @@ services:
       EDGE_BIND: 0.0.0.0
       EDGE_PORT: 8080
       TLS_TERMINATED: "true"
+      # Host-based routing (openspec: add-host-based-routing). Off until DNS and certificates are ready.
+      PLATFORM_BASE_DOMAIN: ${PLATFORM_BASE_DOMAIN:-ideiasemacao.com.br}
+      ADMIN_HOST: ${ADMIN_HOST:-admin.ideiasemacao.com.br}
+      USER_HOST: ${USER_HOST:-usuario.ideiasemacao.com.br}
+      HOST_ROUTING_ENFORCE: ${HOST_ROUTING_ENFORCE:-false}
+      LEGACY_PANEL_HOST: ${LEGACY_PANEL_HOST:-}
     volumes:
       - superserver_data:/data
       - superserver_sites:/app/ai-landing-engine/output
@@ -22,12 +28,20 @@ services:
     stop_grace_period: 30s
 
   caddy:
-    image: caddy:2.8.4
+    build:
+      context: ./ops/caddy
+      args:
+        DNS_MODULE: ${DNS_MODULE:-github.com/caddy-dns/godaddy}
+    image: superserver-caddy:2.8.4
     depends_on:
       - edge
     environment:
       SUPERSERVER_HOST: ${SUPERSERVER_HOST:?set SUPERSERVER_HOST}
       CADDY_EMAIL: ${CADDY_EMAIL:?set CADDY_EMAIL}
+      PLATFORM_BASE_DOMAIN: ${PLATFORM_BASE_DOMAIN:-ideiasemacao.com.br}
+      ADMIN_HOST: ${ADMIN_HOST:-admin.ideiasemacao.com.br}
+      USER_HOST: ${USER_HOST:-usuario.ideiasemacao.com.br}
+      DNS_API_TOKEN: ${DNS_API_TOKEN:?set DNS_API_TOKEN (DNS-01 for the wildcard certificate)}
     ports:
       - "80:80"
       - "443:443"
