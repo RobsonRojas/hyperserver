@@ -4438,6 +4438,48 @@ void handle_site_share(Storage& db, int sock, const User& user, const std::strin
     api::ok_json(sock, json{{"domain", domain}, {"whatsapp", settings.value("share", json::object()).value("whatsapp", false)}});
 }
 
+inline bool tracking_enabled() { return api::env_flag("TRACKING_ENABLED", true); }
+
+// ---- GTM and Meta Pixel (openspec: add-tracking-integrations-and-seo) ----
+// GET/POST /api/sites/{domain}/tracking — {"gtm": "GTM-XXXXXXX", "pixel": "1234567890"}; the engine validates and re-renders.
+template <class Storage>
+void handle_site_tracking(Storage& db, int sock, const User& user, const std::string& domain, const std::string& method, const json& payload) {
+    std::string engine = api::engine_dir(), dir = engine + "/output/" + domain;
+    if (!api::valid_domain(domain) || engine.empty()) { api::error(sock, 404, "site not found"); return; }
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    if (!std::filesystem::is_directory(dir)) { api::error(sock, 404, "site not found"); return; }
+    int rc = -1;
+    if (method == "POST") {
+        if (!payload.is_object()) { api::error(sock, 400, "expected an object with gtm and/or pixel"); return; }
+        json body{{"gtm", payload.value("gtm", "")}, {"pixel", payload.value("pixel", "")}};
+        std::string out = api::run_process({"python3", engine + "/site_render.py", "tracking-set", "--site-dir", dir}, 60, rc, 256 * 1024, body.dump());
+        json result = json::parse(out, nullptr, false);
+        if (rc == 3) { api::send_json(sock, "422 Unprocessable Entity", json{{"error", result.is_object() ? result.value("error", "invalid identifiers") : "invalid identifiers"}}); return; }
+        if (rc != 0 || !result.is_object()) { api::error(sock, 500, "could not update the site"); return; }
+        { jobs::Db audit; if (audit) abuse::append_audit(audit.db, user.id, "tracking_set", domain, ""); }
+        api::ok_json(sock, json{{"domain", domain}, {"tracking", result.value("tracking", json::object())}, {"enabled", tracking_enabled()}});
+        return;
+    }
+    std::string out = api::run_process({"python3", engine + "/site_render.py", "settings-get", "--site-dir", dir}, 30, rc);
+    json settings = json::parse(out, nullptr, false);
+    if (rc != 0 || !settings.is_object()) { api::error(sock, 500, "could not read the site settings"); return; }
+    json t = settings.value("tracking", json::object());
+    api::ok_json(sock, json{{"domain", domain}, {"tracking", json{{"gtm", t.value("gtm", "")}, {"pixel", t.value("pixel", "")}}}, {"enabled", tracking_enabled()}});
+}
+
+// GET /api/sites/{domain}/seo/pages — each page with the title, description, image and noindex it uses now.
+template <class Storage>
+void handle_seo_pages(Storage& db, int sock, const User& user, const std::string& domain) {
+    if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
+    std::string engine = api::engine_dir();
+    if (!api::valid_domain(domain) || engine.empty()) { api::error(sock, 404, "site not found"); return; }
+    int rc = -1;
+    std::string out = api::run_process({"python3", engine + "/site_render.py", "seo-pages", "--site-dir", engine + "/output/" + domain}, 60, rc);
+    json result = json::parse(out, nullptr, false);
+    if (rc != 0 || !result.is_object()) { api::error(sock, 500, "could not read the pages"); return; }
+    api::ok_json(sock, result);
+}
+
 template <class Storage>
 bool handle_api(Storage& db, int sock, const std::string& method, const std::string& path,
                 const std::string& body, const std::string& auth_token,
@@ -4557,6 +4599,15 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         json arr = json::array();
         for (auto& s : sites) arr.push_back(site_json(s));
         api::ok_json(sock, arr);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && path.size() > 21 && path.compare(path.size() - 9, 9, "/tracking") == 0 &&
+        (method == "GET" || method == "POST")) {
+        handle_site_tracking(db, sock, user, path.substr(11, path.size() - 11 - 9), method, payload);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && path.size() > 20 && path.compare(path.size() - 10, 10, "/seo/pages") == 0 && method == "GET") {
+        handle_seo_pages(db, sock, user, path.substr(11, path.size() - 11 - 10));
         return true;
     }
     if (path.rfind("/api/sites/", 0) == 0 && path.size() > 15 && path.compare(path.size() - 4, 4, "/seo") == 0 &&

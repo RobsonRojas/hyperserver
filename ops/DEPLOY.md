@@ -253,3 +253,20 @@ Sem flag nem configuração. Na tela do site, o dono edita a mensagem e abre o W
 incluir o link de indicação quando o programa está ativo. A caixa "Mostrar um botão de compartilhar no próprio
 site" (desligada por padrão; `POST /api/sites/<domínio>/share`) acrescenta às páginas um link estático
 `wa.me`, sem script nem rastreador; sites existentes não mudam até o dono ligar. Rollback: o dono desliga a caixa.
+
+## Google Tag Manager, Meta Pixel e SEO por página
+
+Ligado por padrão (`TRACKING_ENABLED=false` desliga). Na tela do site, o dono informa só o ID do contêiner
+(`GTM-XXXXXXX`) e/ou o do Pixel (números); a plataforma gera o carregador (`tracking.js`) e um aviso de cookies em
+todas as páginas. Nada é pedido ao Google nem ao Meta antes de o visitante aceitar, e a escolha fica no
+navegador (`ss_consent`). Com o rastreamento ativo, o formulário de contato é enviado na própria página e
+dispara `Lead` (Pixel) e `generate_lead` (dataLayer) quando a plataforma confirma o recebimento. Enquanto a
+flag está ligada, a política CSP dos sites também permite `googletagmanager.com`, `connect.facebook.net` e
+os endereços de medição (a política é global, não por site); com `CSP_ENFORCE=true` isso é necessário para o
+Pixel e o GTM funcionarem. Sites existentes só mudam quando o dono salva um ID.
+
+SEO por página: título (até 70), descrição (até 160), imagem (https) e `noindex` em `site.seo.pages`, pela tela
+"SEO das páginas" ou por `PUT /api/sites/<domínio>/seo` com `{"pages": {...}}`. Sem valor próprio vale o
+conteúdo da página e depois o padrão do site; páginas `noindex` saem do `sitemap.xml`. Títulos das páginas de
+item passam a ser `Item — Site` no próximo render (`rerender-all` aplica aos sites já publicados). Rollback:
+remover os IDs, ou `TRACKING_ENABLED=false` e `rerender-all`.

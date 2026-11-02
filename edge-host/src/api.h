@@ -147,6 +147,14 @@ inline bool& request_is_panel() {
 }
 inline void set_request_is_panel(bool value) { request_is_panel() = value; }
 
+// Whether the response is a generated site page (by path or by custom domain). Only those may load the tracking
+// origins the owner enabled; the API and every other response keep the strict policy.
+inline bool& request_is_site() {
+    static bool site = false;
+    return site;
+}
+inline void set_request_is_site(bool value) { request_is_site() = value; }
+
 // True when the request reached us over HTTPS. TLS_TERMINATED=true declares
 // that a TLS terminator sits in front of us. X-Forwarded-Proto is honoured only
 // when the edge listens on loopback, which means only a local terminator can
@@ -176,10 +184,20 @@ inline bool forwarded_proto_is_https(const std::string& raw_request) {
 inline std::string security_header_lines() {
     if (!env_flag("SECURITY_HEADERS_ENABLED", true)) return "";
     // Generated sites and the API: no external origins at all.
-    static const char* csp =
+    // With TRACKING_ENABLED (the default) the site policy also allows the Tag Manager and Meta Pixel origins, which the
+    // consent loader contacts only after the visitor accepts. The policy is per platform, not per site: the
+    // headers are written before the site is known. TRACKING_ENABLED=false keeps the strict policy.
+    static const std::string strict_csp =
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; "
-        "frame-ancestors 'self'";
+        "img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
+    static const std::string csp = env_flag("TRACKING_ENABLED", true)
+        ? std::string("default-src 'self'; script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://connect.facebook.net; "
+                      "style-src 'self' 'unsafe-inline'; img-src 'self' data: https://www.google-analytics.com https://www.googletagmanager.com https://www.facebook.com; "
+                      "connect-src 'self' https://www.google-analytics.com https://region1.google-analytics.com https://www.facebook.com https://connect.facebook.net; "
+                      "frame-src https://www.googletagmanager.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'")
+        : std::string("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                      "img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; "
+                      "frame-ancestors 'self'");
     // Admin panel: Vue (global build, runtime template compilation, hence
     // 'unsafe-eval') and the Tailwind play CDN, both from the allowlisted hosts.
     static const char* csp_panel =
@@ -194,7 +212,7 @@ inline std::string security_header_lines() {
         "Referrer-Policy: strict-origin-when-cross-origin\r\n"
         "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n";
     out += env_flag("CSP_ENFORCE", false) ? "Content-Security-Policy: " : "Content-Security-Policy-Report-Only: ";
-    out += request_is_panel() ? csp_panel : csp;
+    out += request_is_panel() ? std::string(csp_panel) : (request_is_site() ? csp : strict_csp);
     out += "\r\n";
     if (request_is_https()) out += "Strict-Transport-Security: max-age=15552000\r\n";
     return out;

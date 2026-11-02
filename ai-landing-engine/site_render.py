@@ -16,6 +16,7 @@ import lead_form
 import seo
 import badge
 import share
+import tracking
 import html
 import importlib.util
 import json
@@ -252,6 +253,8 @@ def render_site(name: str, domain: str, data: dict) -> dict[str, str]:
     pages = lead_form.inject(domain, data, pages)
     # Platform badge for plans without removal (add-powered-by-badge), before SEO so its link is in the sitemap pass.
     pages = share.apply(domain, data, pages)
+    # GTM and Meta Pixel behind a consent notice (add-tracking-integrations-and-seo).
+    pages = tracking.apply(domain, data, pages)
     pages = badge.apply(domain, data, pages)
     # SEO artifacts (canonical, metadata, sitemap, robots) are part of every render (add-growth-features, 3.1-3.4).
     return seo.apply(domain, data, pages)
@@ -395,7 +398,10 @@ def set_form(site_dir: str, form: dict) -> dict:
 def set_seo(site_dir: str, settings: dict) -> dict:
     """Saves the owner's SEO settings in the site data and publishes the site again."""
     data = read_site_data(site_dir)
-    cleaned = seo.normalize_settings(settings)
+    # Keys the caller leaves out keep their stored value, so saving only the page overrides (or only the
+    # site-level settings) never erases the other half.
+    current = (data.get("site", {}) or {}).get("seo", {}) or {}
+    cleaned = seo.normalize_settings({**current, **settings})
     data.setdefault("site", {})["seo"] = cleaned
     result = publish_rerender(site_dir, data)
     result["seo"] = cleaned
@@ -425,10 +431,43 @@ def set_share(site_dir: str, settings: dict) -> dict:
     return result
 
 
+def set_tracking(site_dir: str, settings: dict) -> dict:
+    """Saves the owner's GTM / Pixel identifiers in the site data and publishes the site again."""
+    data = read_site_data(site_dir)
+    cleaned = tracking.normalize(settings)
+    data.setdefault("site", {})["tracking"] = cleaned
+    result = publish_rerender(site_dir, data)
+    result["tracking"] = cleaned
+    return result
+
+
+def page_seo_report(site_dir: str) -> dict:
+    """What each page of the site currently uses for title, description, image and noindex, with duplicate titles."""
+    meta = read_site_meta(site_dir)
+    data = read_site_data(site_dir)
+    pages = render_site(meta["template"], meta["domain"], data)
+    overrides = ((data.get("site", {}) or {}).get("seo", {}) or {}).get("pages", {}) or {}
+    rows = []
+    for rel, content in sorted(pages.items()):
+        if not seo._is_html(content):
+            continue
+        info = seo.page_meta(meta["domain"], data, rel, content)
+        # page_meta reads the already-rendered title, which includes the override once seo.apply ran
+        rows.append({"path": rel, "title": info["title"], "description": info["description"], "image": info["image"],
+                     "noindex": info["noindex"], "override": overrides.get(rel, {})})
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["title"]] = counts.get(row["title"], 0) + 1
+    for row in rows:
+        row["duplicate_title"] = counts[row["title"]] > 1
+    return {"pages": rows}
+
+
 def read_settings(site_dir: str) -> dict:
     """The owner's current form and SEO settings as stored in the site data."""
     site = read_site_data(site_dir).get("site", {}) or {}
-    return {"form": site.get("form") or {}, "seo": site.get("seo") or {}, "share": site.get("share") or {}}
+    return {"form": site.get("form") or {}, "seo": site.get("seo") or {}, "share": site.get("share") or {},
+            "tracking": site.get("tracking") or {}}
 
 
 def _cli(argv: list[str] | None = None) -> int:
@@ -465,6 +504,14 @@ def _cli(argv: list[str] | None = None) -> int:
     p_share = sub.add_parser("share-set", help="save share settings (JSON on stdin) and re-render")
     p_share.add_argument("--site-dir", required=True)
     p_share.set_defaults(func=lambda a: _cmd_share_set(a))
+
+    p_track = sub.add_parser("tracking-set", help="save GTM / Pixel identifiers (JSON on stdin) and re-render")
+    p_track.add_argument("--site-dir", required=True)
+    p_track.set_defaults(func=lambda a: _cmd_tracking_set(a))
+
+    p_pages = sub.add_parser("seo-pages", help="list each page with the SEO values it uses")
+    p_pages.add_argument("--site-dir", required=True)
+    p_pages.set_defaults(func=lambda a: _cmd_seo_pages(a))
 
     p_seo = sub.add_parser("seo-set", help="save SEO settings (JSON on stdin) and re-render")
     p_seo.add_argument("--site-dir", required=True)
@@ -559,6 +606,25 @@ def _cmd_share_set(args) -> int:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         return 3
     print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_tracking_set(args) -> int:
+    import json
+
+    try:
+        result = set_tracking(args.site_dir, json.load(sys.stdin))
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 3
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_seo_pages(args) -> int:
+    import json
+
+    print(json.dumps(page_seo_report(args.site_dir), ensure_ascii=False))
     return 0
 
 

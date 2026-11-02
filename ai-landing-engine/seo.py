@@ -26,6 +26,49 @@ MAX_DESCRIPTION = 160
 
 
 MAX_ROBOTS = 4000
+MAX_TITLE = 70
+MAX_PAGE_DESCRIPTION = MAX_DESCRIPTION
+MAX_IMAGE_URL = 500
+MAX_PAGE_OVERRIDES = 200
+PAGE_KEY_RE = re.compile(r"^[A-Za-z0-9._\-/]{1,120}$")
+
+
+def _normalize_pages(pages) -> tuple[dict, list[str]]:
+    """Per-page overrides: {path: {title, description, image, noindex}}. Returns the cleaned map and the reasons."""
+    errors: list[str] = []
+    cleaned: dict[str, dict] = {}
+    if pages in (None, ""):
+        return cleaned, errors
+    if not isinstance(pages, dict) or len(pages) > MAX_PAGE_OVERRIDES:
+        return cleaned, [f"pages: an object with up to {MAX_PAGE_OVERRIDES} pages"]
+    for key, value in pages.items():
+        if not isinstance(key, str) or not PAGE_KEY_RE.fullmatch(key) or ".." in key or key.startswith("/"):
+            errors.append(f"pages.{str(key)[:40]}: invalid page path")
+            continue
+        if not isinstance(value, dict):
+            errors.append(f"pages.{key}: an object")
+            continue
+        title = str(value.get("title", "") or "").strip()
+        description = str(value.get("description", "") or "").strip()
+        image = str(value.get("image", "") or "").strip()
+        noindex = value.get("noindex", False)
+        if len(title) > MAX_TITLE or "<" in title or ">" in title:
+            errors.append(f"pages.{key}.title: up to {MAX_TITLE} characters, without '<' or '>'")
+        if len(description) > MAX_PAGE_DESCRIPTION or "<" in description or ">" in description:
+            errors.append(f"pages.{key}.description: up to {MAX_PAGE_DESCRIPTION} characters, without '<' or '>'")
+        if image:
+            parts = urlsplit(image)
+            if parts.scheme != "https" or not parts.netloc or len(image) > MAX_IMAGE_URL or any(c in image for c in '"<> '):
+                errors.append(f"pages.{key}.image: an https address")
+        if not isinstance(noindex, bool):
+            errors.append(f"pages.{key}.noindex: true or false")
+            noindex = False
+        entry = {k: v for k, v in (("title", title), ("description", description), ("image", image)) if v}
+        if noindex:
+            entry["noindex"] = True
+        if entry:
+            cleaned[key] = entry
+    return cleaned, errors
 
 
 def normalize_settings(settings: dict) -> dict:
@@ -44,9 +87,14 @@ def normalize_settings(settings: dict) -> dict:
         robots = ""
     if not isinstance(robots, str) or len(robots) > MAX_ROBOTS or "<" in robots or ">" in robots:
         errors.append(f"robots: plain text up to {MAX_ROBOTS} characters, without '<' or '>'")
+    pages, page_errors = _normalize_pages(settings.get("pages"))
+    errors.extend(page_errors)
     if errors:
         raise ValueError("; ".join(errors))
-    return {"verification": verification, "canonical": canonical, "robots": robots}
+    out = {"verification": verification, "canonical": canonical, "robots": robots}
+    if pages:
+        out["pages"] = pages
+    return out
 
 
 def canonical_base(domain: str, data: dict) -> str:
@@ -66,19 +114,52 @@ def _description(data: dict) -> str:
     return re.sub(r"\s+", " ", text)[:MAX_DESCRIPTION]
 
 
+def _site_name(domain: str, data: dict) -> str:
+    site = data.get("site", {}) or {}
+    return str((site.get("header", {}) or {}).get("content") or site.get("title") or domain)
+
+
+def _item_for(data: dict, rel: str) -> dict | None:
+    if "/" not in rel:
+        return None
+    item_id = rel.rsplit("/", 1)[1]
+    for item in data.get("items", []) or []:
+        if isinstance(item, dict) and str(item.get("id", "")) == item_id:
+            return item
+    return None
+
+
+def page_meta(domain: str, data: dict, rel: str, page_html: str) -> dict:
+    """Title, description, image and noindex of one page: the owner's override, then the page content, then the site."""
+    override = ((data.get("site", {}) or {}).get("seo", {}) or {}).get("pages", {}) or {}
+    override = override.get(rel, {}) if isinstance(override, dict) else {}
+    name = _site_name(domain, data)
+    title = str(override.get("title", "") or "").strip()
+    if not title:
+        title = _title(page_html) or name
+        if rel != "index.html" and name and name.lower() not in title.lower():
+            title = f"{title} — {name}"
+    description = str(override.get("description", "") or "").strip()
+    if not description:
+        item = _item_for(data, rel)
+        description = re.sub(r"\s+", " ", str((item or {}).get("description", "") or "")).strip()[:MAX_DESCRIPTION] or _description(data)
+    image = str(override.get("image", "") or "").strip()
+    if not image:
+        match = re.search(r'<img[^>]+src="([^"]+)"', page_html)
+        if match and match.group(1).startswith(("http://", "https://")):
+            image = match.group(1)
+    return {"title": title, "description": description, "image": image, "noindex": bool(override.get("noindex"))}
+
+
 def _page_url(base: str, rel: str) -> str:
     return base + "/" if rel == "index.html" else f"{base}/{rel}"
 
 
-def _head_tags(domain: str, data: dict, base: str, rel: str, title: str, page_html: str) -> str:
+def _head_tags(domain: str, data: dict, base: str, rel: str, meta: dict) -> str:
     site = data.get("site", {}) or {}
-    description = _description(data)
+    title, description, image = meta["title"], meta["description"], meta["image"]
     url = _page_url(base, rel)
-    site_name = str((site.get("header", {}) or {}).get("content") or site.get("title") or domain)
-    image = ""
-    match = re.search(r'<img[^>]+src="([^"]+)"', page_html)
-    if match and match.group(1).startswith(("http://", "https://")):
-        image = match.group(1)
+    site_name = _site_name(domain, data)
     tags = [
         f'<link rel="canonical" href="{html.escape(url, quote=True)}">',
         f'<meta name="description" content="{html.escape(description, quote=True)}">',
@@ -87,10 +168,12 @@ def _head_tags(domain: str, data: dict, base: str, rel: str, title: str, page_ht
         f'<meta property="og:title" content="{html.escape(title, quote=True)}">',
         f'<meta property="og:description" content="{html.escape(description, quote=True)}">',
         f'<meta property="og:url" content="{html.escape(url, quote=True)}">',
-        '<meta name="twitter:card" content="summary">',
+        f'<meta name="twitter:card" content="{"summary_large_image" if image else "summary"}">',
         f'<meta name="twitter:title" content="{html.escape(title, quote=True)}">',
         f'<meta name="twitter:description" content="{html.escape(description, quote=True)}">',
     ]
+    if meta["noindex"]:
+        tags.append('<meta name="robots" content="noindex,follow">')
     if image:
         tags.append(f'<meta property="og:image" content="{html.escape(image, quote=True)}">')
         tags.append(f'<meta name="twitter:image" content="{html.escape(image, quote=True)}">')
@@ -161,9 +244,11 @@ def apply(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:
         if not _is_html(content):
             out[rel] = content
             continue
-        html_rels.append(rel)
-        tags = _head_tags(domain, data, base, rel, _title(content), content)
-        out[rel] = _inject_head(content, tags)
+        meta = page_meta(domain, data, rel, content)
+        if not meta["noindex"]:
+            html_rels.append(rel)
+        content = re.sub(r"<title>.*?</title>", lambda _m: f"<title>{html.escape(meta['title'])}</title>", content, count=1, flags=re.S)
+        out[rel] = _inject_head(content, _head_tags(domain, data, base, rel, meta))
     out["sitemap.xml"] = sitemap_xml(base, html_rels)
     custom = seo.get("robots")
     out["robots.txt"] = custom if isinstance(custom, str) and custom.strip() else robots_txt(base)

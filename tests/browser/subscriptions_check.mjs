@@ -156,6 +156,30 @@ async function main() {
   const onSite = await api(`/api/sites/${created.data.site.domain}/share`, null, login.data.token, "GET");
   check("whatsapp: ligar o botão no site grava a opção", onSite.data.whatsapp === true);
 
+  // Tracking and per-page SEO on the site screen (openspec: add-tracking-integrations-and-seo, 4).
+  await user.evaluate(`location.hash = '#/site/${created.data.site.domain}'`);
+  const trackShown = await waitFor(user.evaluate, `!!document.querySelector('[data-testid=tracking] [data-field=gtm]')`);
+  const typeInto = (sel, value) => user.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(sel)}); i.value = ${JSON.stringify(value)}; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  check("rastreamento: os campos de GTM e Pixel aparecem", trackShown && !!(await user.evaluate(`document.querySelector('[data-testid=tracking] [data-field=pixel]')`)));
+  await typeInto("[data-testid=tracking] [data-field=gtm]", "UA-1");
+  await user.evaluate(`document.querySelector('[data-testid=tracking-save]').click()`);
+  await sleep(1500);
+  check("rastreamento: ID inválido é recusado e nada é salvo", (await api(`/api/sites/${created.data.site.domain}/tracking`, null, login.data.token, "GET")).data.tracking.gtm === "");
+  await typeInto("[data-testid=tracking] [data-field=gtm]", "gtm-abc1234");
+  await user.evaluate(`document.querySelector('[data-testid=tracking-save]').click()`);
+  await sleep(2500);
+  check("rastreamento: ID válido é salvo em maiúsculas", (await api(`/api/sites/${created.data.site.domain}/tracking`, null, login.data.token, "GET")).data.tracking.gtm === "GTM-ABC1234");
+  const seoShown = await waitFor(user.evaluate, `!!document.querySelector('[data-seo-page="index.html"]')`);
+  check("SEO: cada página tem campos próprios", seoShown && !!(await user.evaluate(`document.querySelector('[data-seo-page="index.html"] [data-field=title]')`)));
+  await typeInto('[data-seo-page="index.html"] [data-field=title]', "Meu salão — Centro");
+  check("SEO: o contador e a pré-visualização acompanham o que é digitado", (await user.evaluate(`document.querySelector('[data-seo-page="index.html"] [data-counter=title]').innerText`)).includes("18/70") && (await user.evaluate(`document.querySelector('[data-seo-page="index.html"] [data-preview=google]').innerText`)).includes("Meu salão — Centro"));
+  await user.evaluate(`document.querySelector('[data-seo-page="index.html"] [data-field=noindex]').click()`);
+  await user.evaluate(`document.querySelector('[data-testid=seo-save]').click()`);
+  await sleep(3000);
+  const seoSaved = await api(`/api/sites/${created.data.site.domain}/seo/pages`, null, login.data.token, "GET");
+  const home = seoSaved.data.pages.find((p) => p.path === "index.html");
+  check("SEO: salvar grava título e noindex no servidor", home.override.title === "Meu salão — Centro" && home.noindex === true);
+
   // The administrator's screen.
   const adm = await openPage();
   await signIn(adm.send, adm.evaluate, admin.data.token, "#/admin-subscriptions");

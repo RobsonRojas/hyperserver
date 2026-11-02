@@ -429,6 +429,7 @@ void worker_process(int server_fd, int worker_slot) {
         api::set_request_is_https(api::forwarded_proto_is_https(request));
         // Rejected requests keep the strict CSP; only parsed /admin requests get the panel policy.
         api::set_request_is_panel(false);
+        api::set_request_is_site(false);
         api::set_request_idempotency_key("");
 
         // Rejected requests are logged with a best-effort method and path,
@@ -668,6 +669,7 @@ void worker_process(int server_fd, int worker_slot) {
                 if (engine_dir.empty() || !api::valid_domain(domain)) {
                     api::send_response(new_socket, not_found_response());
                 } else {
+                    api::set_request_is_site(true);
                     std::string resolved = api::safe_join(engine_dir + "/output", domain + sub);
                     if (site_blocked(domain, sub)) {
                         serve_gone(new_socket);
@@ -709,6 +711,7 @@ void worker_process(int server_fd, int worker_slot) {
                     }
                 }
 
+                api::set_request_is_site(true);
                 std::string base_dir = engine_dir.empty()
                     ? std::string("/tmp/superserver_deploy/current/ai-landing-engine/output")
                     : engine_dir + "/output";
