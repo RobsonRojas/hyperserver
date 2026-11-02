@@ -17,7 +17,8 @@
 #   6. optionally moves an existing hosting_admin.sqlite into shared/ (MIGRATE_DB=/path/to.sqlite)
 #
 # What `deploy` does: delegates to ops/deploy-release.sh <sha> (build, candidate boot on
-# HEALTH_PORT+1, atomic switch, /healthz check, automatic rollback), then syncs ops/ to
+# HEALTH_PORT+1, atomic switch, /healthz check, automatic rollback) on an export of the commit
+# (git archive, so the repository may live anywhere, even under /root), then syncs ops/ to
 # APP_ROOT/ops so rollback.sh is available on the server (docs: ops/DEPLOY.md).
 #
 # Environment overrides: APP_ROOT (/opt/superserver), DEPLOY_USER (deploy), SERVICE
@@ -183,21 +184,32 @@ do_deploy() {
   local ref="${DEPLOY_REF:-HEAD}" sha
   command -v git >/dev/null || die "git not found"
   sha="$(git -C "$REPO" rev-parse --short=12 "$ref")" || die "cannot resolve git ref $ref"
-  if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
-    warn "working tree has uncommitted changes; the release is built from the working tree, not from $sha"
-  fi
   [ -d "$APP_ROOT/shared" ] || die "$APP_ROOT/shared missing: run '$0 setup' first"
+  if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
+    warn "uncommitted changes are NOT deployed: the release is built from commit $sha"
+  fi
+
+  # Build from an export of the commit placed in a directory owned by the deploy user. The
+  # repository itself may be unreadable to that user (for example under /root) and a build in
+  # place would write into it.
+  local src="$APP_ROOT/shared/src/$sha"
+  as_root rm -rf "$APP_ROOT/shared/src"
+  as_root mkdir -p "$src"
+  git -C "$REPO" archive "$sha" | as_root tar -x -C "$src"
+  as_root chown -R "$DEPLOY_USER:$DEPLOY_USER" "$APP_ROOT/shared/src"
 
   # The deploy runs as the deploy user so files in APP_ROOT keep the right owner.
   local runner=()
   if [ "$(id -un)" != "$DEPLOY_USER" ]; then
-    runner=(as_root sudo -u "$DEPLOY_USER" -H)
-    [ "$(id -u)" -eq 0 ] || runner=(sudo -u "$DEPLOY_USER" -H)
+    runner=(sudo -u "$DEPLOY_USER" -H)
   fi
   log "deploying $sha"
-  # APP_ROOT/SERVICE are passed through env; SYSTEMCTL defaults to `sudo -n systemctl` (see sudoers rule).
+  # SYSTEMCTL defaults to `sudo -n systemctl` (see the sudoers rule installed by setup).
+  # cd / first: the caller's directory (for example under /root) may be unreadable to the deploy user.
+  cd /
   "${runner[@]}" env APP_ROOT="$APP_ROOT" SERVICE="$SERVICE" HEALTH_PORT="$HEALTH_PORT" \
-    SOURCE_DIR="$REPO" "$REPO/ops/deploy-release.sh" "$sha"
+    SOURCE_DIR="$src" "$src/ops/deploy-release.sh" "$sha"
+  as_root rm -rf "$APP_ROOT/shared/src"
 
   # Keep ops/ (rollback.sh and friends) next to the releases, as ops/DEPLOY.md documents.
   if [ -w "$APP_ROOT/ops" ] || [ "$(id -u)" -eq 0 ]; then

@@ -111,9 +111,10 @@ Arquivos já existentes (`edge.env`, units, sudoers) nunca são sobrescritos: se
 o script avisa e deixa como está.
 
 **`deploy`** resolve `DEPLOY_REF` (padrão `HEAD`) para um SHA, roda `deploy-release.sh` como
-usuário `deploy` e copia `ops/` para `/opt/superserver/ops`, onde o `rollback.sh` fica. A
-release é construída a partir da árvore de trabalho; o script avisa se houver mudanças
-não commitadas.
+usuário `deploy` sobre uma exportação do commit (`git archive` para `shared/src/`, removida
+no fim), então o repositório pode ficar em qualquer lugar, inclusive em `/root`. Depois copia
+`ops/` para `/opt/superserver/ops`, onde o `rollback.sh` fica. Mudanças não commitadas não
+entram na release; o script avisa se houver.
 
 Variáveis: `APP_ROOT`, `DEPLOY_USER`, `SERVICE`, `ENV_DIR`, `HEALTH_PORT`, `MIGRATE_DB`,
 `DEPLOY_REF`, `SKIP_PACKAGES=1`, `SKIP_BACKUP_TIMERS=1`.
