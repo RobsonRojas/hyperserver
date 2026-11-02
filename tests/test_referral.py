@@ -69,11 +69,13 @@ class ReferralTests(unittest.TestCase):
         self.assertEqual(status, 200, data)
         return data
 
-    def pay(self, account):
+    def pay(self, account, charge=None):
         sid = "sub_" + uuid.uuid4().hex[:10]
         ts.Stub.subs[sid] = ts.make_sub(sid, account, "price_pro")
         webhook(ts.event("checkout.session.completed", {"client_reference_id": str(account), "subscription": sid, "customer": "cus_" + sid}))
         inv = {"id": "in_" + uuid.uuid4().hex[:8], "subscription": sid, "status": "paid", "amount_paid": 4900, "currency": "brl"}
+        if charge:
+            inv["charge"] = charge
         ev = ts.event("invoice.paid", inv)
         self.assertEqual(webhook(ev)[0], 200)
         return ev, sid
@@ -151,6 +153,76 @@ class ReferralTests(unittest.TestCase):
         a, _ = self.register(port=PORT + 1)
         status, data = call("GET", "/api/referrals", token=a, port=PORT + 1)
         self.assertEqual((status, data["enabled"]), (200, False))
+
+    # --- lifecycle (openspec: complete-referral-lifecycle) ---
+    def referral_id(self, referred):
+        import sqlite3
+        db = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"), timeout=10)
+        row = db.execute("SELECT id FROM referrals WHERE referred_id = ?", (referred,)).fetchone()
+        db.close()
+        return row[0]
+
+    def test_10_refund_reverses_the_reward_once(self):
+        a, _ = self.register()
+        _, invited = self.register(ref=self.referrals(a)["code"])
+        ev, _ = self.pay(invited)
+        self.assertEqual(self.referrals(a)["balance_cents"], 1500)
+        invoice = ev["data"]["object"]["id"]
+        refund = ts.event("charge.refunded", {"id": "ch_r", "invoice": invoice})
+        webhook(refund)
+        webhook(ts.event("charge.refunded", {"id": "ch_r", "invoice": invoice}))
+        data = self.referrals(a)
+        self.assertEqual((data["balance_cents"], data["invitations"][0]["status"]), (0, "reversed"))
+
+    def test_11_admin_approves_a_flagged_referral_and_the_reward_is_granted_once(self):
+        name = "ap" + uuid.uuid4().hex[:6]
+        a, _ = self.register(email=f"{name}@example.test")
+        _, invited = self.register(email=f"{name}+x@example.test", ref=self.referrals(a)["code"])
+        self.pay(invited)
+        self.assertEqual(self.referrals(a)["balance_cents"], 0)
+        rid = self.referral_id(invited)
+        self.assertEqual(call("POST", f"/api/admin/referrals/{rid}/approve", {}, a, port=PORT)[0], 403)
+        status, data = call("POST", f"/api/admin/referrals/{rid}/approve", {}, self.admin, port=PORT)
+        self.assertEqual((status, data["status"]), (200, "approved"))
+        self.assertEqual(self.referrals(a)["balance_cents"], 1500)
+        self.assertEqual(call("POST", f"/api/admin/referrals/{rid}/approve", {}, self.admin, port=PORT)[0], 409)
+        self.assertEqual(self.referrals(a)["balance_cents"], 1500)
+
+    def test_12_admin_rejects_a_flagged_referral_and_it_never_rewards(self):
+        name = "rj" + uuid.uuid4().hex[:6]
+        a, _ = self.register(email=f"{name}@example.test")
+        _, invited = self.register(email=f"{name}+y@example.test", ref=self.referrals(a)["code"])
+        rid = self.referral_id(invited)
+        status, data = call("POST", f"/api/admin/referrals/{rid}/reject", {}, self.admin, port=PORT)
+        self.assertEqual((status, data["status"]), (200, "rejected"))
+        self.pay(invited)
+        data = self.referrals(a)
+        self.assertEqual((data["balance_cents"], data["invitations"][0]["status"]), (0, "rejected"))
+
+    def test_13_the_same_card_sends_the_referral_to_review(self):
+        a, referrer = self.register()
+        ts.Stub.charges["ch_ref_a"] = "fp_shared_card"
+        ts.Stub.charges["ch_ref_b"] = "fp_shared_card"
+        self.pay(referrer, charge="ch_ref_a")
+        _, invited = self.register(ref=self.referrals(a)["code"])
+        self.pay(invited, charge="ch_ref_b")
+        data = self.referrals(a)
+        self.assertEqual((data["balance_cents"], data["invitations"][0]["status"]), (0, "review"))
+
+    def test_14_a_different_card_is_rewarded_and_only_a_hash_is_stored(self):
+        import sqlite3
+        a, referrer = self.register()
+        ts.Stub.charges["ch_diff_a"] = "fp_one"
+        ts.Stub.charges["ch_diff_b"] = "fp_two"
+        self.pay(referrer, charge="ch_diff_a")
+        _, invited = self.register(ref=self.referrals(a)["code"])
+        self.pay(invited, charge="ch_diff_b")
+        self.assertEqual(self.referrals(a)["balance_cents"], 1500)
+        db = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"), timeout=10)
+        hashes = [r[0] for r in db.execute("SELECT card_hash FROM account_cards WHERE account_id IN (?, ?)", (referrer, invited))]
+        db.close()
+        self.assertEqual(len(hashes), 2)
+        self.assertTrue(all(len(h) == 64 and "fp_" not in h for h in hashes))
 
 
 if __name__ == "__main__":

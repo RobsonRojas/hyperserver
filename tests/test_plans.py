@@ -47,7 +47,8 @@ def call(method, path, body=None, token=None, port=PORT):
 def start_edge(port, workdir, extra):
     env = dict(os.environ, EDGE_PORT=str(port), EDGE_DEV_MODE="1", DEPLOY_SECRET="plans-test",
                EDGE_RATE_LIMIT_MAX="1000", LLM_ENABLED="false", ADMIN_USERNAME=ADMIN_USER,
-               ADMIN_PASSWORD=ADMIN_PASS, **extra)
+               ADMIN_PASSWORD=ADMIN_PASS)
+    env.update(extra)  # a test may override any default, for example the rate limit
     proc = subprocess.Popen([BINARY], cwd=workdir, env=env, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
     deadline = time.time() + 10

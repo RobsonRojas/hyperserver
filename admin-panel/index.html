@@ -4,8 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SuperServer — Plataforma</title>
-    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="/admin/vendor/panel.315b76ff.css">
+    <script src="/admin/vendor/vue-3.5.13.global.prod.js"></script>
 </head>
 <body class="bg-gray-100 font-sans leading-normal tracking-normal">
 
@@ -24,7 +24,7 @@
                 <label for="login-password" class="block text-gray-700 font-bold mb-2">Senha</label>
                 <password-field id="login-password" v-model="loginForm.password" autocomplete="current-password"></password-field>
             </div>
-            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Entrar</button>
+            <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded w-full" type="submit">Entrar</button>
             <div class="flex justify-between mt-4 text-sm">
                 <a href="#/register" class="text-blue-600 hover:underline">Criar conta</a>
                 <a href="#/forgot" class="text-blue-600 hover:underline">Esqueci a senha</a>
@@ -54,7 +54,7 @@
                     <a href="/privacy" target="_blank" class="text-blue-600 hover:underline">Política de Privacidade</a>
                     (LGPD).</span>
             </label>
-            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Cadastrar</button>
+            <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded w-full" type="submit">Cadastrar</button>
             <p class="text-sm mt-4 text-center"><a href="#/login" class="text-blue-600 hover:underline">Já tenho conta</a></p>
         </form>
     </div>
@@ -67,7 +67,7 @@
                 <label class="block text-gray-700 font-bold mb-2">Usuário ou e-mail</label>
                 <input v-model="recoveryForm.login" class="shadow border rounded w-full py-2 px-3" type="text" required>
             </div>
-            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Enviar</button>
+            <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded w-full" type="submit">Enviar</button>
             <div v-if="recoveryToken" class="mt-4 text-sm bg-gray-50 border rounded p-3">
                 <p class="mb-2">Token de recuperação (nenhum serviço de e-mail está configurado neste ambiente):</p>
                 <code class="block break-all text-xs mb-2">{{ recoveryToken }}</code>
@@ -85,7 +85,7 @@
                 <label for="reset-password" class="block text-gray-700 font-bold mb-2">Nova senha</label>
                 <password-field id="reset-password" v-model="resetForm.password" autocomplete="new-password"></password-field>
             </div>
-            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded w-full" type="submit">Salvar</button>
+            <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded w-full" type="submit">Salvar</button>
             <p class="text-sm mt-4 text-center"><a href="#/login" class="text-blue-600 hover:underline">Voltar ao login</a></p>
         </form>
     </div>
@@ -107,7 +107,7 @@
                 <a v-if="user.is_admin" href="#/admin-affiliates" class="text-gray-700 hover:text-blue-600">Gestão de afiliados</a>
                 <a v-if="user.is_admin" href="#/admin-subscriptions" class="text-gray-700 hover:text-blue-600">Assinaturas</a>
                 <a href="#/lgpd" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Privacidade</a>
-                <button @click="logout" class="bg-red-500 hover:bg-red-700 text-white px-3 py-1 rounded min-h-[44px]">Sair</button>
+                <button @click="logout" class="bg-red-600 hover:bg-red-800 text-white px-3 py-1 rounded min-h-[44px]">Sair</button>
             </nav>
         </header>
 
@@ -146,7 +146,7 @@
                         <label class="block text-gray-700 font-bold mb-1">E-mail</label>
                         <input v-model="profileForm.email" class="shadow border rounded w-full py-2 px-3" type="email">
                     </div>
-                    <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded" type="submit">Salvar</button>
+                    <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded" type="submit">Salvar</button>
                 </form>
             </section>
 
@@ -162,7 +162,7 @@
                         <label for="change-new-password" class="block text-gray-700 font-bold mb-1">Nova senha</label>
                         <password-field id="change-new-password" v-model="passwordForm.next" autocomplete="new-password"></password-field>
                     </div>
-                    <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded" type="submit">Alterar</button>
+                    <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded" type="submit">Alterar</button>
                 </form>
             </section>
 
@@ -170,7 +170,7 @@
             <section v-else-if="view === 'sites'">
                 <div class="flex justify-between items-center mb-4">
                     <h2 class="text-2xl font-bold">Meus sites</h2>
-                    <a href="#/sites/create" class="bg-green-500 hover:bg-green-700 text-white font-bold py-2 px-4 rounded">Criar site</a>
+                    <a href="#/sites/create" class="bg-green-700 hover:bg-green-800 text-white font-bold py-2 px-4 rounded">Criar site</a>
                 </div>
                 <div v-if="sites.length === 0" class="text-gray-600 border rounded p-6 text-center">
                     Você ainda não criou nenhum site. Clique em “Criar site” para começar.
@@ -283,7 +283,7 @@
 
                         <div class="flex gap-3">
                             <button type="button" @click="previewEditor" :disabled="editor.busy" class="bg-gray-200 hover:bg-gray-300 font-bold py-2 px-4 rounded disabled:opacity-50">Pré-visualizar</button>
-                            <button type="submit" :disabled="editor.busy || !editorDirty" class="bg-green-500 hover:bg-green-700 disabled:opacity-50 text-white font-bold py-2 px-4 rounded">Salvar</button>
+                            <button type="submit" :disabled="editor.busy || !editorDirty" class="bg-green-700 hover:bg-green-800 disabled:opacity-50 text-white font-bold py-2 px-4 rounded">Salvar</button>
                         </div>
                     </form>
 
@@ -315,7 +315,7 @@
                         <label class="block text-gray-700 font-bold mb-1">Nome do site</label>
                         <input v-model="siteForm.name" class="shadow border rounded w-full py-2 px-3" type="text" required>
                     </div>
-                    <button :disabled="!selectedTemplate" class="bg-green-500 hover:bg-green-700 disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="submit">
+                    <button :disabled="!selectedTemplate" class="bg-green-700 hover:bg-green-800 disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="submit">
                         Criar site
                     </button>
                 </form>
@@ -366,7 +366,7 @@
                         </label>
                         <div class="flex gap-3">
                             <button @click="confirmImport" :disabled="!importForm.statement || importBusy"
-                                    class="bg-green-500 hover:bg-green-700 disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="button">
+                                    class="bg-green-700 hover:bg-green-800 disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="button">
                                 {{ importBusy ? 'Criando…' : 'Criar site importado' }}
                             </button>
                             <button @click="cancelImport" :disabled="importBusy" class="border py-2 px-4 rounded" type="button">Cancelar</button>
@@ -391,7 +391,7 @@
                 </div>
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
                     <div class="lg:col-span-2 border rounded overflow-hidden bg-white">
-                        <iframe :key="frameKey" :src="'/site/' + currentSite.domain + '/index.html'" class="w-full" style="height: 70vh"></iframe>
+                        <iframe title="Pré-visualização do site" :key="frameKey" :src="'/site/' + currentSite.domain + '/index.html'" class="w-full" style="height: 70vh"></iframe>
                     </div>
                     <div class="lg:col-span-2 border rounded p-4 bg-white" data-testid="seo-pages">
                         <h3 class="font-semibold mb-1">SEO das páginas</h3>
@@ -419,7 +419,7 @@
                                 </div>
                             </div>
                         </div>
-                        <button @click="saveSeoPages" class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded" data-testid="seo-save">Salvar SEO das páginas</button>
+                        <button @click="saveSeoPages" class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded" data-testid="seo-save">Salvar SEO das páginas</button>
                     </div>
                     <aside class="border rounded p-4 bg-gray-50 flex flex-col">
                         <label class="flex items-start gap-2 text-sm mb-4 pb-4 border-b" data-testid="gallery-optin">
@@ -440,7 +440,7 @@
                                 <input v-model="trackingForm.gtm" placeholder="GTM-XXXXXXX" class="border rounded w-full px-2 py-1" data-field="gtm" autocomplete="off"></label>
                             <label class="block mt-2">Meta Pixel (ID numérico)
                                 <input v-model="trackingForm.pixel" placeholder="1234567890" class="border rounded w-full px-2 py-1" data-field="pixel" autocomplete="off"></label>
-                            <button @click="saveTracking" class="mt-2 bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded" data-testid="tracking-save">Salvar rastreamento</button>
+                            <button @click="saveTracking" class="mt-2 bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded" data-testid="tracking-save">Salvar rastreamento</button>
                         </div>
                         <div class="text-sm mb-4 pb-4 border-b" data-testid="whatsapp-share">
                             <strong>Compartilhar no WhatsApp</strong>
@@ -448,7 +448,7 @@
                             <label v-if="referrals.enabled" class="flex items-center gap-2 mt-1">
                                 <input type="checkbox" v-model="shareIncludeRef" data-testid="share-include-ref"> Incluir meu link de indicação
                             </label>
-                            <a :href="whatsappLink" target="_blank" rel="noopener" class="inline-block mt-2 bg-green-600 hover:bg-green-700 text-white font-semibold py-1 px-3 rounded" data-testid="share-open">Abrir o WhatsApp</a>
+                            <a :href="whatsappLink" target="_blank" rel="noopener" class="inline-block mt-2 bg-green-700 hover:bg-green-800 text-white font-semibold py-1 px-3 rounded" data-testid="share-open">Abrir o WhatsApp</a>
                             <label class="flex items-start gap-2 mt-3">
                                 <input type="checkbox" :checked="shareOnSite" @change="setShareOnSite($event.target.checked)" class="mt-1" data-testid="share-on-site">
                                 <span>Mostrar um botão de compartilhar no próprio site<br><span class="text-gray-500">Visitantes compartilham a página no WhatsApp, sem scripts de terceiros.</span></span>
@@ -458,7 +458,7 @@
                         <p class="text-xs text-gray-500 mb-3">Descreva a alteração (ex.: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”).</p>
                         <form @submit.prevent="sendInstruction" class="flex flex-col gap-2">
                             <textarea v-model="agentForm.instruction" rows="3" class="shadow border rounded w-full p-2 text-sm" placeholder="Sua instrução…" required></textarea>
-                            <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded" type="submit">Aplicar</button>
+                            <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded" type="submit">Aplicar</button>
                         </form>
                         <div v-if="agentResult" class="mt-3 text-xs bg-white border rounded p-2">
                             <p class="font-semibold text-green-700 mb-1">{{ agentResult.summary || 'Alteração aplicada' }}</p>
@@ -474,7 +474,7 @@
                     <form @submit.prevent="addDomain" class="flex flex-col sm:flex-row gap-2 mb-3">
                         <input v-model="domainForm.value" type="text" placeholder="exemplo.com ou promo.exemplo.com"
                                class="shadow border rounded w-full py-2 px-3 text-sm">
-                        <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded text-sm whitespace-nowrap" type="submit">Adicionar</button>
+                        <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded text-sm whitespace-nowrap" type="submit">Adicionar</button>
                     </form>
                     <ul v-if="siteDomains.length" class="divide-y border rounded mb-3">
                         <li v-for="d in siteDomains" :key="d.id" class="flex justify-between items-center p-3 text-sm">
@@ -515,9 +515,9 @@
                         </div>
                     </div>
                     <div v-if="billing.provider === 'stripe'" class="flex flex-wrap gap-2 mt-4">
-                        <button @click="openPortal" class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded">Atualizar cartão</button>
-                        <button v-if="!billing.cancel_at_period_end" @click="cancelSubscription" class="bg-red-500 hover:bg-red-700 text-white py-1 px-3 rounded" data-testid="cancel-button">Cancelar ao fim do período</button>
-                        <button v-else @click="resumeSubscription" class="bg-green-600 hover:bg-green-700 text-white py-1 px-3 rounded" data-testid="resume-button">Reativar assinatura</button>
+                        <button @click="openPortal" class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded">Atualizar cartão</button>
+                        <button v-if="!billing.cancel_at_period_end" @click="cancelSubscription" class="bg-red-600 hover:bg-red-800 text-white py-1 px-3 rounded" data-testid="cancel-button">Cancelar ao fim do período</button>
+                        <button v-else @click="resumeSubscription" class="bg-green-700 hover:bg-green-800 text-white py-1 px-3 rounded" data-testid="resume-button">Reativar assinatura</button>
                     </div>
                 </div>
 
@@ -538,7 +538,7 @@
                             <div class="font-semibold">{{ p.name }}</div>
                             <div class="text-sm text-gray-600">{{ money(p.price_cents, p.currency) }}/mês</div>
                             <button v-if="p.code !== billing.plan && p.purchasable" @click="choosePlan(p.code)"
-                                    class="mt-2 bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded text-sm" :data-choose="p.code">
+                                    class="mt-2 bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded text-sm" :data-choose="p.code">
                                 {{ billing.provider === 'stripe' ? 'Mudar para este plano' : 'Assinar' }}
                             </button>
                             <span v-else-if="p.code === billing.plan" class="inline-block mt-2 text-sm text-green-700">Plano atual</span>
@@ -549,7 +549,7 @@
                 <div class="border rounded p-4">
                     <h3 class="font-semibold mb-2">Faturas</h3>
                     <p v-if="!billing.invoices || billing.invoices.length === 0" class="text-sm text-gray-500">Nenhuma fatura ainda.</p>
-                    <div v-else class="overflow-x-auto"><table class="w-full text-sm min-w-[34rem]">
+                    <div v-else class="overflow-x-auto" tabindex="0" role="region" aria-label="Tabela com rolagem horizontal"><table class="w-full text-sm min-w-[34rem]">
                         <tr v-for="(i, idx) in billing.invoices" :key="idx" class="border-t">
                             <td class="py-1">{{ i.issued_at }}</td>
                             <td>{{ money(i.amount_cents, i.currency) }}</td>
@@ -572,9 +572,9 @@
                         <option value="past_due">Em atraso</option>
                         <option value="suspended">Suspensa</option>
                     </select>
-                    <button class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded">Buscar</button>
+                    <button class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded">Buscar</button>
                 </form>
-                <div class="overflow-x-auto"><table class="w-full text-sm border min-w-[34rem]">
+                <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Tabela com rolagem horizontal"><table class="w-full text-sm border min-w-[34rem]">
                     <thead class="bg-gray-100 text-left"><tr><th class="p-2">Usuário</th><th>Plano</th><th>Estado</th><th>Vencimento</th><th>Última fatura</th><th></th></tr></thead>
                     <tbody>
                         <tr v-for="r in adminSubs.rows" :key="r.account" class="border-t" :data-account="r.account">
@@ -602,8 +602,8 @@
                     <p class="text-sm my-2">Plano {{ adminSubs.detail.subscription.plan || '—' }} · {{ billingStatusText(adminSubs.detail.subscription.status) }}
                         <span v-if="adminSubs.detail.subscription.period_end"> · até {{ adminSubs.detail.subscription.period_end }}</span></p>
                     <div class="flex gap-2 mb-3">
-                        <button @click="adminSyncSubscription" class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded text-sm" data-testid="admin-sync">Sincronizar com a Stripe</button>
-                        <button @click="adminCancelSubscription" class="bg-red-500 hover:bg-red-700 text-white py-1 px-3 rounded text-sm" data-testid="admin-cancel">Cancelar assinatura</button>
+                        <button @click="adminSyncSubscription" class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded text-sm" data-testid="admin-sync">Sincronizar com a Stripe</button>
+                        <button @click="adminCancelSubscription" class="bg-red-600 hover:bg-red-800 text-white py-1 px-3 rounded text-sm" data-testid="admin-cancel">Cancelar assinatura</button>
                     </div>
                     <h4 class="font-semibold text-sm">Faturas</h4>
                     <ul class="text-sm mb-2"><li v-for="(i, idx) in adminSubs.detail.invoices" :key="idx">{{ i.issued_at }} — {{ money(i.amount_cents, i.currency) }} — {{ i.status }}</li>
@@ -624,7 +624,7 @@
                         O crédito não vale dinheiro e há um limite de {{ referrals.monthly_cap }} recompensas por mês.</p>
                     <div class="border rounded p-3 mb-4 flex gap-2 items-center">
                         <input :value="referrals.link" readonly class="flex-1 border rounded px-2 py-1 text-sm" aria-label="Seu link de indicação" data-testid="referral-link">
-                        <button @click="copyReferralLink" class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded text-sm">Copiar</button>
+                        <button @click="copyReferralLink" class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded text-sm">Copiar</button>
                     </div>
                     <p class="mb-3">Saldo de crédito: <strong data-testid="referral-balance">{{ money(referrals.balance_cents, 'BRL') }}</strong></p>
                     <h3 class="font-semibold mb-2">Convites</h3>
@@ -643,7 +643,7 @@
                     <p class="text-gray-700 mb-3">Indique clientes e receba {{ affiliate.percent }}% de comissão sobre cada fatura paga por eles, durante {{ affiliate.months }} meses.
                         O pagamento é feito manualmente todo mês.</p>
                     <div v-if="affiliate.status === 'none'">
-                        <button @click="applyAffiliate" class="bg-blue-500 hover:bg-blue-700 text-white py-2 px-4 rounded" data-testid="affiliate-apply">Quero ser afiliado</button>
+                        <button @click="applyAffiliate" class="bg-blue-600 hover:bg-blue-800 text-white py-2 px-4 rounded" data-testid="affiliate-apply">Quero ser afiliado</button>
                     </div>
                     <p v-else-if="affiliate.status === 'pending'" class="p-3 rounded bg-amber-50 border border-amber-300" data-testid="affiliate-pending">Sua solicitação está em análise.</p>
                     <p v-else-if="affiliate.status === 'rejected'" class="p-3 rounded bg-red-50 border border-red-300">Sua solicitação não foi aprovada.</p>
@@ -654,7 +654,7 @@
                         <p class="mb-3">Indicados: <strong>{{ affiliate.referrals }}</strong> · Conversões: <strong>{{ affiliate.conversions }}</strong></p>
                         <h3 class="font-semibold mb-2">Extrato mensal</h3>
                         <p v-if="!affiliate.statement || affiliate.statement.length === 0" class="text-sm text-gray-500">Ainda sem comissões.</p>
-                        <div v-else class="overflow-x-auto"><table class="w-full text-sm min-w-[34rem]">
+                        <div v-else class="overflow-x-auto" tabindex="0" role="region" aria-label="Tabela com rolagem horizontal"><table class="w-full text-sm min-w-[34rem]">
                             <tr v-for="m in affiliate.statement" :key="m.month" class="border-t">
                                 <td class="py-1">{{ m.month }}</td><td>{{ money(m.amount_cents, 'BRL') }}</td>
                                 <td>{{ m.state === 'paid' ? 'Pago' : m.state === 'closed' ? 'Fechado, a pagar' : 'Em aberto' }}</td>
@@ -668,7 +668,7 @@
             <!-- Gestão de afiliados (openspec: add-affiliate-program, 3.2) -->
             <section v-else-if="view === 'admin-affiliates'" data-testid="admin-affiliates-screen">
                 <h2 class="text-2xl font-bold mb-4">Gestão de afiliados</h2>
-                <div class="overflow-x-auto"><table class="w-full text-sm border mb-4 min-w-[34rem]">
+                <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Tabela com rolagem horizontal"><table class="w-full text-sm border mb-4 min-w-[34rem]">
                     <thead class="bg-gray-100 text-left"><tr><th class="p-2">Usuário</th><th>Estado</th><th>Indicados</th><th>Saldo</th><th></th></tr></thead>
                     <tbody>
                         <tr v-for="a in adminAff.affiliates" :key="a.user" class="border-t" :data-affiliate="a.user">
@@ -687,11 +687,11 @@
                     <h3 class="font-semibold mb-2">Fechamento mensal</h3>
                     <form @submit.prevent="closeAffiliateMonth" class="flex gap-2 items-center">
                         <input v-model="adminAff.month" placeholder="AAAA-MM" class="border rounded px-2 py-1" aria-label="Mês" pattern="\d{4}-\d{2}">
-                        <button class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded">Fechar mês</button>
+                        <button class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded">Fechar mês</button>
                     </form>
                 </div>
                 <h3 class="font-semibold mb-2">Pagamentos</h3>
-                <div class="overflow-x-auto"><table class="w-full text-sm border min-w-[34rem]">
+                <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Tabela com rolagem horizontal"><table class="w-full text-sm border min-w-[34rem]">
                     <tr v-for="p in adminAff.payouts" :key="p.id" class="border-t" :data-payout="p.id">
                         <td class="p-2">{{ p.username }}</td><td>{{ p.month }}</td><td>{{ money(p.amount_cents, 'BRL') }}</td>
                         <td>
@@ -700,6 +700,30 @@
                         </td>
                     </tr>
                     <tr v-if="adminAff.payouts.length === 0"><td class="p-3 text-gray-500">Nenhum fechamento ainda.</td></tr>
+                </table></div>
+            </section>
+
+            <!-- Revisões de indicação e relatórios CSP (openspec: complete-referral-lifecycle, enforce-csp-policy) -->
+            <section v-else-if="view === 'admin-review'" data-testid="admin-review-screen">
+                <h2 class="text-2xl font-bold mb-4">Revisões e segurança</h2>
+                <h3 class="font-semibold mb-2">Indicações em revisão</h3>
+                <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Tabela com rolagem horizontal"><table class="w-full text-sm border mb-6 min-w-[34rem]">
+                    <tr v-for="r in adminReview.referrals" :key="r.id" class="border-t" :data-referral="r.id">
+                        <td class="p-2">{{ r.referrer }} → {{ r.referred }}</td><td>{{ r.reason }}</td><td>{{ r.created_at }}</td>
+                        <td class="space-x-2">
+                            <button @click="resolveReferral(r.id, 'approve')" class="text-green-700 hover:underline" data-action="approve">Aprovar</button>
+                            <button @click="resolveReferral(r.id, 'reject')" class="text-red-700 hover:underline" data-action="reject">Recusar</button>
+                        </td>
+                    </tr>
+                    <tr v-if="adminReview.referrals.length === 0"><td class="p-3 text-gray-500">Nenhuma indicação em revisão.</td></tr>
+                </table></div>
+                <h3 class="font-semibold mb-2">Violações da política de segurança (CSP)</h3>
+                <p class="text-xs text-gray-500 mb-2">Contagens por diretiva e origem bloqueada, sem endereços de visitantes. Para ativar a política, os números novos devem ficar em zero por 7 dias.</p>
+                <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Tabela com rolagem horizontal"><table class="w-full text-sm border min-w-[34rem]">
+                    <tr v-for="(c, idx) in adminReview.csp" :key="idx" class="border-t">
+                        <td class="p-2 font-mono">{{ c.directive }}</td><td class="font-mono">{{ c.origin }}</td><td>{{ c.count }}</td><td class="text-gray-500">{{ c.last_seen }}</td>
+                    </tr>
+                    <tr v-if="adminReview.csp.length === 0"><td class="p-3 text-gray-500">Nenhuma violação registrada.</td></tr>
                 </table></div>
             </section>
 
@@ -716,8 +740,8 @@
                     </ul>
                 </div>
                 <div class="flex gap-3">
-                    <button @click="exportData" class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">Exportar meus dados</button>
-                    <button @click="deleteAccount" class="bg-red-500 hover:bg-red-700 text-white font-bold py-2 px-4 rounded">Excluir minha conta</button>
+                    <button @click="exportData" class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded">Exportar meus dados</button>
+                    <button @click="deleteAccount" class="bg-red-600 hover:bg-red-800 text-white font-bold py-2 px-4 rounded">Excluir minha conta</button>
                 </div>
             </section>
         </main>
@@ -1218,17 +1242,20 @@ const app = createApp({
         }
 
         const loadSiteSettings = async (domain) => {
-            const g = await api('/api/sites/' + domain + '/gallery')
-            galleryOptin.value = g.ok && g.data.optin === true
-            const rep = await api('/api/sites/' + domain + '/report')
-            reportEnabled.value = !(rep.ok && rep.data.enabled === false)
+            // One request for everything the site screen shows (the server caches the engine summary).
+            const result = await api('/api/sites/' + domain + '/settings')
+            if (result.ok) {
+                const d = result.data
+                galleryOptin.value = d.gallery_optin === true
+                reportEnabled.value = d.report_enabled !== false
+                shareOnSite.value = d.whatsapp === true
+                trackingForm.gtm = d.tracking.gtm; trackingForm.pixel = d.tracking.pixel
+                trackingEnabled.value = d.tracking_enabled !== false
+                seoPages.value = mapSeoPages(d.seo_pages)
+            }
             shareMessage.value = 'Conheça o meu site:'
             shareIncludeRef.value = false
-            const sh = await api('/api/sites/' + domain + '/share')
-            shareOnSite.value = sh.ok && sh.data.whatsapp === true
             await loadReferrals()
-            await loadTracking()
-            await loadSeoPages()
         }
         const openSite = async (site) => {
             currentSite.value = site
@@ -1265,12 +1292,13 @@ const app = createApp({
             if (result.ok) { trackingForm.gtm = result.data.tracking.gtm; trackingForm.pixel = result.data.tracking.pixel; notify('Rastreamento salvo.'); frameKey.value++ }
             else notify((result.data && result.data.error) || 'Não foi possível salvar.', 'error')
         }
+        const mapSeoPages = (pages) => (pages || []).map(p => Object.assign({}, p, {
+            d_title: (p.override && p.override.title) || '', d_description: (p.override && p.override.description) || '',
+            d_image: (p.override && p.override.image) || '', d_noindex: !!(p.override && p.override.noindex) }))
         const loadSeoPages = async () => {
             const result = await api('/api/sites/' + currentSite.value.domain + '/seo/pages')
             if (!result.ok) { seoPages.value = []; return }
-            seoPages.value = result.data.pages.map(p => Object.assign({}, p, {
-                d_title: (p.override && p.override.title) || '', d_description: (p.override && p.override.description) || '',
-                d_image: (p.override && p.override.image) || '', d_noindex: !!(p.override && p.override.noindex) }))
+            seoPages.value = mapSeoPages(result.data.pages)
         }
         const saveSeoPages = async () => {
             const pages = {}
@@ -1456,6 +1484,19 @@ const app = createApp({
             if (result.ok) { notify('Pagamento registrado.'); await loadAdminAffiliates() } else handleFailure(result)
         }
 
+        // ---- Review queue and CSP counts (admin) ----
+        const adminReview = reactive({ referrals: [], csp: [] })
+        const loadAdminReview = async () => {
+            const [refs, csp] = await Promise.all([api('/api/admin/referrals?status=review'), api('/api/admin/csp-reports')])
+            adminReview.referrals = refs.ok ? refs.data.referrals : []
+            adminReview.csp = csp.ok ? csp.data.reports : []
+        }
+        const resolveReferral = async (id, action) => {
+            if (action === 'reject' && !window.confirm('Recusar esta indicação? Nenhuma recompensa será dada.')) return
+            const result = await api('/api/admin/referrals/' + id + '/' + action, { method: 'POST', body: '{}' })
+            if (result.ok) { notify(action === 'approve' ? 'Indicação aprovada.' : 'Indicação recusada.'); await loadAdminReview() } else handleFailure(result)
+        }
+
         const route = async () => {
             navOpen.value = false
             if (view.value === 'editor' && editor.value && editorDirty.value && editor.value.domain !== (window.location.hash.split('/')[2] || '')) {
@@ -1485,6 +1526,7 @@ const app = createApp({
             else if (head === 'referrals') { view.value = 'referrals'; await loadReferrals() }
             else if (head === 'affiliate') { view.value = 'affiliate'; await loadAffiliate() }
             else if (head === 'admin-affiliates') { if (user.value.is_admin) { view.value = 'admin-affiliates'; await loadAdminAffiliates() } else view.value = 'dashboard' }
+            else if (head === 'admin-review') { if (user.value.is_admin) { view.value = 'admin-review'; await loadAdminReview() } else view.value = 'dashboard' }
             else if (head === 'lgpd') { view.value = 'lgpd'; await loadConsents() }
             else view.value = 'dashboard'
             loading.value = false
@@ -1510,6 +1552,7 @@ const app = createApp({
             loadSites, loadDomains, addDomain, removeDomain, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount,
             editor, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
+            adminReview, resolveReferral,
             affiliate, adminAff, applyAffiliate, decideAffiliate, closeAffiliateMonth, payAffiliate,
             trackingForm, trackingEnabled, seoPages, saveTracking, saveSeoPages,
             shareMessage, shareIncludeRef, shareOnSite, whatsappLink, setShareOnSite,

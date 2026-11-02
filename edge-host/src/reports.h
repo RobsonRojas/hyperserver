@@ -79,15 +79,30 @@ struct Summary {
     std::vector<std::pair<std::string, long long>> top_pages;
 };
 
+// Daily rows win for the days they cover. Days not consolidated yet are counted from the raw events, so the last day of
+// the month is never missing when the job runs on the first (the raw events are kept for 48 hours).
 inline Summary summarize(sqlite3* db, const std::string& site, const Month& m) {
     Summary s;
     sqlite3_stmt* st = nullptr;
+    const char* not_rolled = " AND day NOT IN (SELECT DISTINCT day FROM analytics_daily WHERE site_domain = ?)";
     sqlite3_prepare_v2(db, "SELECT COALESCE(SUM(views), 0), COALESCE(SUM(visitors), 0) FROM analytics_daily WHERE site_domain = ? AND day BETWEEN ? AND ?", -1, &st, nullptr);
     stripe::bind_text(st, 1, site); sqlite3_bind_int64(st, 2, m.from_day); sqlite3_bind_int64(st, 3, m.to_day);
     if (sqlite3_step(st) == SQLITE_ROW) { s.views = sqlite3_column_int64(st, 0); s.visitors = sqlite3_column_int64(st, 1); }
     sqlite3_finalize(st);
-    sqlite3_prepare_v2(db, "SELECT path, SUM(views) v FROM analytics_daily WHERE site_domain = ? AND day BETWEEN ? AND ? GROUP BY path ORDER BY v DESC LIMIT 3", -1, &st, nullptr);
+    sqlite3_prepare_v2(db, (std::string("SELECT COUNT(*) FROM analytics_events WHERE site_domain = ? AND day BETWEEN ? AND ?") + not_rolled).c_str(), -1, &st, nullptr);
+    stripe::bind_text(st, 1, site); sqlite3_bind_int64(st, 2, m.from_day); sqlite3_bind_int64(st, 3, m.to_day); stripe::bind_text(st, 4, site);
+    if (sqlite3_step(st) == SQLITE_ROW) s.views += sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(db, (std::string("SELECT COALESCE(SUM(v), 0) FROM (SELECT COUNT(DISTINCT visitor_hash) v FROM analytics_events"
+                                        " WHERE site_domain = ? AND day BETWEEN ? AND ?") + not_rolled + " GROUP BY day)").c_str(), -1, &st, nullptr);
+    stripe::bind_text(st, 1, site); sqlite3_bind_int64(st, 2, m.from_day); sqlite3_bind_int64(st, 3, m.to_day); stripe::bind_text(st, 4, site);
+    if (sqlite3_step(st) == SQLITE_ROW) s.visitors += sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(db, (std::string("SELECT path, SUM(n) v FROM (SELECT path, views n FROM analytics_daily WHERE site_domain = ? AND day BETWEEN ? AND ?"
+                                        " UNION ALL SELECT path, 1 FROM analytics_events WHERE site_domain = ? AND day BETWEEN ? AND ?") + not_rolled +
+                            ") GROUP BY path ORDER BY v DESC LIMIT 3").c_str(), -1, &st, nullptr);
     stripe::bind_text(st, 1, site); sqlite3_bind_int64(st, 2, m.from_day); sqlite3_bind_int64(st, 3, m.to_day);
+    stripe::bind_text(st, 4, site); sqlite3_bind_int64(st, 5, m.from_day); sqlite3_bind_int64(st, 6, m.to_day); stripe::bind_text(st, 7, site);
     while (sqlite3_step(st) == SQLITE_ROW) s.top_pages.emplace_back(stripe::text(st, 0), sqlite3_column_int64(st, 1));
     sqlite3_finalize(st);
     sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM leads WHERE site_domain = ? AND created_at >= ? AND created_at < ?", -1, &st, nullptr);
@@ -109,9 +124,13 @@ inline std::string month_name_pt(const std::string& label) {
     return std::string(names[(mon + 11) % 12]) + " de " + label.substr(0, 4);
 }
 
+inline std::string unsubscribe_url(const std::string& site) {
+    return platform_url() + "/api/reports/unsubscribe/" + site + "/" + unsubscribe_token(site);
+}
+
 inline std::string build_body(const std::string& site_name, const std::string& site, const Month& month, const Summary& now_s,
                               const Summary& before, bool brief) {
-    std::string link = platform_url() + "/api/reports/unsubscribe/" + site + "/" + unsubscribe_token(site);
+    std::string link = unsubscribe_url(site);
     std::string body = "Olá!\n\n";
     if (brief) {
         body += "Seu site \"" + site_name + "\" não teve visitas nem contatos em " + month_name_pt(month.label) + ".\n"
@@ -185,10 +204,13 @@ inline RunCounts run_monthly(sqlite3* db, long long now) {
         std::string subject = "Relatório de " + month_name_pt(month.label) + ": " + site.name;
         int rc = -1;
         api::run_process({"python3", engine + "/mailer.py", "--to", site.email, "--subject", subject,
-                          "--body", build_body(site.name, site.domain, month, current, before, brief)}, 20, rc);
-        if (rc == 0) { record("sent", brief ? "short" : "full", true); ++counts.sent; }
-        else { record("pending", brief ? "short" : "full", true); ++counts.failed; }
+                          "--body", build_body(site.name, site.domain, month, current, before, brief),
+                          "--header", "List-Unsubscribe: <" + unsubscribe_url(site.domain) + ">",
+                          "--header", "List-Unsubscribe-Post: List-Unsubscribe=One-Click"}, 20, rc);
+        if (rc == 0) { record("sent", brief ? "short" : "full", true); ++counts.sent; api::flow_add(api::kReportsSent); }
+        else { record("pending", brief ? "short" : "full", true); ++counts.failed; api::flow_add(api::kReportsFailed); }
     }
+    api::flow_stamp_report_pass();
     return counts;
 }
 

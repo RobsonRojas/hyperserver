@@ -6,6 +6,7 @@
 // the invited account's first invoice is paid, exactly once, and never for a self-referral.
 
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 #include "api.h"
 #include "billing.h"
 #include "jobs.h"
+#include "models.h"
 #include "stripe.h"
 
 namespace growth {
@@ -147,8 +149,108 @@ inline int rewarded_this_month(sqlite3* db, long long referrer) {
     return n;
 }
 
+inline void reward_referral(sqlite3* db, long long account, const std::string& invoice = "");
+
+// ---- Card fingerprint as a fraud signal (openspec: complete-referral-lifecycle) ----
+// One provider call per paying account, ever: the hash of the fingerprint of its first charge is kept, never the fingerprint.
+inline std::string sha256_hex(const std::string& in) {
+    unsigned char out[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(in.data()), in.size(), out);
+    return stripe::hex(out, sizeof(out));
+}
+
+inline std::string card_hash_of(sqlite3* db, long long account) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT card_hash FROM account_cards WHERE account_id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account);
+    std::string h = sqlite3_step(st) == SQLITE_ROW ? stripe::text(st, 0) : "";
+    sqlite3_finalize(st);
+    return h;
+}
+
+inline std::string ensure_card_hash(sqlite3* db, long long account, const std::string& charge_id) {
+    std::string known = card_hash_of(db, account);
+    if (!known.empty() || charge_id.empty() || !stripe::enabled()) return known;
+    std::string error;
+    json charge = stripe::call("get-charge", json{{"id", charge_id}}, error);
+    std::string fingerprint = charge.value("fingerprint", "");
+    if (fingerprint.empty()) return "";
+    known = sha256_hex(fingerprint);
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO account_cards (account_id, card_hash, created_at) VALUES (?, ?, ?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account); stripe::bind_text(st, 2, known); stripe::bind_text(st, 3, api::now_string());
+    sqlite3_step(st); sqlite3_finalize(st);
+    return known;
+}
+
+// A pending referral whose invited account pays with the referrer's card goes to review instead of being rewarded.
+inline bool flag_shared_card(sqlite3* db, long long account) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT id, referrer_id FROM referrals WHERE referred_id = ? AND status = 'pending'", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account);
+    long long id = 0, referrer = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) { id = sqlite3_column_int64(st, 0); referrer = sqlite3_column_int64(st, 1); }
+    sqlite3_finalize(st);
+    if (!id) return false;
+    std::string mine = card_hash_of(db, account), theirs = card_hash_of(db, referrer);
+    if (mine.empty() || theirs.empty() || mine != theirs) return false;
+    sqlite3_prepare_v2(db, "UPDATE referrals SET status = 'review', reason = 'same card' WHERE id = ? AND status = 'pending'", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    sqlite3_step(st); sqlite3_finalize(st);
+    abuse::append_audit(db, 0, "referral_flagged", "account-" + std::to_string(account), "same card");
+    return true;
+}
+
+// The refunded invoice is the one that triggered a reward: offset it once, with a ledger entry.
+inline void reverse_referral(sqlite3* db, const std::string& invoice) {
+    if (invoice.empty()) return;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT id, referrer_id FROM referrals WHERE reward_invoice = ? AND status = 'rewarded'", -1, &st, nullptr);
+    stripe::bind_text(st, 1, invoice);
+    long long id = 0, referrer = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) { id = sqlite3_column_int64(st, 0); referrer = sqlite3_column_int64(st, 1); }
+    sqlite3_finalize(st);
+    if (!id) return;
+    std::string now = api::now_string();
+    jobs::exec(db, "BEGIN IMMEDIATE");
+    sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO credits (account_id, amount_cents, reason, referral_id, created_at)"
+                           " SELECT account_id, -amount_cents, 'referral_reversal', referral_id, ? FROM credits WHERE referral_id = ? AND reason = 'referral'", -1, &st, nullptr);
+    stripe::bind_text(st, 1, now); sqlite3_bind_int64(st, 2, id);
+    sqlite3_step(st);
+    bool wrote = sqlite3_changes(db) == 1;
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(db, "UPDATE referrals SET status = 'reversed', reason = 'invoice refunded' WHERE id = ? AND status = 'rewarded'", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, id);
+    sqlite3_step(st); sqlite3_finalize(st);
+    jobs::exec(db, "COMMIT");
+    if (wrote) abuse::append_audit(db, 0, "referral_reversed", "referral-" + std::to_string(id), "referrer " + std::to_string(referrer));
+}
+
+// Releases a referral that was held in review. Approving grants the reward at once when the invited account paid.
+inline bool resolve_review(sqlite3* db, long long referral_id, bool approve) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT referred_id FROM referrals WHERE id = ? AND status = 'review'", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, referral_id);
+    long long referred = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    if (!referred) return false;
+    sqlite3_prepare_v2(db, "UPDATE referrals SET status = ?, reason = ? WHERE id = ? AND status = 'review'", -1, &st, nullptr);
+    stripe::bind_text(st, 1, approve ? "pending" : "rejected"); stripe::bind_text(st, 2, approve ? "approved by an administrator" : "rejected by an administrator");
+    sqlite3_bind_int64(st, 3, referral_id);
+    sqlite3_step(st); sqlite3_finalize(st);
+    if (approve) {
+        std::string invoice;
+        sqlite3_prepare_v2(db, "SELECT provider_invoice_id FROM invoices WHERE account_id = ? AND status = 'paid' ORDER BY id LIMIT 1", -1, &st, nullptr);
+        sqlite3_bind_int64(st, 1, referred);
+        if (sqlite3_step(st) == SQLITE_ROW) invoice = stripe::text(st, 0);
+        sqlite3_finalize(st);
+        if (!invoice.empty()) reward_referral(db, referred, invoice);
+    }
+    return true;
+}
+
 // The invited account's first paid invoice: release the reward once.
-inline void reward_referral(sqlite3* db, long long account) {
+inline void reward_referral(sqlite3* db, long long account, const std::string& invoice) {
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(db, "SELECT id, referrer_id FROM referrals WHERE referred_id = ? AND status = 'pending'", -1, &st, nullptr);
     sqlite3_bind_int64(st, 1, account);
@@ -159,9 +261,9 @@ inline void reward_referral(sqlite3* db, long long account) {
     std::string now = api::now_string();
     bool capped = rewarded_this_month(db, referrer) >= monthly_cap();
     jobs::exec(db, "BEGIN IMMEDIATE");
-    sqlite3_prepare_v2(db, "UPDATE referrals SET status = ?, reason = ?, rewarded_at = ? WHERE id = ? AND status = 'pending'", -1, &st, nullptr);
+    sqlite3_prepare_v2(db, "UPDATE referrals SET status = ?, reason = ?, rewarded_at = ?, reward_invoice = ? WHERE id = ? AND status = 'pending'", -1, &st, nullptr);
     stripe::bind_text(st, 1, capped ? "capped" : "rewarded"); stripe::bind_text(st, 2, capped ? "monthly cap reached" : "");
-    stripe::bind_text(st, 3, now); sqlite3_bind_int64(st, 4, id);
+    stripe::bind_text(st, 3, now); stripe::bind_text(st, 4, invoice); sqlite3_bind_int64(st, 5, id);
     sqlite3_step(st);
     bool won = sqlite3_changes(db) == 1;  // a repeated event changes nothing
     sqlite3_finalize(st);
@@ -282,7 +384,7 @@ inline void accrue_commission(sqlite3* db, long long account, const std::string&
 }
 
 // A refund offsets the commission of that invoice, once.
-inline void on_invoice_refunded(sqlite3* db, const std::string& invoice) {
+inline void reverse_commission(sqlite3* db, const std::string& invoice) {
     if (!affiliates_enabled() || invoice.empty()) return;
     std::string now = api::now_string();
     sqlite3_stmt* st = nullptr;
@@ -293,8 +395,17 @@ inline void on_invoice_refunded(sqlite3* db, const std::string& invoice) {
     sqlite3_step(st); sqlite3_finalize(st);
 }
 
-inline void on_invoice_paid(sqlite3* db, long long account, const std::string& provider_invoice_id, long long amount_cents) {
-    if (referrals_enabled()) reward_referral(db, account);
+inline void on_invoice_refunded(sqlite3* db, const std::string& invoice) {
+    reverse_referral(db, invoice);
+    reverse_commission(db, invoice);
+}
+
+inline void on_invoice_paid(sqlite3* db, long long account, const std::string& provider_invoice_id, long long amount_cents,
+                            const std::string& charge_id) {
+    if (referrals_enabled()) {
+        ensure_card_hash(db, account, charge_id);
+        if (!flag_shared_card(db, account)) reward_referral(db, account, provider_invoice_id);
+    }
     accrue_commission(db, account, provider_invoice_id, amount_cents);
 }
 
@@ -308,6 +419,15 @@ inline std::string marketing_dir() {
 inline bool marketing_path(const std::string& path) {
     return path == "/segmentos" || path == "/guias" || path == "/galeria" || path == "/sitemap-marketing.xml" ||
            path.rfind("/segmentos/", 0) == 0 || path.rfind("/guias/", 0) == 0 || path.rfind("/galeria/", 0) == 0;
+}
+
+// A host with its own site (a verified custom domain, or a platform subdomain with an output folder) keeps every
+// path for that site, so the platform's marketing pages are never served over a customer's pages.
+template <class Storage>
+inline bool host_serves_own_site(Storage& db, const std::string& host, const std::string& engine_dir) {
+    if (host.empty()) return false;
+    if (!db.template get_all<CustomDomain>(sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == host)).empty()) return true;
+    return api::valid_domain(host) && !engine_dir.empty() && std::filesystem::is_directory(engine_dir + "/output/" + host);
 }
 
 // Rebuilds the pages. The gallery lists only sites whose owner opted in, that exist on disk and are not suspended.

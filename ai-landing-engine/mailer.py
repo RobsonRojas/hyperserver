@@ -30,6 +30,9 @@ SMTP_USE_SSL = os.environ.get("SMTP_USE_SSL", "false").strip().lower() in (
 )
 
 
+ALLOWED_HEADERS = {"List-Unsubscribe", "List-Unsubscribe-Post"}
+
+
 def is_configured() -> bool:
     return bool(SMTP_HOST and SMTP_FROM_EMAIL)
 
@@ -39,6 +42,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--to", required=True, help="recipient email")
     p.add_argument("--subject", required=True, help="subject")
     p.add_argument("--body", required=True, help="plain text body")
+    p.add_argument("--header", action="append", default=[], help="extra header, only List-Unsubscribe and List-Unsubscribe-Post")
     return p.parse_args()
 
 
@@ -65,6 +69,11 @@ def main() -> int:
     msg["From"] = from_addr
     msg["To"] = args.to
     msg["Subject"] = args.subject
+    for raw in args.header:
+        name, _, value = raw.partition(":")
+        name, value = name.strip(), value.strip()
+        if name in ALLOWED_HEADERS and value and "\r" not in value and "\n" not in value:
+            msg[name] = value
     msg.attach(MIMEText(args.body, "plain", "utf-8"))
 
     try:

@@ -19,9 +19,9 @@ from test_plans import BINARY, OUTPUT, call, start_edge, stop_edge  # noqa: E402
 PORT = int(os.environ.get("TEST_SEGMENTS_PORT", "18300"))
 
 
-def get(path, port=PORT):
+def get(path, port=PORT, host=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-    conn.request("GET", path)
+    conn.request("GET", path, headers={"Host": host} if host else {})
     r = conn.getresponse()
     body = r.read().decode("utf-8", "replace")
     conn.close()
@@ -122,6 +122,29 @@ class SegmentPageTests(unittest.TestCase):
         body = get("/galeria/")[2]
         self.assertNotIn(domain, body)
         self.assertIn(other, body)
+
+    # --- openspec: fix-platform-pages-on-customer-domains ---
+    def test_07_a_customer_site_host_keeps_every_path(self):
+        token = self.account()
+        domain = self.site(token)
+        for path in ("/guias/", "/galeria/", "/segmentos/", "/sitemap-marketing.xml"):
+            status, _, body = get(path, host=domain)
+            self.assertNotEqual(status, 200, path)
+            self.assertNotIn("Guias para o seu negócio", body)
+        # the platform host (and the test's loopback address) still get the pages
+        self.assertEqual(get("/guias/")[0], 200)
+        self.assertEqual(get("/guias/", host="usuario.ideiasemacao.com.br")[0], 200)
+        self.assertEqual(get("/galeria/", host="admin.ideiasemacao.com.br")[0], 200)
+
+    def test_08_a_bound_custom_domain_keeps_every_path_too(self):
+        token = self.account()
+        domain = self.site(token)
+        custom = "cliente-" + uuid.uuid4().hex[:8] + ".example.test"
+        status, data = call("POST", "/api/domains", {"site_domain": domain, "domain": custom}, token, port=PORT)
+        self.assertIn(status, (200, 201), data)
+        status, _, body = get("/guias/whatsapp-business/", host=custom)
+        self.assertNotIn("Guias para o seu negócio", body)
+        self.assertNotIn("WhatsApp Business para vender mais", body)
 
 
 if __name__ == "__main__":

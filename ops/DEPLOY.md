@@ -282,3 +282,77 @@ Para criar um template responsivo: não repita reset, tipografia nem menu (vêm 
 `repeat(auto-fill, minmax(min(100%, 16rem), 1fr))`, regras base para tela estreita e `@media (min-width: 720px)`
 para ampliar; não fixe larguras em `px` no conteúdo. O teste `tests/browser/responsive_check.mjs` mede, em 320,
 375, 768 e 1280px, rolagem horizontal, `viewport` e alvos de toque; inclua o novo template na lista `pages`.
+
+## Limites de taxa das rotas de cobrança e configuração
+
+As rotas que chamam a Stripe (`/api/billing/checkout`, `/portal`, `/subscription/*`) e as gravações que
+re-renderizam o site (tracking, compartilhamento, relatório, galeria, SEO) têm limite por usuário, no mesmo
+mecanismo das demais (`EDGE_RATE_LIMIT_MAX` vezes a escala). `BILLING_RATE_SCALE` (padrão 0,3, ou 9 por
+minuto) e `SETTINGS_RATE_SCALE` (padrão 0,5). Passou do limite: `429` com `Retry-After: 30`. Para afrouxar,
+aumente a escala; leituras não são limitadas.
+
+## Tela do site: configurações em uma chamada
+
+`GET /api/sites/<domínio>/settings` devolve tracking, WhatsApp, SEO das páginas, relatório e galeria. O resumo
+do motor fica em `site_settings_cache`, válido enquanto a página inicial do site mantém o mesmo `mtime`; qualquer
+publicação (configuração, edição de conteúdo, IA) renova na leitura seguinte. Na primeira abertura depois de uma
+mudança o site é renderizado uma vez; reabrir não inicia processo nenhum.
+
+## Eventos da Stripe fora de ordem e pendentes
+
+Um evento cuja conta não pôde ser resolvida (por exemplo, `invoice.paid` antes do `checkout.session.completed`)
+fica pendente: o webhook responde `503` e a Stripe reenvia. Depois de 5 tentativas o evento é encerrado com a nota
+`abandoned` e deixa de ser reenviado. Uma varredura diária reprocessa os pendentes com mais de 1 hora;
+`POST /api/admin/billing/reconcile` (administrador) roda a reconciliação e a varredura na hora.
+
+## Observabilidade de cobrança e crescimento
+
+Em `GET /metrics?format=prometheus`: `superserver_billing_events_total{result=applied|duplicate|invalid|pending}`,
+`superserver_provider_calls_total{result=ok|error}`, `superserver_site_reports_total{result=sent|failed}`,
+`superserver_csp_reports_total`, `superserver_billing_events_pending`,
+`superserver_billing_events_oldest_pending_age_seconds`, `superserver_site_refresh{status}` e os carimbos
+`superserver_last_reconcile_timestamp_seconds` e `superserver_last_report_pass_timestamp_seconds`. Os rótulos são só
+classes de resultado, nunca conta, site ou evento. Alertas sugeridos: `oldest_pending_age_seconds > 3600`;
+`increase(superserver_provider_calls_total{result="error"}[15m]) > 5`; `time() - last_reconcile_timestamp_seconds > 172800`
+com a Stripe ligada; `superserver_site_refresh{status="failed"} > 0`; `increase(superserver_site_reports_total{result="failed"}[1h]) > 3`.
+
+## Verificação dos pagamentos e homologação
+
+`./ops/setup-and-deploy.sh verify` tem uma seção "payments" (`ops/verify_payments.py`, somente leitura): formato
+das chaves e do segredo do webhook, modo teste ou produção coerente com os preços, existência de cada
+`STRIPE_PRICE_*` na Stripe, se a rota do webhook recusa uma chamada sem assinatura e se a reconciliação e os
+relatórios estão em dia. Chave de produção ao lado de preços de teste, ou preço inexistente, dão FAIL com o nome do plano.
+
+Roteiro de homologação em modo teste: 1) `stripe login` e `stripe listen --forward-to
+http://127.0.0.1:<porta>/api/webhooks/stripe` (copie o `whsec_…` para `STRIPE_WEBHOOK_SECRET`); 2) `verify` sem FAIL;
+3) assine pelo painel com o cartão `4242 4242 4242 4242` e confira plano, fatura e recibo; 4) `stripe trigger
+invoice.payment_failed` e veja o estado `past_due`; 5) troque de plano e cancele ao fim do ciclo; 6) `stripe trigger
+charge.refunded` e veja a reversão de indicação ou comissão. Testes de contrato opcionais, contra o modo teste:
+`STRIPE_CONTRACT_KEY=sk_test_… STRIPE_CONTRACT_PRICE=price_… STRIPE_CONTRACT_PRICE_2=price_… python3 -m unittest discover -s tests/contract -v`.
+
+## Ativos do painel
+
+O painel não usa mais CDN: o Vue (3.5.13) e o CSS do Tailwind (3.4.17, só com as classes usadas) ficam em
+`admin-panel/vendor/`, versionados. Depois de mudar classes ou a versão: `admin-panel/build/build.sh` (precisa de
+node e rede uma vez) e commite o resultado; a CI roda `build.sh --check`. A política do painel ainda permite
+`unsafe-eval`, porque o Vue compila o template no navegador (change `self-host-and-pin-panel-assets`, itens abertos).
+
+## Acessibilidade
+
+`tests/browser/a11y_check.mjs` roda o axe-core (4.10.2, versionado em `tests/browser/vendor/`) nas páginas dos
+templates, da plataforma e do painel, em 375 e 1280px, e falha em violação grave ou crítica. Exceções aceitas ficam
+em `tests/browser/a11y_exceptions.json`, cada uma com `rule`, `page` (prefixo do rótulo) e `reason`; hoje está vazia.
+
+## Indicação: estorno, revisão e cartão
+
+`charge.refunded` desfaz a recompensa (lançamento negativo no livro-razão, estado `reversed`). Casos em `review`
+(mesmo e-mail, mesmo domínio corporativo ou mesmo cartão) aparecem em "Revisões e segurança": aprovar libera a
+recompensa se o convidado já pagou; recusar encerra sem recompensa. Do cartão guarda-se só o hash SHA-256, e a
+consulta à Stripe acontece uma vez por conta pagante.
+
+## Relatório mensal: descadastro e dados
+
+O link do e-mail abre uma página de confirmação (o `GET` não muda nada, porque leitores de e-mail abrem links);
+o botão faz o `POST` e há "voltar a receber". Os relatórios levam `List-Unsubscribe` e `List-Unsubscribe-Post`
+(um clique no cliente de e-mail). O relatório soma também os eventos ainda não consolidados, então o último dia do
+mês entra mesmo quando o envio roda no dia 1.

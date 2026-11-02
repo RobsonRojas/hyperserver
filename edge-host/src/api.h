@@ -198,12 +198,11 @@ inline std::string security_header_lines() {
         : std::string("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
                       "img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; "
                       "frame-ancestors 'self'");
-    // Admin panel: Vue (global build, runtime template compilation, hence
-    // 'unsafe-eval') and the Tailwind play CDN, both from the allowlisted hosts.
+    // Admin panel: Vue (global build, runtime template compilation, hence 'unsafe-eval') and the built Tailwind CSS,
+    // both served from its own origin (admin-panel/vendor, see admin-panel/build/build.sh). No third-party host.
     static const char* csp_panel =
-        "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' "
-        "https://cdn.tailwindcss.com https://unpkg.com; "
-        "style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; "
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; "
         "form-action 'self'; frame-ancestors 'self'";
     std::string out =
@@ -213,6 +212,7 @@ inline std::string security_header_lines() {
         "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n";
     out += env_flag("CSP_ENFORCE", false) ? "Content-Security-Policy: " : "Content-Security-Policy-Report-Only: ";
     out += request_is_panel() ? std::string(csp_panel) : (request_is_site() ? csp : strict_csp);
+    out += "; report-uri /api/csp-report";
     out += "\r\n";
     if (request_is_https()) out += "Strict-Transport-Security: max-age=15552000\r\n";
     return out;
@@ -783,6 +783,9 @@ struct MetricsShared {
     unsigned long long latency_count;
     pthread_mutex_t host_mtx;   // guards the host table (process-shared)
     HostCounter hosts[kMetricsHostSlots];
+    unsigned long long flow[16];   // billing and growth flows, see Flow below
+    long long last_reconcile_ts;   // last successful Stripe reconciliation (epoch)
+    long long last_report_pass_ts; // last monthly report pass (epoch)
 };
 
 inline MetricsShared* metrics_create() {
@@ -801,6 +804,16 @@ inline MetricsShared* metrics_create() {
 }
 
 inline MetricsShared* g_metrics = nullptr;
+
+// Counters for billing and growth flows (openspec: add-billing-and-growth-observability). Outcome classes only:
+// never an account, site or event identifier.
+enum Flow { kWebhookApplied = 0, kWebhookDuplicate, kWebhookInvalid, kWebhookPending, kProviderOk, kProviderError,
+            kReportsSent, kReportsFailed, kCspReports, kFlowCount };
+inline void flow_add(int f) {
+    if (g_metrics && f >= 0 && f < kFlowCount) __atomic_add_fetch(&g_metrics->flow[f], 1ULL, __ATOMIC_RELAXED);
+}
+inline void flow_stamp_reconcile() { if (g_metrics) __atomic_store_n(&g_metrics->last_reconcile_ts, static_cast<long long>(now_epoch()), __ATOMIC_RELAXED); }
+inline void flow_stamp_report_pass() { if (g_metrics) __atomic_store_n(&g_metrics->last_report_pass_ts, static_cast<long long>(now_epoch()), __ATOMIC_RELAXED); }
 
 inline void metrics_bind(MetricsShared* m) { g_metrics = m; }
 
@@ -1006,6 +1019,24 @@ inline std::string metrics_prometheus(long long jobs_queued) {
     pthread_mutex_unlock(&g_metrics->host_mtx);
     line("# TYPE superserver_rate_limit_rejections_total counter");
     line("superserver_rate_limit_rejections_total " + std::to_string(rate_limit_rejections()));
+    auto flow = [&](int f) { return std::to_string(__atomic_load_n(&g_metrics->flow[f], __ATOMIC_RELAXED)); };
+    line("# TYPE superserver_billing_events_total counter");
+    line("superserver_billing_events_total{result=\"applied\"} " + flow(kWebhookApplied));
+    line("superserver_billing_events_total{result=\"duplicate\"} " + flow(kWebhookDuplicate));
+    line("superserver_billing_events_total{result=\"invalid\"} " + flow(kWebhookInvalid));
+    line("superserver_billing_events_total{result=\"pending\"} " + flow(kWebhookPending));
+    line("# TYPE superserver_provider_calls_total counter");
+    line("superserver_provider_calls_total{result=\"ok\"} " + flow(kProviderOk));
+    line("superserver_provider_calls_total{result=\"error\"} " + flow(kProviderError));
+    line("# TYPE superserver_site_reports_total counter");
+    line("superserver_site_reports_total{result=\"sent\"} " + flow(kReportsSent));
+    line("superserver_site_reports_total{result=\"failed\"} " + flow(kReportsFailed));
+    line("# TYPE superserver_csp_reports_total counter");
+    line("superserver_csp_reports_total " + flow(kCspReports));
+    line("# TYPE superserver_last_reconcile_timestamp_seconds gauge");
+    line("superserver_last_reconcile_timestamp_seconds " + std::to_string(__atomic_load_n(&g_metrics->last_reconcile_ts, __ATOMIC_RELAXED)));
+    line("# TYPE superserver_last_report_pass_timestamp_seconds gauge");
+    line("superserver_last_report_pass_timestamp_seconds " + std::to_string(__atomic_load_n(&g_metrics->last_report_pass_ts, __ATOMIC_RELAXED)));
     line("# TYPE superserver_jobs_queued gauge");
     line("superserver_jobs_queued " + std::to_string(jobs_queued));
     return out;

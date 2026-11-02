@@ -54,4 +54,6 @@ EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
   node "$HERE/tracking_check.mjs" || status=1
 EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
   node "$HERE/responsive_check.mjs" || status=1
+EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
+  node "$HERE/a11y_check.mjs" || status=1
 exit $status

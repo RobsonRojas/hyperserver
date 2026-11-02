@@ -559,6 +559,7 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string content_type = "application/json";
                 if (req.target.find("format=prometheus") != std::string::npos) {
                     body = api::metrics_prometheus(queued);
+                    if (queue) body += stripe::flow_gauges(queue.db);
                     content_type = "text/plain; version=0.0.4";
                 } else {
                     json doc = json::parse(api::metrics_json());
@@ -625,7 +626,7 @@ void worker_process(int server_fd, int worker_slot) {
                 }
             } else if (routes::handle_api(db, new_socket, method, path, body, auth_token, client_ip, user_agent, req.header("content-type"), req.header("stripe-signature"))) {
                 // handled by the API router
-            } else if (growth::marketing_path(path) && method == "GET") {
+            } else if (growth::marketing_path(path) && method == "GET" && !growth::host_serves_own_site(db, host_hdr, engine_dir)) {
                 // Public marketing pages (openspec: add-segment-seo-pages): built into output/.marketing, served as files.
                 std::string dir = growth::marketing_dir();
                 std::string rel = path;

@@ -45,6 +45,14 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(out["style.css"], "b{}")
         self.assertIn("tracking.js", out)
 
+    def test_consent_is_scoped_to_the_site(self):
+        # openspec: fix-tracking-consent-scope-per-site
+        out = tracking.apply("a.test", data("GTM-ABC1234", ""), {"index.html": PAGE})["index.html"]
+        self.assertIn('data-site="a.test"', out)
+        js = tracking.LOADER_JS
+        self.assertIn("'ss_consent:' + (me.getAttribute('data-site')", js)
+        self.assertNotIn("KEY = 'ss_consent';", js)
+
     def test_html_never_contacts_the_providers_before_consent(self):
         out = tracking.apply("x.test", data("GTM-ABC1234", "1234567890"), {"index.html": PAGE})["index.html"]
         for host in ("googletagmanager.com", "facebook.net", "facebook.com", "fbq("):

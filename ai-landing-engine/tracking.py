@@ -23,7 +23,7 @@ LOADER_JS = r"""// Loader for Google Tag Manager and the Meta Pixel. Runs only a
 (function () {
   var me = document.currentScript;
   if (!me) return;
-  var gtm = me.getAttribute('data-gtm') || '', px = me.getAttribute('data-pixel') || '', KEY = 'ss_consent';
+  var gtm = me.getAttribute('data-gtm') || '', px = me.getAttribute('data-pixel') || '', KEY = 'ss_consent:' + (me.getAttribute('data-site') || location.hostname);
   function read() { try { return window.localStorage.getItem(KEY); } catch (e) { return null; } }
   function save(v) { try { window.localStorage.setItem(KEY, v); } catch (e) {} }
   var started = false;
@@ -131,7 +131,7 @@ def apply(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:
             out[rel] = content
             continue
         prefix = "../" * rel.strip("/").count("/")
-        attrs = (f' data-gtm="{html.escape(gtm, quote=True)}"' if gtm else "") + (f' data-pixel="{html.escape(pixel, quote=True)}"' if pixel else "")
+        attrs = (f' data-site="{html.escape(domain, quote=True)}"') + (f' data-gtm="{html.escape(gtm, quote=True)}"' if gtm else "") + (f' data-pixel="{html.escape(pixel, quote=True)}"' if pixel else "")
         piece = _notice() + f'<script src="{prefix}{LOADER}"{attrs} defer></script>\n'
         out[rel] = content.replace("</body>", piece + "</body>", 1) if "</body>" in content else content + piece
     out[LOADER] = LOADER_JS

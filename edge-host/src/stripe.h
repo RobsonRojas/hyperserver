@@ -26,7 +26,7 @@ namespace routes {
 inline void write_entitlements_snapshot(sqlite3* db, long long account);
 }
 namespace growth {
-inline void on_invoice_paid(sqlite3* db, long long account, const std::string& provider_invoice_id, long long amount_cents);  // referral and affiliate hooks, see growth.h
+inline void on_invoice_paid(sqlite3* db, long long account, const std::string& provider_invoice_id, long long amount_cents, const std::string& charge_id);  // referral and affiliate hooks, see growth.h
 inline void on_invoice_refunded(sqlite3* db, const std::string& provider_invoice_id);
 inline void queue_badge_refresh(sqlite3* db, long long account);
 }
@@ -95,7 +95,8 @@ inline json call(const std::string& command, const json& payload, std::string& e
     std::string out = api::run_process({"python3", engine + "/stripe_client.py", command}, 25, rc, 256 * 1024, payload.dump());
     json parsed = json::parse(out, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object()) { error = "payment provider did not answer"; return json::object(); }
-    if (rc != 0 || parsed.contains("error")) { error = parsed.value("error", "payment provider error"); return json::object(); }
+    if (rc != 0 || parsed.contains("error")) { api::flow_add(api::kProviderError); error = parsed.value("error", "payment provider error"); return json::object(); }
+    api::flow_add(api::kProviderOk);
     return parsed;
 }
 
@@ -285,7 +286,7 @@ inline void record_invoice(sqlite3* db, long long account, const json& inv) {
     }
     sqlite3_step(st);
     sqlite3_finalize(st);
-    if (status == "paid" && amount > 0) growth::on_invoice_paid(db, account, provider_id, amount);
+    if (status == "paid" && amount > 0) growth::on_invoice_paid(db, account, provider_id, amount, inv.value("charge", ""));
 }
 
 inline std::string account_email(sqlite3* db, long long account) {
@@ -304,8 +305,19 @@ inline void notify(sqlite3* db, long long account, const std::string& subject, c
     api::run_process({"python3", engine + "/mailer.py", "--to", email, "--subject", subject, "--body", body}, 10, rc);
 }
 
-// Applies one verified event. Returns false when it could not be applied (it stays unapplied and is retried
-// on redelivery).
+inline long long account_from_customer(sqlite3* db, const std::string& customer) {
+    if (customer.empty()) return 0;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT account_id FROM subscriptions WHERE provider_customer_id = ? ORDER BY id DESC LIMIT 1", -1, &st, nullptr);
+    bind_text(st, 1, customer);
+    long long account = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    return account;
+}
+
+// Applies one verified event. Returns false when it could not be applied, either because Stripe was unreachable
+// or because the account could not be resolved yet (the event then stays pending and is retried: Stripe does not
+// guarantee delivery order, so an invoice can arrive before the checkout that created the subscription).
 inline bool process_event(sqlite3* db, const json& event) {
     std::string type = event.value("type", "");
     if (!event.contains("data") || !event["data"].contains("object")) return true;
@@ -317,20 +329,24 @@ inline bool process_event(sqlite3* db, const json& event) {
         try { account = std::stoll(object.value("client_reference_id", "0")); } catch (...) { account = 0; }
     } else if (type.rfind("customer.subscription.", 0) == 0) {
         stripe_sub = object.value("id", "");
-        account = account_for_stripe_subscription(db, stripe_sub);
-        if (!account && object.contains("metadata")) { try { account = std::stoll(object["metadata"].value("account_id", "0")); } catch (...) {} }
     } else if (type == "invoice.paid" || type == "invoice.payment_failed") {
         stripe_sub = object.value("subscription", "");
-        account = account_for_stripe_subscription(db, stripe_sub);
     } else if (type == "charge.refunded") {
         growth::on_invoice_refunded(db, object.value("invoice", ""));
         return true;
     } else {
         return true;  // not an event this integration uses
     }
-    if (!account || stripe_sub.empty()) return true;
+    if (stripe_sub.empty()) return true;  // not a subscription event (for example a one-off payment)
+    if (!account) account = account_for_stripe_subscription(db, stripe_sub);
+    // The current state is always read from Stripe, never taken from the event.
     json sub = call("get-subscription", json{{"id", stripe_sub}}, error);
-    if (sub.empty()) return false;  // Stripe unreachable: retry on redelivery
+    if (sub.empty()) return false;
+    if (!account && sub.contains("metadata") && sub["metadata"].is_object()) {
+        try { account = std::stoll(sub["metadata"].value("account_id", "0")); } catch (...) { account = 0; }
+    }
+    if (!account) account = account_from_customer(db, sub.value("customer", ""));
+    if (!account) return false;  // unresolved: stay pending
     sync_subscription(db, account, sub);
     if (type == "invoice.paid" || type == "invoice.payment_failed") record_invoice(db, account, object);
     if (type == "invoice.payment_failed")
@@ -365,6 +381,45 @@ inline void mark_applied(sqlite3* db, const std::string& event_id) {
     sqlite3_finalize(st);
 }
 
+constexpr int kMaxEventAttempts = 5;
+
+// Counts one failed attempt. After kMaxEventAttempts the event is closed with a note so Stripe stops retrying
+// and the sweep stops too. Returns true when it was abandoned.
+inline bool note_failure(sqlite3* db, const std::string& event_id) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "UPDATE billing_events SET attempts = attempts + 1 WHERE provider = 'stripe' AND provider_event_id = ?", -1, &st, nullptr);
+    bind_text(st, 1, event_id);
+    sqlite3_step(st); sqlite3_finalize(st);
+    sqlite3_prepare_v2(db, "SELECT attempts FROM billing_events WHERE provider = 'stripe' AND provider_event_id = ?", -1, &st, nullptr);
+    bind_text(st, 1, event_id);
+    int attempts = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : 0;
+    sqlite3_finalize(st);
+    if (attempts < kMaxEventAttempts) return false;
+    sqlite3_prepare_v2(db, "UPDATE billing_events SET applied_at = ?, note = 'abandoned: could not be applied' WHERE provider = 'stripe' AND provider_event_id = ?", -1, &st, nullptr);
+    bind_text(st, 1, api::now_string()); bind_text(st, 2, event_id);
+    sqlite3_step(st); sqlite3_finalize(st);
+    return true;
+}
+
+// Reprocesses events that stayed unapplied for more than an hour. Returns how many are still pending.
+inline int retry_pending(sqlite3* db) {
+    struct Item { std::string id, payload; };
+    std::vector<Item> items;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT provider_event_id, payload_json FROM billing_events WHERE provider = 'stripe' AND applied_at = ''"
+                           " AND received_at < datetime('now', '-1 hour') ORDER BY id LIMIT 50", -1, &st, nullptr);
+    while (sqlite3_step(st) == SQLITE_ROW) items.push_back({text(st, 0), text(st, 1)});
+    sqlite3_finalize(st);
+    int pending = 0;
+    for (const auto& item : items) {
+        json event = json::parse(item.payload, nullptr, false);
+        if (!event.is_object()) { note_failure(db, item.id); ++pending; continue; }
+        if (process_event(db, event)) mark_applied(db, item.id);
+        else if (!note_failure(db, item.id)) ++pending;
+    }
+    return pending;
+}
+
 // Refreshes one account from Stripe. Returns the local status, or "" with `error` set.
 inline std::string sync_account(sqlite3* db, long long account, std::string& error) {
     std::string stripe_id;
@@ -379,6 +434,7 @@ inline std::string sync_account(sqlite3* db, long long account, std::string& err
 // Daily reconciliation: every account with a live Stripe subscription is refreshed from Stripe.
 inline int reconcile_all(sqlite3* db) {
     if (!enabled()) return 0;
+    retry_pending(db);
     std::vector<long long> accounts;
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(db, "SELECT DISTINCT account_id FROM subscriptions WHERE provider = 'stripe' AND status <> 'canceled'", -1, &st, nullptr);
@@ -386,7 +442,26 @@ inline int reconcile_all(sqlite3* db) {
     sqlite3_finalize(st);
     int done = 0;
     for (long long account : accounts) { std::string error; if (!sync_account(db, account, error).empty()) ++done; }
+    api::flow_stamp_reconcile();
     return done;
+}
+
+// Prometheus lines for work that is waiting: the age of the oldest unapplied event and the re-render queue by status.
+inline std::string flow_gauges(sqlite3* db) {
+    std::string out;
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(CAST(strftime('%s','now') AS INTEGER) - CAST(strftime('%s', received_at) AS INTEGER)), 0), COUNT(*)"
+                           " FROM billing_events WHERE applied_at = ''", -1, &st, nullptr);
+    long long age = 0, pending = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) { age = sqlite3_column_int64(st, 0); pending = sqlite3_column_int64(st, 1); }
+    sqlite3_finalize(st);
+    out += "# TYPE superserver_billing_events_pending gauge\nsuperserver_billing_events_pending " + std::to_string(pending) + "\n";
+    out += "# TYPE superserver_billing_events_oldest_pending_age_seconds gauge\nsuperserver_billing_events_oldest_pending_age_seconds " + std::to_string(age) + "\n";
+    out += "# TYPE superserver_site_refresh gauge\n";
+    sqlite3_prepare_v2(db, "SELECT status, COUNT(*) FROM site_refresh GROUP BY status", -1, &st, nullptr);
+    while (sqlite3_step(st) == SQLITE_ROW) out += "superserver_site_refresh{status=\"" + text(st, 0) + "\"} " + std::to_string(sqlite3_column_int64(st, 1)) + "\n";
+    sqlite3_finalize(st);
+    return out;
 }
 
 }  // namespace stripe

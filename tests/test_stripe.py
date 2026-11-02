@@ -36,6 +36,8 @@ class Stub:
     subs: dict = {}
     sessions = 0
     down = False
+    charges: dict = {}   # charge id -> card fingerprint
+    prices: set = {"price_pro", "price_biz"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -57,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self, method):
         if Stub.down:
             return self._send(500, {"error": {"message": "stub is down"}})
-        if self.headers.get("Authorization") != "Bearer sk_test_stub":
+        if not (self.headers.get("Authorization") or "").startswith("Bearer sk_"):
             return self._send(401, {"error": {"message": "bad key"}})
         path = self.path.split("?")[0]
         form = self._form() if method != "GET" else {}
@@ -66,6 +68,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"id": f"cs_{Stub.sessions}", "url": f"https://checkout.stripe.test/c/{Stub.sessions}"})
         if path == "/v1/billing_portal/sessions" and method == "POST":
             return self._send(200, {"url": "https://billing.stripe.test/p/1"})
+        if path == "/v1/balance":
+            return self._send(200, {"available": []})
+        if path.startswith("/v1/prices/"):
+            pid = path.rsplit("/", 1)[1]
+            if pid not in Stub.prices:
+                return self._send(404, {"error": {"message": "No such price"}})
+            return self._send(200, {"id": pid, "active": True, "livemode": False})
+        if path.startswith("/v1/charges/"):
+            cid = path.rsplit("/", 1)[1]
+            return self._send(200, {"id": cid, "payment_method_details": {"card": {"fingerprint": Stub.charges.get(cid, "")}}})
         if path.startswith("/v1/subscriptions/"):
             sid = path.rsplit("/", 1)[1]
             sub = Stub.subs.get(sid)
@@ -128,6 +140,8 @@ class StripeTests(unittest.TestCase):
                "STRIPE_API_BASE": f"http://127.0.0.1:{STUB_PORT}", "STRIPE_PRICE_PRO": "price_pro",
                "STRIPE_PRICE_BIZ": "price_biz", "PANEL_URL": "https://panel.test/admin/"}
         cls.proc = start_edge(EDGE_PORT, cls.workdir, env)
+        cls.workdir_rl = tempfile.mkdtemp(prefix="stripe-rl-")
+        cls.proc_rl = start_edge(OFF_PORT + 1, cls.workdir_rl, dict(env, EDGE_RATE_LIMIT_MAX="30"))
         cls.workdir_off = tempfile.mkdtemp(prefix="stripe-off-")
         cls.proc_off = start_edge(OFF_PORT, cls.workdir_off, {})
         status, login = call("POST", "/api/login", {"username": ADMIN_USER, "password": ADMIN_PASS}, port=EDGE_PORT)
@@ -143,6 +157,8 @@ class StripeTests(unittest.TestCase):
     def tearDownClass(cls):
         stop_edge(cls.proc)
         stop_edge(cls.proc_off)
+        stop_edge(cls.proc_rl)
+        shutil.rmtree(cls.workdir_rl, ignore_errors=True)
         cls.stub.shutdown()
         shutil.rmtree(cls.workdir, ignore_errors=True)
         shutil.rmtree(cls.workdir_off, ignore_errors=True)
@@ -334,6 +350,140 @@ class StripeTests(unittest.TestCase):
         plain, plain_account = self.account()
         self.assertEqual(call("POST", f"/api/admin/subscriptions/{plain_account}/sync", {}, self.admin, port=EDGE_PORT)[0], 409)
 
+    # --- event ordering (openspec: fix-stripe-webhook-event-ordering) ---
+    def test_17_invoice_before_checkout_is_applied_to_the_right_account(self):
+        token, account = self.account()
+        sid = "sub_" + uuid.uuid4().hex[:10]
+        Stub.subs[sid] = make_sub(sid, account, "price_pro")
+        inv = event("invoice.paid", {"id": "in_" + sid, "subscription": sid, "status": "paid", "amount_paid": 4900, "currency": "brl"})
+        self.assertEqual(webhook(inv)[0], 200)
+        data = self.mine(token)
+        self.assertEqual((data["plan"], data["status"]), ("pro", "active"))
+        self.assertEqual(len(data["invoices"]), 1)
+
+    def test_18_update_before_creation_uses_the_metadata(self):
+        token, account = self.account()
+        sid = "sub_" + uuid.uuid4().hex[:10]
+        Stub.subs[sid] = make_sub(sid, account, "price_biz")
+        self.assertEqual(webhook(event("customer.subscription.updated", {"id": sid}))[0], 200)
+        self.assertEqual(self.mine(token)["plan"], "biz")
+
+    def test_19_unresolvable_event_stays_pending_then_applies_and_is_finally_abandoned(self):
+        sid = "sub_" + uuid.uuid4().hex[:10]
+        orphan = make_sub(sid, 0, "price_pro", customer="cus_orphan_" + uuid.uuid4().hex[:8])
+        orphan["metadata"] = {}
+        Stub.subs[sid] = orphan
+        ev = event("customer.subscription.updated", {"id": sid})
+        self.assertEqual(webhook(ev)[0], 503)
+        token, account = self.account()
+        Stub.subs[sid]["metadata"] = {"account_id": str(account)}
+        self.assertEqual(webhook(ev)[0], 200)  # redelivery now resolves it
+        self.assertEqual(self.mine(token)["plan"], "pro")
+        lost = event("customer.subscription.updated", {"id": "sub_" + uuid.uuid4().hex[:10]})
+        codes = [webhook(lost)[0] for _ in range(5)]
+        self.assertEqual(codes[:4], [503] * 4)
+        self.assertEqual(codes[4], 200)  # abandoned after five attempts: Stripe stops retrying
+        status, body = webhook(lost)
+        self.assertEqual((status, body.get("duplicate")), (200, True))
+
+    def test_20_sweep_reprocesses_old_pending_events(self):
+        import sqlite3
+        sid = "sub_" + uuid.uuid4().hex[:10]
+        orphan = make_sub(sid, 0, "price_pro", customer="cus_orphan_" + uuid.uuid4().hex[:8])
+        orphan["metadata"] = {}
+        Stub.subs[sid] = orphan
+        ev = event("customer.subscription.updated", {"id": sid})
+        self.assertEqual(webhook(ev)[0], 503)
+        token, account = self.account()
+        Stub.subs[sid]["metadata"] = {"account_id": str(account)}
+        db = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"), timeout=10)
+        db.execute("UPDATE billing_events SET received_at = datetime('now', '-2 hours') WHERE provider_event_id = ?", (ev["id"],))
+        db.commit()
+        db.close()
+        status, data = call("POST", "/api/admin/billing/reconcile", {}, self.admin, port=EDGE_PORT)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.mine(token)["plan"], "pro")
+        self.assertEqual(call("POST", "/api/admin/billing/reconcile", {}, token, port=EDGE_PORT)[0], 403)
+
+    # --- rate limits (openspec: limit-rate-on-billing-and-settings-endpoints) ---
+    def rl_account(self):
+        port = OFF_PORT + 1
+        username = "rl" + uuid.uuid4().hex[:10]
+        call("POST", "/api/register", {"username": username, "password": "senha12345", "email": username + "@example.test",
+                                       "consent": True, "privacy_accepted": True}, port=port)
+        return call("POST", "/api/login", {"username": username, "password": "senha12345"}, port=port)[1]["token"]
+
+    def test_21_provider_calling_routes_are_limited_per_user(self):
+        port = OFF_PORT + 1
+        for code, price in (("pro", 4900),):
+            call("POST", "/api/admin/plans", {"code": code, "name": code}, self.rl_admin(), port=port)
+            call("POST", f"/api/admin/plans/{code}/versions", {"price_cents": price, "currency": "BRL", "period_days": 30, "limits": {}, "features": {}}, self.rl_admin(), port=port)
+        token = self.rl_account()
+        codes = [call("POST", "/api/billing/checkout", {"plan": "pro"}, token, port=port)[0] for _ in range(14)]
+        self.assertIn(429, codes)
+        self.assertEqual(codes[0], 200)
+        self.assertEqual(call("POST", "/api/billing/checkout", {"plan": "pro"}, self.rl_account(), port=port)[0], 200)
+
+    def rl_admin(self):
+        return call("POST", "/api/login", {"username": ADMIN_USER, "password": ADMIN_PASS}, port=OFF_PORT + 1)[1]["token"]
+
+    def test_22_the_429_carries_a_retry_hint(self):
+        token = self.rl_account()
+        for _ in range(14):
+            conn = http.client.HTTPConnection("127.0.0.1", OFF_PORT + 1, timeout=20)
+            conn.request("POST", "/api/billing/portal", body="{}", headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+            r = conn.getresponse()
+            r.read()
+            conn.close()
+            if r.status == 429:
+                self.assertEqual(r.getheader("Retry-After"), "30")
+                return
+        self.fail("no 429 within 14 calls")
+
+    # --- observability (openspec: add-billing-and-growth-observability) ---
+    def metrics_text(self):
+        conn = http.client.HTTPConnection("127.0.0.1", EDGE_PORT, timeout=20)
+        conn.request("GET", "/metrics?format=prometheus")
+        text = conn.getresponse().read().decode()
+        conn.close()
+        return text
+
+    def counter(self, text, series):
+        import re
+        m = re.search(r"^" + re.escape(series) + r" (\d+)$", text, re.M)
+        return int(m.group(1)) if m else 0
+
+    def test_23_metrics_expose_flow_counters_and_pending_age(self):
+        text = self.metrics_text()
+        for needle in ('superserver_billing_events_total{result="applied"}', 'superserver_billing_events_total{result="invalid"}',
+                       'superserver_provider_calls_total{result="ok"}', "superserver_billing_events_oldest_pending_age_seconds",
+                       "superserver_last_reconcile_timestamp_seconds", "superserver_site_reports_total"):
+            self.assertIn(needle, text)
+
+    def test_24_counters_move_and_labels_never_identify_anyone(self):
+        import re
+        before = self.metrics_text()
+        token, account = self.account()
+        sid = "sub_" + uuid.uuid4().hex[:10]
+        Stub.subs[sid] = make_sub(sid, account, "price_pro")
+        ev = event("checkout.session.completed", {"client_reference_id": str(account), "subscription": sid})
+        webhook(ev)
+        webhook(ev)  # duplicate
+        webhook(ev, secret="wrong")  # invalid
+        call("POST", "/api/admin/billing/reconcile", {}, self.admin, port=EDGE_PORT)
+        after = self.metrics_text()
+        for series in ('superserver_billing_events_total{result="applied"}', 'superserver_billing_events_total{result="duplicate"}',
+                       'superserver_billing_events_total{result="invalid"}', 'superserver_provider_calls_total{result="ok"}'):
+            self.assertGreater(self.counter(after, series), self.counter(before, series), series)
+        self.assertGreater(self.counter(after, "superserver_last_reconcile_timestamp_seconds"), 0)
+        allowed = {"result", "status", "class", "host", "le"}
+        for line in after.splitlines():
+            if line.startswith("#") or "{" not in line:
+                continue
+            labels = set(re.findall(r"([a-z_]+)=\"", line.split("}")[0]))
+            self.assertTrue(labels <= allowed, line)
+        for secret in (sid, str(account), "sub_", "evt_"):
+            self.assertNotIn(secret, after)
 
 if __name__ == "__main__":
     unittest.main()

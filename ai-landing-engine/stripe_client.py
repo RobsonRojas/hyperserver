@@ -96,6 +96,33 @@ def cancel_subscription(p: dict) -> dict:
     return request("DELETE", "/v1/subscriptions/" + urllib.parse.quote(p["id"], safe=""))
 
 
+def get_charge(p: dict) -> dict:
+    charge = request("GET", "/v1/charges/" + urllib.parse.quote(p["id"], safe=""))
+    card = ((charge.get("payment_method_details") or {}).get("card") or {})
+    return {"fingerprint": card.get("fingerprint", "")}
+
+
+def check(p: dict) -> dict:
+    """Read-only configuration check: key mode, account reachability and that each given price exists."""
+    key = os.environ.get("STRIPE_SECRET_KEY", "")
+    mode = "live" if key.startswith(("sk_live_", "rk_live_")) else "test" if key.startswith(("sk_test_", "rk_test_")) else "unknown"
+    out = {"mode": mode, "reachable": False, "prices": {}}
+    try:
+        request("GET", "/v1/balance")
+        out["reachable"] = True
+    except RuntimeError as exc:
+        out["error"] = str(exc)[:200]
+        return out
+    prices = p.get("prices") or {k[len("STRIPE_PRICE_"):].lower().replace("_", "-"): v for k, v in os.environ.items() if k.startswith("STRIPE_PRICE_") and v}
+    for code, price in prices.items():
+        try:
+            info = request("GET", "/v1/prices/" + urllib.parse.quote(price, safe=""))
+            out["prices"][code] = {"ok": True, "active": bool(info.get("active", True)), "livemode": bool(info.get("livemode", False))}
+        except RuntimeError as exc:
+            out["prices"][code] = {"ok": False, "error": str(exc)[:120]}
+    return out
+
+
 def credit_customer(p: dict) -> dict:
     """Adds credit to the customer's balance (used against the next invoice)."""
     txn = request("POST", "/v1/customers/" + urllib.parse.quote(p["customer"], safe="") + "/balance_transactions",
@@ -104,7 +131,7 @@ def credit_customer(p: dict) -> dict:
     return {"id": txn.get("id", "")}
 
 
-COMMANDS = {"credit-customer": credit_customer, "checkout": checkout, "portal": portal, "get-subscription": get_subscription,
+COMMANDS = {"get-charge": get_charge, "check": check, "credit-customer": credit_customer, "checkout": checkout, "portal": portal, "get-subscription": get_subscription,
             "update-subscription": update_subscription, "cancel-subscription": cancel_subscription}
 
 

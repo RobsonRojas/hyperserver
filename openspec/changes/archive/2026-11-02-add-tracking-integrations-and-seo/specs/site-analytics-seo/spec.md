@@ -11,7 +11,7 @@ The system SHALL generate, as part of every render, a valid `sitemap.xml` listin
 - **WHEN** a site is rendered
 - **THEN** its `robots.txt` references the sitemap and disallows administrative paths
 
-#### Scenario: Social metadata present
+#### Scenario: Social metadata is present
 - **WHEN** a page is shared on a social network
 - **THEN** the page provides title, description and image metadata for the preview
 

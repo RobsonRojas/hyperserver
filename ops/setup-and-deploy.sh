@@ -351,6 +351,21 @@ do_verify() {
   else
     vwarn "database not created yet (the service creates it on first boot)"
   fi
+  echo "== payments"
+  if [ -L "$cur" ] && as_root test -f "$ENV_FILE"; then
+    local line
+    while IFS= read -r line; do
+      case "$line" in
+        PASS\ *) ok "${line#PASS }" ;;
+        WARN\ *) vwarn "${line#WARN }" ;;
+        FAIL\ *) fail "${line#FAIL }" ;;
+        SKIP\ *) ok "${line#SKIP }" ;;
+      esac
+    done < <(as_root cat "$ENV_FILE" | python3 -B "$APP_ROOT/ops/verify_payments.py" --port "$port" --client "$rel/ai-landing-engine/stripe_client.py" 2>/dev/null || echo "FAIL payment checks could not run")
+  else
+    vwarn "payment checks skipped: no active release or no env file"
+  fi
+
   if command -v journalctl >/dev/null; then
     local errs; errs="$(journalctl -u "$SERVICE" --since '-10 min' -p err --no-pager -q 2>/dev/null | wc -l)"
     [ "$errs" -eq 0 ] && ok "no error-level journal entries in the last 10 min" || vwarn "$errs error-level journal entries in the last 10 min: journalctl -u $SERVICE -p err"

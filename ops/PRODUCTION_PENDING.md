@@ -54,6 +54,10 @@ seguro da mudança em produção.
       razoável, defina `CSP_ENFORCE=true`. A validação no navegador foi feita em
       ambiente local, com este build. Em produção, repita a checagem do painel e de um
       site gerado. Se algo quebrar, volte para `false`. Isso não exige deploy.
+      **Critério de saída** (change `enforce-csp-policy`): a tela "Revisões e segurança" do painel (ou
+      `GET /api/admin/csp-reports`) mostra contagens por diretiva e origem; ative quando não surgir
+      violação nova por 7 dias seguidos. Atenção: enquanto os sites tiverem `unsafe-inline` (bloco
+      `window.SITE_DATA` e estilo da cor do cabeçalho), a política dos sites protege menos do que a do painel.
 - [ ] **Domínios: fim da carência.** Quando a carência de `DOMAIN_VERIFICATION_GRACE_DAYS`
       (padrão 7) acabar, defina `DOMAIN_VERIFICATION_ENFORCE=true`. Antes disso, avise
       os donos de domínios que ainda estão `pending`, porque eles vão parar de ser

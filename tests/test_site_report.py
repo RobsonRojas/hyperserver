@@ -168,24 +168,93 @@ class ReportTests(unittest.TestCase):
         self.run_job()
         self.assertEqual(len(self.mails_for(address)), 1)  # running again sends nothing more
 
-    def test_02_unsubscribe_link_stops_reports_without_login_and_bad_tokens_do_nothing(self):
+    def unsubscribe_link(self, address):
+        return re.search(r"/api/reports/unsubscribe/\S+", self.body(self.mails_for(address)[0])).group(0)
+
+    def raw(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        text = response.read().decode()
+        conn.close()
+        return response.status, text
+
+    def test_02_opening_the_link_changes_nothing_and_the_button_unsubscribes(self):
+        # openspec: fix-report-unsubscribe-prefetch
         token, address, domain = self.owner_with_site()
         self.seed(domain, 10, 5)
-        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
-        conn.request("GET", f"/api/reports/unsubscribe/{domain}/deadbeef")
-        self.assertEqual(conn.getresponse().status, 400)
-        status, data = call("GET", f"/api/sites/{domain}/report", token=token, port=PORT)
-        self.assertEqual((status, data["enabled"]), (200, True))
-        from_mail_token = None
-        # The link a report would carry: sent once to learn the real token.
+        self.assertEqual(self.raw("GET", f"/api/reports/unsubscribe/{domain}/deadbeef")[0], 400)
+        self.assertEqual(self.raw("POST", f"/api/reports/unsubscribe/{domain}/deadbeef", "x=1")[0], 400)
         self.run_job()
-        link = re.search(r"/api/reports/unsubscribe/\S+", self.body(self.mails_for(address)[0])).group(0)
-        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
-        conn.request("GET", link)
-        response = conn.getresponse()
-        self.assertEqual(response.status, 200)
-        self.assertIn("não receberá mais", response.read().decode())
+        link = self.unsubscribe_link(address)
+        status, page = self.raw("GET", link)  # a mail scanner opens it
+        self.assertEqual(status, 200)
+        self.assertIn("<form", page)
+        self.assertTrue(call("GET", f"/api/sites/{domain}/report", token=token, port=PORT)[1]["enabled"])
+        status, page = self.raw("POST", link, "confirm=1", {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 200)
+        self.assertIn("não receberá mais", page)
         self.assertFalse(call("GET", f"/api/sites/{domain}/report", token=token, port=PORT)[1]["enabled"])
+        status, page = self.raw("POST", link + "/resume", "confirm=1", {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 200)
+        self.assertTrue(call("GET", f"/api/sites/{domain}/report", token=token, port=PORT)[1]["enabled"])
+
+    def test_02b_one_click_post_from_the_mail_client_and_the_list_headers(self):
+        token, address, domain = self.owner_with_site()
+        self.seed(domain, 10, 5)
+        self.run_job()
+        message = self.mails_for(address)[0]
+        link = self.unsubscribe_link(address)
+        self.assertIn(link, message["List-Unsubscribe"])
+        self.assertEqual(message["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click")
+        status, _ = self.raw("POST", link, "List-Unsubscribe=One-Click", {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 200)
+        self.assertFalse(call("GET", f"/api/sites/{domain}/report", token=token, port=PORT)[1]["enabled"])
+
+    def test_02a_report_counters_and_pass_timestamp_in_the_metrics(self):
+        token, address, domain = self.owner_with_site()
+        self.seed(domain, 12, 6)
+        def sent():
+            conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
+            conn.request("GET", "/metrics?format=prometheus")
+            text = conn.getresponse().read().decode()
+            conn.close()
+            return int(re.search(r'superserver_site_reports_total\{result="sent"\} (\d+)', text).group(1)), int(re.search(r"superserver_last_report_pass_timestamp_seconds (\d+)", text).group(1))
+        before, _ = sent()
+        self.run_job()
+        after, stamp = sent()
+        self.assertGreater(after, before)
+        self.assertGreater(stamp, 0)
+
+    def test_02c_last_day_of_the_month_counts_even_before_the_rollup(self):
+        # openspec: fix-monthly-report-last-day-data
+        token, address, domain = self.owner_with_site()
+        (y, m), _ = months()
+        last = calendar.monthrange(y, m)[1]
+        db = self.db()
+        for i in range(7):
+            db.execute("INSERT INTO analytics_events (site_domain, path, referrer_class, device_class, visitor_hash, day, created_at)"
+                       " VALUES (?, '/index.html', 'search', 'mobile', ?, ?, datetime('now'))", (domain, f"v{i % 3}", day_number(y, m, last)))
+        db.commit()
+        db.close()
+        self.run_job()
+        text = self.body(self.mails_for(address)[0])
+        self.assertIn("Visualizações: 7", text)
+        self.assertIn("Visitantes: 3", text)
+
+    def test_02d_a_consolidated_day_is_not_counted_twice(self):
+        token, address, domain = self.owner_with_site()
+        (y, m), _ = months()
+        day = day_number(y, m, 5)
+        self.seed(domain, 10, 4)
+        db = self.db()
+        for i in range(10):  # the same day still has raw events: the daily row wins
+            db.execute("INSERT INTO analytics_events (site_domain, path, referrer_class, device_class, visitor_hash, day, created_at)"
+                       " VALUES (?, '/index.html', 'search', 'mobile', ?, ?, datetime('now'))", (domain, f"v{i}", day))
+        db.commit()
+        db.close()
+        self.run_job()
+        self.assertIn("Visualizações: 10", self.body(self.mails_for(address)[0]))
 
     def test_03_owner_switch_prevents_the_report(self):
         token, address, domain = self.owner_with_site()

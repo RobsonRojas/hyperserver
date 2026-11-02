@@ -49,3 +49,39 @@ faltar entrada.
 | Records of Processing Activities | add-compliance-and-abuse | `ops/privacy/ropa.yaml` | documento revisado manualmente (sem teste automatizado) |
 | SEO and Lead Capture Artifacts at Render | add-growth-features | `ai-landing-engine/seo.py`, `ai-landing-engine/lead_form.py`, `ai-landing-engine/site_render.py` | `ai-landing-engine/tests/test_seo.py`, `ai-landing-engine/tests/test_lead_form.py` |
 | Subprocessor Management and Data Processing Agreements | add-compliance-and-abuse | `ops/privacy/subprocessors.yaml`, `edge-host/src/routes.h` (`handle_subprocessors`, `handle_dpa_accept`) | `tests/test_abuse.py` |
+| Pages have no serious accessibility violations | add-automated-accessibility-checks | `tests/browser/a11y_check.mjs` | `tests/browser/a11y_check.mjs` |
+| Exceptions are explicit | add-automated-accessibility-checks | `tests/browser/a11y_check.mjs` | `tests/browser/a11y_check.mjs` |
+| Billing and growth flows expose metrics | add-billing-and-growth-observability | `edge-host/src/api.h` (`flow_add`), `edge-host/src/stripe.h` (`flow_gauges`) | `tests/test_stripe.py`, `tests/test_site_report.py` |
+| Stale flows are detectable | add-billing-and-growth-observability | `edge-host/src/api.h` (`flow_add`), `edge-host/src/stripe.h` (`flow_gauges`) | `tests/test_stripe.py`, `tests/test_site_report.py` |
+| Provider-calling routes are rate limited | limit-rate-on-billing-and-settings-endpoints | `edge-host/src/routes.h` (`billing_rate_ok`, `settings_rate_ok`) | `tests/test_stripe.py` |
+| Re-rendering routes are rate limited | limit-rate-on-billing-and-settings-endpoints | `edge-host/src/routes.h` (`billing_rate_ok`, `settings_rate_ok`) | `tests/test_stripe.py` |
+| Deployment check validates payments configuration | add-stripe-readiness-checks | `ops/verify_payments.py`, `ai-landing-engine/stripe_client.py` (`check`) | `tests/test_payments_verify.py`, `tests/contract/test_stripe_contract.py` |
+| Provider contract tests are available | add-stripe-readiness-checks | `ops/verify_payments.py`, `ai-landing-engine/stripe_client.py` (`check`) | `tests/test_payments_verify.py`, `tests/contract/test_stripe_contract.py` |
+| Marketing pages only on platform hosts | fix-platform-pages-on-customer-domains | `edge-host/src/growth.h` (`host_serves_own_site`), `edge-host/src/main.cpp` | `tests/test_segment_pages.py` |
+| Refund reverses the reward | complete-referral-lifecycle | `edge-host/src/growth.h` (`reverse_referral`, `resolve_review`, `flag_shared_card`) | `tests/test_referral.py` |
+| Administrators resolve flagged referrals | complete-referral-lifecycle | `edge-host/src/growth.h` (`reverse_referral`, `resolve_review`, `flag_shared_card`) | `tests/test_referral.py` |
+| Shared card is a fraud signal | complete-referral-lifecycle | `edge-host/src/growth.h` (`reverse_referral`, `resolve_review`, `flag_shared_card`) | `tests/test_referral.py` |
+| Reports include every day of the month | fix-monthly-report-last-day-data | `edge-host/src/reports.h` (`summarize`) | `tests/test_site_report.py` |
+| Unsubscribe requires a deliberate action | fix-report-unsubscribe-prefetch | `edge-host/src/routes.h` (`handle_report_unsubscribe`), `ai-landing-engine/mailer.py` | `tests/test_site_report.py` |
+| One-click header | fix-report-unsubscribe-prefetch | `edge-host/src/routes.h` (`handle_report_unsubscribe`), `ai-landing-engine/mailer.py` | `tests/test_site_report.py` |
+| Responsive by default in generated sites | add-native-responsive-layouts | `ai-landing-engine/base.css`, `ai-landing-engine/site_render.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_responsive_base.py`, `tests/browser/responsive_check.mjs` |
+| Adaptive navigation and content blocks | add-native-responsive-layouts | `ai-landing-engine/base.css`, `ai-landing-engine/site_render.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_responsive_base.py`, `tests/browser/responsive_check.mjs` |
+| Injected elements adapt | add-native-responsive-layouts | `ai-landing-engine/base.css`, `ai-landing-engine/site_render.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_responsive_base.py`, `tests/browser/responsive_check.mjs` |
+| Responsive management panel | add-native-responsive-layouts | `ai-landing-engine/base.css`, `ai-landing-engine/site_render.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_responsive_base.py`, `tests/browser/responsive_check.mjs` |
+| Automated width verification | add-native-responsive-layouts | `ai-landing-engine/base.css`, `ai-landing-engine/site_render.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_responsive_base.py`, `tests/browser/responsive_check.mjs` |
+| Badge on eligible sites | add-powered-by-badge | `ai-landing-engine/badge.py`, `edge-host/src/growth.h` | `ai-landing-engine/tests/test_badge.py`, `tests/test_badge.py` |
+| Badge follows plan changes | add-powered-by-badge | `ai-landing-engine/badge.py`, `edge-host/src/growth.h` | `ai-landing-engine/tests/test_badge.py`, `tests/test_badge.py` |
+| Referral link and safe markup | add-powered-by-badge | `ai-landing-engine/badge.py`, `edge-host/src/growth.h` | `ai-landing-engine/tests/test_badge.py`, `tests/test_badge.py` |
+| Site settings are read without rendering | reduce-site-screen-load-cost | `edge-host/src/routes.h` (`handle_site_settings`) | `tests/test_tracking.py` |
+| Stored copy stays consistent | reduce-site-screen-load-cost | `edge-host/src/routes.h` (`handle_site_settings`) | `tests/test_tracking.py` |
+| Identifier-only configuration | add-tracking-integrations-and-seo | `ai-landing-engine/tracking.py`, `edge-host/src/routes.h` (`handle_site_tracking`) | `ai-landing-engine/tests/test_tracking.py`, `tests/test_tracking.py`, `tests/browser/tracking_check.mjs` |
+| Consent before tracking | add-tracking-integrations-and-seo | `ai-landing-engine/tracking.py`, `edge-host/src/routes.h` (`handle_site_tracking`) | `ai-landing-engine/tests/test_tracking.py`, `tests/test_tracking.py`, `tests/browser/tracking_check.mjs` |
+| Basic events | add-tracking-integrations-and-seo | `ai-landing-engine/tracking.py`, `edge-host/src/routes.h` (`handle_site_tracking`) | `ai-landing-engine/tests/test_tracking.py`, `tests/test_tracking.py`, `tests/browser/tracking_check.mjs` |
+| Owner control and safety | add-tracking-integrations-and-seo | `ai-landing-engine/tracking.py`, `edge-host/src/routes.h` (`handle_site_tracking`) | `ai-landing-engine/tests/test_tracking.py`, `tests/test_tracking.py`, `tests/browser/tracking_check.mjs` |
+| Resolve the account from any identifier in the event | fix-stripe-webhook-event-ordering | `edge-host/src/stripe.h` (`process_event`, `retry_pending`) | `tests/test_stripe.py` |
+| Unresolved events stay pending | fix-stripe-webhook-event-ordering | `edge-host/src/stripe.h` (`process_event`, `retry_pending`) | `tests/test_stripe.py` |
+| Consent is per site | fix-tracking-consent-scope-per-site | `ai-landing-engine/tracking.py` (loader) | `ai-landing-engine/tests/test_tracking.py`, `tests/browser/tracking_check.mjs` |
+| Owner shares from the panel | add-whatsapp-share | `ai-landing-engine/share.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_share.py`, `tests/test_share.py`, `tests/browser/subscriptions_check.mjs` |
+| Optional visitor share button | add-whatsapp-share | `ai-landing-engine/share.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_share.py`, `tests/test_share.py`, `tests/browser/subscriptions_check.mjs` |
+| Referral link is explicit | add-whatsapp-share | `ai-landing-engine/share.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_share.py`, `tests/test_share.py`, `tests/browser/subscriptions_check.mjs` |
+| Safe message | add-whatsapp-share | `ai-landing-engine/share.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_share.py`, `tests/test_share.py`, `tests/browser/subscriptions_check.mjs` |

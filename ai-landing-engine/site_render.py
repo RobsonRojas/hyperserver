@@ -469,6 +469,13 @@ def page_seo_report(site_dir: str) -> dict:
     return {"pages": rows}
 
 
+def settings_all(site_dir: str) -> dict:
+    """One answer for the site screen: stored settings plus the per-page SEO summary."""
+    out = read_settings(site_dir)
+    out["seo_pages"] = page_seo_report(site_dir)["pages"]
+    return out
+
+
 def read_settings(site_dir: str) -> dict:
     """The owner's current form and SEO settings as stored in the site data."""
     site = read_site_data(site_dir).get("site", {}) or {}
@@ -514,6 +521,10 @@ def _cli(argv: list[str] | None = None) -> int:
     p_track = sub.add_parser("tracking-set", help="save GTM / Pixel identifiers (JSON on stdin) and re-render")
     p_track.add_argument("--site-dir", required=True)
     p_track.set_defaults(func=lambda a: _cmd_tracking_set(a))
+
+    p_all = sub.add_parser("settings-all", help="settings and per-page SEO summary in one answer")
+    p_all.add_argument("--site-dir", required=True)
+    p_all.set_defaults(func=lambda a: print(json.dumps(settings_all(a.site_dir), ensure_ascii=False)) or 0)
 
     p_pages = sub.add_parser("seo-pages", help="list each page with the SEO values it uses")
     p_pages.add_argument("--site-dir", required=True)

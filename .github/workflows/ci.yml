@@ -19,6 +19,9 @@ jobs:
       - name: Traceability gate (every changed requirement is documented)
         run: python3 ops/check_traceability.py HEAD~1
 
+      - name: Completed changes are archived (openspec)
+        run: python3 ops/check_traceability.py --unarchived
+
       - name: Install system toolchain
         run: |
           sudo apt-get update
@@ -58,6 +61,9 @@ jobs:
         run: |
           pip install pyyaml
           python3 -m unittest discover -s tests/deploy -v
+
+      - name: Panel assets are up to date (pinned Vue, built Tailwind)
+        run: bash admin-panel/build/build.sh --check
 
       - name: Engine unit tests (offline, mocked providers)
         run: python3 -m unittest discover -s ai-landing-engine/tests -v

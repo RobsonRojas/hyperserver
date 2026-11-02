@@ -73,6 +73,9 @@ async function main() {
     consent_text: "Concordo em ser contatado.", notify_email: USER + "@example.test", retention_days: 365 };
   const form = await api(`/api/sites/${domain}/form`, formSettings, token, "PUT");
 
+  const second = await api("/api/sites", { name: "Outro " + USER, template: "salon" }, token);
+  const domain2 = second.data.site.domain;
+  await api(`/api/sites/${domain2}/tracking`, { gtm: "GTM-ABC1234", pixel: "1234567890" }, token);
   const { ws, send, evaluate } = await openPage();
   const providerRequests = [];
   ws.addEventListener("message", (ev) => {
@@ -102,7 +105,20 @@ async function main() {
   await sleep(1500);
   check("aceitar: o GTM é carregado", providerRequests.some((u) => /googletagmanager\.com\/gtm\.js\?id=GTM-ABC1234/.test(u)), providerRequests.join(","));
   check("aceitar: o Pixel é carregado", providerRequests.some((u) => /connect\.facebook\.net/.test(u)), providerRequests.join(","));
-  check("aceitar: o aviso some e a escolha fica salva", (await evaluate(`${q("[data-site-consent]")}.hidden`)) === true && (await evaluate(`localStorage.getItem('ss_consent')`)) === "granted");
+  check("aceitar: o aviso some e a escolha fica salva", (await evaluate(`${q("[data-site-consent]")}.hidden`)) === true && (await evaluate(`localStorage.getItem('ss_consent:${domain}')`)) === "granted");
+
+  // Consent belongs to the site: a second site on the same origin asks again and loads nothing.
+  providerRequests.length = 0;
+  await send("Page.navigate", { url: EDGE + `/site/${domain2}/index.html` });
+  await waitFor(evaluate, `document.readyState === 'complete'`);
+  await sleep(1200);
+  check("outro site na mesma origem: o aviso aparece de novo", (await evaluate(`(() => { const n = ${q("[data-site-consent]")}; return !!n && !n.hidden; })()`)) === true);
+  check("outro site na mesma origem: nada é carregado sem aceite", providerRequests.length === 0, providerRequests.join(","));
+  await evaluate(`${q("[data-choice=decline]")}.click()`);
+  await sleep(300);
+  await open();
+  await sleep(800);
+  check("recusar em um site não silencia o outro", (await evaluate(`localStorage.getItem('ss_consent:${domain}')`)) === "granted" && (await evaluate(`localStorage.getItem('ss_consent:${domain2}')`)) === "denied");
 
   // The contact form: the lead event fires only after the platform accepted the message.
   if (form.status === 200) {
@@ -131,7 +147,7 @@ async function main() {
   await open();
   await sleep(1000);
   check("recusar: nada é carregado, nem depois de recarregar", providerRequests.length === 0, providerRequests.join(","));
-  check("recusar: o aviso não volta", (await evaluate(`${q("[data-site-consent]")}.hidden`)) === true && (await evaluate(`localStorage.getItem('ss_consent')`)) === "denied");
+  check("recusar: o aviso não volta", (await evaluate(`${q("[data-site-consent]")}.hidden`)) === true && (await evaluate(`localStorage.getItem('ss_consent:${domain}')`)) === "denied");
 
   const failed = results.filter((r) => !r.ok);
   for (const r of results) console.log((r.ok ? "PASS " : "FAIL ") + r.name + (r.ok ? "" : "  " + r.detail));

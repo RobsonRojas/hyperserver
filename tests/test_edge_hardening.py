@@ -247,10 +247,11 @@ class PanelCspTests(unittest.TestCase):
         _, headers = parse_status_and_headers(raw)
         return headers.get("content-security-policy", "")
 
-    def test_panel_allows_its_cdns_and_runtime_eval(self):
+    def test_panel_policy_has_no_third_party_host_but_still_needs_runtime_eval(self):
         csp = self.csp_for("/admin/index.html")
-        self.assertIn("https://cdn.tailwindcss.com", csp)
-        self.assertIn("https://unpkg.com", csp)
+        self.assertNotIn("cdn.tailwindcss.com", csp)  # openspec: self-host-and-pin-panel-assets
+        self.assertNotIn("unpkg.com", csp)
+        self.assertNotIn("https://", csp)
         self.assertIn("'unsafe-eval'", csp)
 
     def test_generated_sites_get_no_external_origins(self):
