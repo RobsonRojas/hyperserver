@@ -72,7 +72,8 @@ O rollback volta o binário antigo para um banco que pode já ter migrações no
 
 ## Primeiro deploy (runbook)
 
-Ver `ops/PRODUCTION_PENDING.md`, seção de deploy automático. Resumo:
+Ver `ops/PRODUCTION_PENDING.md`, seção de deploy automático. Os passos 1 a 3 são feitos por
+`ops/setup-and-deploy.sh setup` (veja a seção abaixo). Resumo:
 
 1. Criar o usuário `deploy` e a estrutura de diretórios.
 2. Mover `hosting_admin.sqlite` para `/opt/superserver/shared/`.
@@ -80,6 +81,44 @@ Ver `ops/PRODUCTION_PENDING.md`, seção de deploy automático. Resumo:
 4. Instalar o runner com a label `superserver-prod` como usuário `deploy`.
 5. Rodar o deploy manualmente pelo `workflow_dispatch`, na janela combinada.
 6. Fazer um push de teste e confirmar o deploy automático.
+
+## Script de setup e deploy
+
+`ops/setup-and-deploy.sh` provisiona o servidor e faz o deploy manual, sem o runner de CI.
+Ele reaproveita `deploy-release.sh` (build, candidato, troca atômica, rollback automático).
+
+```bash
+ops/setup-and-deploy.sh setup    # provisiona o servidor (root/sudo, idempotente)
+ops/setup-and-deploy.sh deploy   # build + release do commit atual
+ops/setup-and-deploy.sh all      # setup e deploy (padrão)
+ops/setup-and-deploy.sh status   # release ativa, serviço e /healthz
+```
+
+**`setup`** (Ubuntu/Debian com systemd):
+
+1. instala os pacotes de build e runtime;
+2. cria o usuário `deploy`, `/opt/superserver/{releases,shared,ops}` e `shared/deploy.conf`;
+3. cria `/etc/superserver/edge.env` (modo 640) com `ADMIN_PASSWORD` e `DEPLOY_SECRET`
+   aleatórios, só se o arquivo não existir. Leia a senha com
+   `sudo grep ADMIN_PASSWORD /etc/superserver/edge.env` e troque no primeiro login;
+4. instala a unit `superserver-edge` e os timers de backup;
+5. instala uma regra sudoers que permite ao `deploy` apenas `start`, `stop` e `restart`
+   do serviço (validada com `visudo`);
+6. com `MIGRATE_DB=/caminho/hosting_admin.sqlite`, copia um banco existente para `shared/`
+   (o original é mantido).
+
+Arquivos já existentes (`edge.env`, units, sudoers) nunca são sobrescritos: se diferirem,
+o script avisa e deixa como está.
+
+**`deploy`** resolve `DEPLOY_REF` (padrão `HEAD`) para um SHA, roda `deploy-release.sh` como
+usuário `deploy` e copia `ops/` para `/opt/superserver/ops`, onde o `rollback.sh` fica. A
+release é construída a partir da árvore de trabalho; o script avisa se houver mudanças
+não commitadas.
+
+Variáveis: `APP_ROOT`, `DEPLOY_USER`, `SERVICE`, `ENV_DIR`, `HEALTH_PORT`, `MIGRATE_DB`,
+`DEPLOY_REF`, `SKIP_PACKAGES=1`, `SKIP_BACKUP_TIMERS=1`.
+
+Não cobre Caddy/TLS (`ops/TLS.md`), o runner de CI nem o caminho Docker (`ops/CONTAINERS.md`).
 
 ## Falhas comuns
 
