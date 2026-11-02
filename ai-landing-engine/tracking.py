@@ -77,12 +77,14 @@ LOADER_JS = r"""// Loader for Google Tag Manager and the Meta Pixel. Runs only a
     hookForm();
   }
   var box = document.querySelector('[' + 'data-site-consent' + ']');
-  function hide() { if (box) box.hidden = true; }
+  function pad() { document.body.style.paddingBottom = box && !box.hidden ? box.offsetHeight + 'px' : ''; }
+  function hide() { if (box) box.hidden = true; pad(); }
+  window.addEventListener('resize', pad);
   var choice = read();
   if (choice === 'granted') { hide(); start(); }
   else if (choice === 'denied') { hide(); }
   else if (box) {
-    box.hidden = false;
+    box.hidden = false; pad();
     box.addEventListener('click', function (ev) {
       var t = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-choice');
       if (t === 'accept') { save('granted'); hide(); start(); }
@@ -108,12 +110,10 @@ def normalize(settings: dict) -> dict:
 
 
 def _notice() -> str:
-    return (f'<div {MARKER} role="dialog" aria-label="Aviso de cookies" hidden '
-            'style="position:fixed;left:0;right:0;bottom:0;z-index:9999;background:#111;color:#fff;padding:12px 16px;'
-            'font:14px/1.4 system-ui,sans-serif;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center">'
+    return (f'<div class="ss-consent" {MARKER} role="dialog" aria-label="Aviso de cookies" hidden>'
             '<span>Usamos cookies e ferramentas de medição para entender o uso do site. Você aceita?</span>'
-            '<button type="button" data-choice="accept" style="padding:6px 14px;border:0;border-radius:4px;background:#fff;color:#111;cursor:pointer">Aceitar</button>'
-            '<button type="button" data-choice="decline" style="padding:6px 14px;border:1px solid #fff;border-radius:4px;background:transparent;color:#fff;cursor:pointer">Recusar</button>'
+            '<button type="button" data-choice="accept">Aceitar</button>'
+            '<button type="button" data-choice="decline">Recusar</button>'
             '</div>\n')
 
 

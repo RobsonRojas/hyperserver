@@ -1,0 +1,56 @@
+/* Shared responsive base (openspec: add-native-responsive-layouts). Mobile-first; loaded before the template's
+   own style.css, so it keeps low specificity everywhere except the menu, which must win over template menus. */
+:root { --ss-touch: 44px; --ss-gap: clamp(0.75rem, 3vw, 1.5rem); }
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { margin: 0; line-height: 1.55; overflow-wrap: break-word; padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
+img, video, svg, canvas, iframe, table { max-width: 100%; }
+img, video { height: auto; }
+h1, h2, h3 { line-height: 1.2; overflow-wrap: anywhere; }
+h2 { font-size: clamp(1.4rem, 5vw, 2rem); }
+p, li { max-width: 70ch; }
+.site-main { padding-left: max(1rem, env(safe-area-inset-left)); padding-right: max(1rem, env(safe-area-inset-right)); }
+.site-header-inner { gap: var(--ss-gap); }
+.site-title { font-size: clamp(1.15rem, 4.5vw, 1.5rem); }
+pre, code { white-space: pre-wrap; overflow-wrap: anywhere; }
+a, button, input, select, textarea, summary { touch-action: manipulation; }
+button, [type=button], [type=submit], input:not([type=checkbox]):not([type=radio]):not([type=hidden]), select, textarea { min-height: var(--ss-touch); font: inherit; max-width: 100%; }
+textarea { width: 100%; }
+input[type=checkbox], input[type=radio] { width: 1.25rem; height: 1.25rem; }
+label { display: inline-block; }
+
+/* Menu: a checkbox toggle keeps it working without any script, by keyboard, touch and screen reader. */
+nav.site-menu { position: relative; }
+nav.site-menu .menu-check { position: absolute; opacity: 0; width: var(--ss-touch); height: var(--ss-touch); margin: 0; cursor: pointer; z-index: 1; }
+nav.site-menu .menu-button { display: inline-flex; align-items: center; min-height: var(--ss-touch); padding: 0 1rem; border: 1px solid currentColor; border-radius: 6px; cursor: pointer; font-weight: 600; color: inherit; }
+nav.site-menu .menu-check:focus-visible + .menu-button { outline: 3px solid #fff; outline-offset: 2px; box-shadow: 0 0 0 5px rgba(0, 0, 0, .55); }
+nav.site-menu > ul { display: none; flex-direction: column; gap: 0; list-style: none; margin: .5rem 0 0; padding: 0; }
+nav.site-menu .menu-check:checked ~ ul { display: flex; }
+nav.site-menu > ul a { display: flex; align-items: center; min-height: var(--ss-touch); padding: 0 .25rem; }
+@media (min-width: 720px) {
+  nav.site-menu .menu-check, nav.site-menu .menu-button { display: none; }
+  nav.site-menu > ul, nav.site-menu .menu-check:checked ~ ul { display: flex; flex-direction: row; flex-wrap: wrap; gap: 1rem; margin: 0; }
+  nav.site-menu > ul a { padding: 0 .5rem; }
+}
+
+/* Detail and card blocks: stack on small screens, side by side when there is room. */
+.detail { display: grid; gap: var(--ss-gap); }
+.detail-image { width: 100%; }
+@media (min-width: 720px) { .detail:has(.detail-image) { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); } .detail > .detail-title, .detail > .detail-description { grid-column: 1 / -1; } }
+.lead-form { margin-top: 2rem; }
+.lead-form form { display: grid; gap: .75rem; max-width: 36rem; }
+.lead-form input:not([type=checkbox]), .lead-form textarea { width: 100%; }
+
+/* Elements the platform injects. */
+.ss-badge { text-align: center; padding: 12px 8px; font: 13px/1.4 system-ui, sans-serif; background: #f5f5f5; color: #444; }
+.ss-badge a { color: #444; text-decoration: underline; display: inline-flex; align-items: center; min-height: var(--ss-touch); }
+.ss-share { text-align: center; margin: 16px 0; }
+.ss-share a { display: inline-flex; align-items: center; min-height: var(--ss-touch); padding: 0 16px; border-radius: 6px; background: #25d366; color: #073b1c; font: 600 14px system-ui, sans-serif; text-decoration: none; }
+.ss-consent { position: fixed; left: 0; right: 0; bottom: 0; z-index: 9999; background: #111; color: #fff; padding: 12px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); font: 14px/1.4 system-ui, sans-serif; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: center; max-height: 50vh; overflow: auto; }
+.ss-consent[hidden] { display: none; }
+.ss-consent span { flex: 1 1 16rem; }
+.ss-consent button { flex: 1 1 8rem; padding: 0 14px; border: 1px solid #fff; border-radius: 4px; background: transparent; color: #fff; cursor: pointer; }
+.ss-consent button[data-choice=accept] { background: #fff; color: #111; }
+.ss-consent-spacer { height: 0; }
+
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }

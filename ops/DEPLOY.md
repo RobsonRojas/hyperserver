@@ -270,3 +270,15 @@ SEO por página: título (até 70), descrição (até 160), imagem (https) e `no
 conteúdo da página e depois o padrão do site; páginas `noindex` saem do `sitemap.xml`. Títulos das páginas de
 item passam a ser `Item — Site` no próximo render (`rerender-all` aplica aos sites já publicados). Rollback:
 remover os IDs, ou `TRACKING_ENABLED=false` e `rerender-all`.
+
+## Responsividade
+
+Todo site gerado carrega `base.css` (do motor) antes do `style.css` do template: mobile-first, imagens contidas,
+alvos de toque de 44px, menu recolhível sem JavaScript (caixa de seleção + rótulo) e peças da plataforma (selo,
+aviso de cookies, WhatsApp) por classes `ss-*`. O painel colapsa a navegação em "Menu" abaixo de 768px e as tabelas
+rolam dentro do próprio contêiner. Sites já publicados mudam com `rerender-all`.
+
+Para criar um template responsivo: não repita reset, tipografia nem menu (vêm da base); use grades com
+`repeat(auto-fill, minmax(min(100%, 16rem), 1fr))`, regras base para tela estreita e `@media (min-width: 720px)`
+para ampliar; não fixe larguras em `px` no conteúdo. O teste `tests/browser/responsive_check.mjs` mede, em 320,
+375, 768 e 1280px, rolagem horizontal, `viewport` e alvos de toque; inclua o novo template na lista `pages`.

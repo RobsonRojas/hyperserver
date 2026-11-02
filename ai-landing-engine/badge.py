@@ -23,7 +23,8 @@ def normalize(settings: dict) -> dict:
     ref = str(settings.get("ref", "") or "").strip().lower()
     if ref and not REF_RE.fullmatch(ref):
         raise ValueError("ref: 4 to 32 lower case letters or digits")
-    return {"show": bool(settings.get("show", False)), "ref": ref}
+    show = bool(settings.get("show", False))
+    return {"show": show, "ref": ref if show else ""}  # the code only matters while the badge is shown
 
 
 def platform_url() -> str:
@@ -39,10 +40,9 @@ def link(ref: str) -> str:
 
 
 def fragment(ref: str) -> str:
-    return (f'<div {MARKER} style="text-align:center;padding:12px 8px;font:13px/1.4 system-ui,sans-serif;'
-            f'background:#f5f5f5;color:#444">'
+    return (f'<div class="ss-badge" {MARKER}>'
             f'<a href="{html.escape(link(ref), quote=True)}" rel="noopener nofollow" '
-            f'style="color:#444;text-decoration:underline" aria-label="Site feito com a plataforma">Feito com SuperServer</a></div>\n')
+            f'aria-label="Site feito com a plataforma">Feito com SuperServer</a></div>\n')
 
 
 def apply(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:

@@ -42,8 +42,7 @@ def apply(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:
             out[rel] = content
             continue
         href = share_link(f"Conheça {title}:", seo._page_url(base, rel))
-        piece = (f'<p {MARKER} style="text-align:center;margin:16px 0"><a href="{html.escape(href, quote=True)}" rel="noopener" '
-                 f'target="_blank" style="display:inline-block;padding:8px 14px;border-radius:6px;background:#25d366;color:#073b1c;'
-                 f'font:600 14px system-ui,sans-serif;text-decoration:none">Compartilhar no WhatsApp</a></p>\n')
+        piece = (f'<p class="ss-share" {MARKER}><a href="{html.escape(href, quote=True)}" rel="noopener" '
+                 f'target="_blank">Compartilhar no WhatsApp</a></p>\n')
         out[rel] = content.replace("</body>", piece + "</body>", 1) if "</body>" in content else content + piece
     return out

@@ -38,6 +38,7 @@ DATA_RE = re.compile(re.escape(DATA_START) + r"(.*?)" + re.escape(DATA_END), re.
 META_RE = re.compile(r'<meta name="x-site-([a-z]+)" content="([^"]*)">')
 
 STATIC_ASSETS = ("style.css", "app.js")
+BASE_CSS = "base.css"  # shared responsive base, written into every site and loaded before the template style
 
 NAMED_COLORS = {
     "azul": "#1e3a8a",
@@ -180,6 +181,7 @@ def page(
 <meta name="x-site-template" content="{attr(template)}">
 <meta name="x-site-domain" content="{attr(domain)}">
 <title>{esc(title)}</title>
+<link rel="stylesheet" href="/base.css">
 <link rel="stylesheet" href="/style.css">
 <style>:root {{ --header-color: {attr(color)}; }}</style>
 {embed_data(data)}
@@ -188,7 +190,7 @@ def page(
 <header class="site-header" style="background-color: var(--header-color);">
 <div class="site-header-inner">
 <h1 class="site-title">{esc(header.get("content", site.get("title", domain)))}</h1>
-<nav class="site-menu"><ul>{menu}</ul></nav>
+<nav class="site-menu" aria-label="Menu principal"><input type="checkbox" id="menu-toggle" class="menu-check" aria-label="Abrir ou fechar o menu"><label for="menu-toggle" class="menu-button" aria-hidden="true">Menu</label><ul>{menu}</ul></nav>
 </div>
 </header>
 <main class="site-main">
@@ -236,6 +238,10 @@ def render_site(name: str, domain: str, data: dict) -> dict[str, str]:
         if os.path.isfile(asset_path) and asset not in pages:
             with open(asset_path, encoding="utf-8") as fh:
                 pages[asset] = fh.read()
+
+    # The shared responsive base comes with every site, whatever the template.
+    if BASE_CSS not in pages:
+        pages[BASE_CSS] = _read_text(os.path.join(ENGINE_DIR, BASE_CSS))
 
     # Template images (text formats such as SVG), copied next to the pages that reference them.
     img_dir = os.path.join(tdir, "img")
@@ -412,10 +418,10 @@ def set_badge(site_dir: str, settings: dict) -> dict:
     """Stores whether the site shows the platform badge (decided by the edge from the owner's plan) and publishes."""
     data = read_site_data(site_dir)
     cleaned = badge.normalize(settings)
-    previous = (data.get("site", {}) or {}).get("badge") or {}
-    data.setdefault("site", {})["badge"] = cleaned
-    if previous == cleaned:
+    previous = (data.get("site", {}) or {}).get("badge") or {"show": False, "ref": ""}
+    if previous == cleaned:  # nothing stored and nothing to show is also "no change": no needless re-render
         return {"status": "unchanged", "badge": cleaned}
+    data.setdefault("site", {})["badge"] = cleaned
     result = publish_rerender(site_dir, data)
     result["badge"] = cleaned
     return result

@@ -92,24 +92,26 @@
 
     <!-- ==================== AUTHENTICATED SHELL ==================== -->
     <div v-else class="bg-white rounded-lg shadow-md overflow-hidden">
-        <header class="flex justify-between items-center px-6 py-4 border-b">
+        <header class="flex flex-wrap justify-between items-center gap-2 px-3 sm:px-6 py-3 border-b">
             <h1 class="text-xl font-bold text-gray-800">SuperServer</h1>
-            <nav class="flex items-center gap-4 text-sm">
-                <a href="#/dashboard" class="text-gray-700 hover:text-blue-600">Dashboard</a>
-                <a href="#/profile" class="text-gray-700 hover:text-blue-600">Perfil</a>
-                <a href="#/password" class="text-gray-700 hover:text-blue-600">Alterar senha</a>
-                <a href="#/sites" class="text-gray-700 hover:text-blue-600">Meus sites</a>
-                <a href="#/subscription" class="text-gray-700 hover:text-blue-600">Minha assinatura</a>
-                <a href="#/referrals" class="text-gray-700 hover:text-blue-600">Indique e ganhe</a>
-                <a href="#/affiliate" class="text-gray-700 hover:text-blue-600">Afiliados</a>
+            <button type="button" class="md:hidden border rounded px-3 min-h-[44px] text-sm font-semibold" data-testid="nav-toggle"
+                    :aria-expanded="navOpen ? 'true' : 'false'" aria-controls="main-nav" @click="navOpen = !navOpen">{{ navOpen ? 'Fechar menu' : 'Menu' }}</button>
+            <nav id="main-nav" aria-label="Principal" :class="navOpen ? 'flex' : 'hidden md:flex'" class="w-full md:w-auto flex-col md:flex-row md:flex-wrap items-stretch md:items-center gap-1 md:gap-4 text-sm">
+                <a href="#/dashboard" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Dashboard</a>
+                <a href="#/profile" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Perfil</a>
+                <a href="#/password" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Alterar senha</a>
+                <a href="#/sites" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Meus sites</a>
+                <a href="#/subscription" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Minha assinatura</a>
+                <a href="#/referrals" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Indique e ganhe</a>
+                <a href="#/affiliate" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Afiliados</a>
                 <a v-if="user.is_admin" href="#/admin-affiliates" class="text-gray-700 hover:text-blue-600">Gestão de afiliados</a>
                 <a v-if="user.is_admin" href="#/admin-subscriptions" class="text-gray-700 hover:text-blue-600">Assinaturas</a>
-                <a href="#/lgpd" class="text-gray-700 hover:text-blue-600">Privacidade</a>
-                <button @click="logout" class="bg-red-500 hover:bg-red-700 text-white px-3 py-1 rounded">Sair</button>
+                <a href="#/lgpd" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Privacidade</a>
+                <button @click="logout" class="bg-red-500 hover:bg-red-700 text-white px-3 py-1 rounded min-h-[44px]">Sair</button>
             </nav>
         </header>
 
-        <main class="p-6">
+        <main class="p-3 sm:p-6">
             <p v-if="loading" class="text-gray-500">Carregando…</p>
 
             <!-- Dashboards -->
@@ -547,14 +549,14 @@
                 <div class="border rounded p-4">
                     <h3 class="font-semibold mb-2">Faturas</h3>
                     <p v-if="!billing.invoices || billing.invoices.length === 0" class="text-sm text-gray-500">Nenhuma fatura ainda.</p>
-                    <table v-else class="w-full text-sm">
+                    <div v-else class="overflow-x-auto"><table class="w-full text-sm min-w-[34rem]">
                         <tr v-for="(i, idx) in billing.invoices" :key="idx" class="border-t">
                             <td class="py-1">{{ i.issued_at }}</td>
                             <td>{{ money(i.amount_cents, i.currency) }}</td>
                             <td>{{ i.status === 'paid' ? 'Paga' : i.status === 'open' ? 'Em aberto' : i.status }}</td>
                             <td><a v-if="i.receipt_url" :href="i.receipt_url" target="_blank" rel="noopener" class="text-blue-600 hover:underline">Recibo</a></td>
                         </tr>
-                    </table>
+                    </table></div>
                 </div>
             </section>
 
@@ -572,7 +574,7 @@
                     </select>
                     <button class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded">Buscar</button>
                 </form>
-                <table class="w-full text-sm border">
+                <div class="overflow-x-auto"><table class="w-full text-sm border min-w-[34rem]">
                     <thead class="bg-gray-100 text-left"><tr><th class="p-2">Usuário</th><th>Plano</th><th>Estado</th><th>Vencimento</th><th>Última fatura</th><th></th></tr></thead>
                     <tbody>
                         <tr v-for="r in adminSubs.rows" :key="r.account" class="border-t" :data-account="r.account">
@@ -585,7 +587,7 @@
                         </tr>
                         <tr v-if="adminSubs.rows.length === 0"><td colspan="6" class="p-3 text-gray-500">Nenhum usuário encontrado.</td></tr>
                     </tbody>
-                </table>
+                </table></div>
                 <div class="flex items-center gap-3 mt-3 text-sm">
                     <button :disabled="adminSubs.page <= 1" @click="loadAdminSubscriptions(adminSubs.page - 1)" class="border rounded px-2 py-1 disabled:opacity-40">Anterior</button>
                     <span>Página {{ adminSubs.page }} de {{ Math.max(1, Math.ceil(adminSubs.total / adminSubs.per_page)) }} ({{ adminSubs.total }})</span>
@@ -652,13 +654,13 @@
                         <p class="mb-3">Indicados: <strong>{{ affiliate.referrals }}</strong> · Conversões: <strong>{{ affiliate.conversions }}</strong></p>
                         <h3 class="font-semibold mb-2">Extrato mensal</h3>
                         <p v-if="!affiliate.statement || affiliate.statement.length === 0" class="text-sm text-gray-500">Ainda sem comissões.</p>
-                        <table v-else class="w-full text-sm">
+                        <div v-else class="overflow-x-auto"><table class="w-full text-sm min-w-[34rem]">
                             <tr v-for="m in affiliate.statement" :key="m.month" class="border-t">
                                 <td class="py-1">{{ m.month }}</td><td>{{ money(m.amount_cents, 'BRL') }}</td>
                                 <td>{{ m.state === 'paid' ? 'Pago' : m.state === 'closed' ? 'Fechado, a pagar' : 'Em aberto' }}</td>
                                 <td class="text-gray-500">{{ m.reference }}</td>
                             </tr>
-                        </table>
+                        </table></div>
                     </template>
                 </template>
             </section>
@@ -666,7 +668,7 @@
             <!-- Gestão de afiliados (openspec: add-affiliate-program, 3.2) -->
             <section v-else-if="view === 'admin-affiliates'" data-testid="admin-affiliates-screen">
                 <h2 class="text-2xl font-bold mb-4">Gestão de afiliados</h2>
-                <table class="w-full text-sm border mb-4">
+                <div class="overflow-x-auto"><table class="w-full text-sm border mb-4 min-w-[34rem]">
                     <thead class="bg-gray-100 text-left"><tr><th class="p-2">Usuário</th><th>Estado</th><th>Indicados</th><th>Saldo</th><th></th></tr></thead>
                     <tbody>
                         <tr v-for="a in adminAff.affiliates" :key="a.user" class="border-t" :data-affiliate="a.user">
@@ -680,7 +682,7 @@
                         </tr>
                         <tr v-if="adminAff.affiliates.length === 0"><td colspan="5" class="p-3 text-gray-500">Nenhum afiliado ainda.</td></tr>
                     </tbody>
-                </table>
+                </table></div>
                 <div class="border rounded p-3 mb-4">
                     <h3 class="font-semibold mb-2">Fechamento mensal</h3>
                     <form @submit.prevent="closeAffiliateMonth" class="flex gap-2 items-center">
@@ -689,7 +691,7 @@
                     </form>
                 </div>
                 <h3 class="font-semibold mb-2">Pagamentos</h3>
-                <table class="w-full text-sm border">
+                <div class="overflow-x-auto"><table class="w-full text-sm border min-w-[34rem]">
                     <tr v-for="p in adminAff.payouts" :key="p.id" class="border-t" :data-payout="p.id">
                         <td class="p-2">{{ p.username }}</td><td>{{ p.month }}</td><td>{{ money(p.amount_cents, 'BRL') }}</td>
                         <td>
@@ -698,7 +700,7 @@
                         </td>
                     </tr>
                     <tr v-if="adminAff.payouts.length === 0"><td class="p-3 text-gray-500">Nenhum fechamento ainda.</td></tr>
-                </table>
+                </table></div>
             </section>
 
             <!-- LGPD / Privacy -->
@@ -728,6 +730,7 @@ const { createApp, ref, reactive, onMounted, computed, watch } = Vue
 const app = createApp({
     setup() {
         const view = ref('login')
+        const navOpen = ref(false)
         const token = ref(localStorage.getItem('token') || '')
         const user = ref({})
         const sites = ref([])
@@ -1454,6 +1457,7 @@ const app = createApp({
         }
 
         const route = async () => {
+            navOpen.value = false
             if (view.value === 'editor' && editor.value && editorDirty.value && editor.value.domain !== (window.location.hash.split('/')[2] || '')) {
                 if (!window.confirm('Há alterações não salvas neste conteúdo. Sair mesmo assim?')) {
                     window.history.replaceState(null, '', '#/editor/' + editor.value.domain)
@@ -1498,7 +1502,7 @@ const app = createApp({
         })
 
         return {
-            view, token, user, sites, templates, templateTitle, colorForPicker, previewStateText, consents, currentSite, agentResult, frameKey,
+            navOpen, view, token, user, sites, templates, templateTitle, colorForPicker, previewStateText, consents, currentSite, agentResult, frameKey,
             domains, dnsTargets, siteDomains,
             loading, flash, flashType, recoveryToken, selectedTemplate,
             loginForm, registerForm, recoveryForm, resetForm, profileForm, passwordForm, siteForm, agentForm, domainForm,
@@ -1549,6 +1553,9 @@ app.mount('#app')
 
 <style>
 [v-cloak] { display: none; }
+button, select, input:not([type=checkbox]):not([type=radio]):not([type=color]) { max-width: 100%; }
+@media (max-width: 1023px) { button, select, textarea, input:not([type=checkbox]):not([type=radio]) { min-height: 44px; } td, th { padding: .5rem .5rem; } }
+img, iframe { max-width: 100%; }
 </style>
 
 </body>
