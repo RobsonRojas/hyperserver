@@ -175,3 +175,81 @@ Antes de ativar `HOST_ROUTING_ENFORCE=true`: DNS dos três nomes publicado, wild
 A raiz dos hosts do painel (`https://admin.<base>/`, `https://usuario.<base>/`) abre o painel mesmo com
 `HOST_ROUTING_ENFORCE=false`; só o nome desconhecido responde `404` (agora com um corpo curto).
 Detalhes e tabela de hosts em `ops/DOMAINS.md`.
+
+## Pagamentos com Stripe
+
+Assinaturas pagas usam o Checkout e o Customer Portal hospedados da Stripe; dados de cartão nunca chegam
+ao servidor. A integração fica desligada até `STRIPE_ENABLED=true`: desligada, as rotas de pagamento
+respondem `503` e planos e limites continuam como estão (esse é o rollback).
+
+1. **Chaves** em `/etc/superserver/edge.env` (nunca no repositório): `STRIPE_SECRET_KEY`,
+   `STRIPE_WEBHOOK_SECRET`, `PANEL_URL` e um `STRIPE_PRICE_<PLANO>` por plano pago
+   (`pro-plus` vira `STRIPE_PRICE_PRO_PLUS`). Comece em modo teste (`sk_test_…`).
+2. **Webhook**: no painel da Stripe, endpoint `https://<host>/api/webhooks/stripe` com os eventos
+   `checkout.session.completed`, `customer.subscription.created|updated|deleted`, `invoice.paid`,
+   `invoice.payment_failed` e `charge.refunded` (este desfaz a comissão de afiliado da fatura). Localmente: `stripe listen --forward-to localhost:8080/api/webhooks/stripe`.
+3. **Planos**: crie o plano (`POST /api/admin/plans` e `/versions`) com o mesmo código do `STRIPE_PRICE_*`.
+   Um plano sem preço configurado não pode ser assinado online. Um plano com código `free`, se existir,
+   é o destino de quem cancela; sem ele a conta volta ao plano `legacy`.
+4. **Reconciliação**: automática uma vez por dia; no painel de administração, "Sincronizar com a Stripe"
+   atualiza uma conta na hora. Eventos duplicados são ignorados e a Stripe é sempre consultada de novo
+   antes de gravar, então a ordem de chegada não importa.
+5. **Pagamento falhou**: a conta vai para `past_due` (carência `BILLING_GRACE_DAYS`, 7 por padrão) e o
+   usuário recebe e-mail; passada a carência, `suspended`. Pagar regulariza sozinho.
+6. **Estorno e reembolso** são feitos no painel da Stripe; a próxima sincronização reflete o estado.
+7. A Stripe consta na lista pública de subprocessadores (`ops/privacy/subprocessors.yaml`).
+
+## Programa de indicação
+
+Desligado por padrão (`REFERRALS_ENABLED=true` liga). Cada usuário tem um código e o link
+`PANEL_URL?ref=<código>`; o cadastro guarda a atribuição, que não muda depois. A recompensa
+(`REFERRAL_REWARD_CENTS`, crédito de assinatura sem valor em dinheiro) só sai quando a primeira fatura do
+convidado é paga, uma única vez, respeitando `REFERRAL_MONTHLY_CAP` por indicador e por mês. O desconto do
+convidado é um cupom da Stripe (`STRIPE_REFERRAL_COUPON`). Autoindicação (mesmo e-mail, `+tag`, ou mesmo domínio
+corporativo) fica em revisão e nunca recebe recompensa; veja em `GET /api/admin/referrals?status=review`.
+Rollback: desligar a flag (créditos já concedidos permanecem).
+
+## Selo "Feito com" nos sites
+
+Desligado por padrão (`BADGE_ENABLED=true` liga; `PLATFORM_URL` é o destino do link). O selo aparece no fim de
+todas as páginas dos sites cujo plano não tem a feature `remove_badge`; contas do plano interno `legacy` nunca
+mostram o selo. Mudar de plano (pelo admin ou pela Stripe) e criar um site enfileiram a atualização, e o
+link leva o código de indicação do dono quando o programa de indicação está ligado. Para aplicar a sites já
+existentes depois de ligar a flag, o administrador chama `POST /api/admin/badge/refresh` (enfileira todos os
+sites); o `rerender-all` não serve para isso, porque regera a partir dos dados guardados.
+Rollback: `BADGE_ENABLED=false` e `rerender-all` (o motor, com a flag desligada, regera as páginas sem o selo).
+
+## Páginas de segmento, guias e galeria
+
+Públicas, sem flag: `/segmentos/`, `/segmentos/<modelo>/`, `/guias/`, `/guias/<guia>/`, `/galeria/` e
+`/sitemap-marketing.xml`, geradas por `segment_pages.py` em `output/.marketing` (reconstruídas na primeira
+requisição e a cada mudança de opt-in; um modelo novo no catálogo ganha página sozinho). `PLATFORM_URL` define o
+endereço canônico. A galeria só mostra sites cujo dono marcou "Mostrar na galeria pública", publicados e não
+suspensos. Depois do deploy, envie `https://<domínio>/sitemap-marketing.xml` ao Google Search Console.
+
+## Programa de afiliados
+
+Desligado por padrão (`AFFILIATES_ENABLED=true`). Quem quer indicar clientes pede a participação na tela
+"Afiliados"; o administrador aprova em "Gestão de afiliados" e o afiliado recebe o link `PANEL_URL?aff=<código>`.
+Cada fatura paga de um indicado rende `AFFILIATE_PERCENT`% (padrão 20) ao afiliado por `AFFILIATE_MONTHS` meses
+(padrão 12) após a atribuição; estorno gera lançamento negativo. A primeira atribuição vale: quem entrou por um
+link de indicação não passa a ser de afiliado. Fechamento: depois que o mês termina, "Fechar mês" (AAAA-MM) cria o
+pagamento de cada afiliado com saldo positivo; o pagamento é feito por fora e registrado com uma referência
+("Marcar como pago"). Tributação e termos do programa ficam a cargo das partes. Rollback: desligar a flag.
+
+## Relatório mensal por e-mail
+
+Desligado por padrão (`SITE_REPORT_ENABLED=true`; exige o SMTP configurado, como os outros e-mails). A cada 6 horas
+o processo mestre verifica o mês anterior e envia, por site, no máximo um relatório (visitas, páginas mais vistas
+e contatos, com comparação ao mês anterior), até `SITE_REPORT_BATCH` sites por passada. A tabela `report_sends`
+guarda um registro por site e mês, então repetir a execução não duplica; falha de entrega tenta de novo na passada
+seguinte, até 5 vezes. Site sem visitas nem contatos recebe só uma mensagem curta, no máximo a cada 3 meses. O
+dono desliga na tela do site ou pelo link do e-mail (sem login). Teste de envio: o administrador chama
+`POST /api/admin/reports/run`. Rollback: desligar a flag.
+
+## Compartilhar no WhatsApp
+
+Sem flag nem configuração. Na tela do site, o dono edita a mensagem e abre o WhatsApp (`wa.me`), com a opção de
+incluir o link de indicação quando o programa está ativo. A caixa "Mostrar um botão de compartilhar no próprio
+site" (desligada por padrão; `POST /api/sites/<domínio>/share`) acrescenta às páginas um link estático
+`wa.me`, sem script nem rastreador; sites existentes não mudam até o dono ligar. Rollback: o dono desliga a caixa.

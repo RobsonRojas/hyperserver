@@ -464,6 +464,7 @@ void worker_process(int server_fd, int worker_slot) {
             std::string method = req.method;
             std::string path = req.path;   // query already dropped by the parser
             api::set_request_idempotency_key(req.header("idempotency-key"));
+            api::set_request_query(req.target);
             std::string body = req.body;
 
             std::string auth_token;
@@ -621,8 +622,23 @@ void worker_process(int server_fd, int worker_slot) {
                         }
                     }
                 }
-            } else if (routes::handle_api(db, new_socket, method, path, body, auth_token, client_ip, user_agent, req.header("content-type"))) {
+            } else if (routes::handle_api(db, new_socket, method, path, body, auth_token, client_ip, user_agent, req.header("content-type"), req.header("stripe-signature"))) {
                 // handled by the API router
+            } else if (growth::marketing_path(path) && method == "GET") {
+                // Public marketing pages (openspec: add-segment-seo-pages): built into output/.marketing, served as files.
+                std::string dir = growth::marketing_dir();
+                std::string rel = path;
+                if (!rel.empty() && rel.back() == '/') rel += "index.html";
+                else if (rel.find('.') == std::string::npos) rel += "/index.html";
+                if (dir.empty()) {
+                    api::send_response(new_socket, not_found_response());
+                } else {
+                    if (!std::filesystem::is_directory(dir)) {
+                        jobs::Db conn;
+                        if (conn) growth::rebuild_marketing(conn.db);
+                    }
+                    serve_static_file(new_socket, api::safe_join(dir, rel), req.header("accept-encoding"), req.header("if-none-match"));
+                }
             } else if (path == "/privacy") {
                 serve_static_file(new_socket, admin_dir + "/privacy.html");
             } else if (path == "/abuse/report" && method == "GET") {
@@ -900,6 +916,37 @@ int main() {
                 std::cout << "domain re-check: " << checked << " verified domain(s) checked" << std::endl;
             } catch (const std::exception& e) {
                 std::cerr << "domain re-check failed: " << e.what() << std::endl;
+            }
+        }
+    }).detach();
+
+    // Stripe reconciliation (openspec: add-stripe-subscriptions, 2.5): once a day, only when STRIPE_ENABLED=true.
+    std::thread([]() {
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::hours(24));
+            try {
+                jobs::Db conn;
+                if (!conn || !stripe::enabled()) continue;
+                int n = stripe::reconcile_all(conn.db);
+                std::cout << "stripe reconciliation: " << n << " subscription(s) refreshed" << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << "stripe reconciliation failed: " << e.what() << std::endl;
+            }
+        }
+    }).detach();
+
+    // Monthly site reports (openspec: add-monthly-site-report): checked every 6 hours; one report per site and
+    // month is guaranteed by report_sends, so running often is harmless.
+    std::thread([]() {
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::hours(6));
+            try {
+                jobs::Db conn;
+                if (!conn || !reports::enabled()) continue;
+                reports::RunCounts c = reports::run_monthly(conn.db, api::now_epoch());
+                if (c.sent || c.failed) std::cout << "site reports: " << c.sent << " sent, " << c.failed << " failed" << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << "site reports failed: " << e.what() << std::endl;
             }
         }
     }).detach();

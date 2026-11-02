@@ -99,6 +99,11 @@
                 <a href="#/profile" class="text-gray-700 hover:text-blue-600">Perfil</a>
                 <a href="#/password" class="text-gray-700 hover:text-blue-600">Alterar senha</a>
                 <a href="#/sites" class="text-gray-700 hover:text-blue-600">Meus sites</a>
+                <a href="#/subscription" class="text-gray-700 hover:text-blue-600">Minha assinatura</a>
+                <a href="#/referrals" class="text-gray-700 hover:text-blue-600">Indique e ganhe</a>
+                <a href="#/affiliate" class="text-gray-700 hover:text-blue-600">Afiliados</a>
+                <a v-if="user.is_admin" href="#/admin-affiliates" class="text-gray-700 hover:text-blue-600">Gestão de afiliados</a>
+                <a v-if="user.is_admin" href="#/admin-subscriptions" class="text-gray-700 hover:text-blue-600">Assinaturas</a>
                 <a href="#/lgpd" class="text-gray-700 hover:text-blue-600">Privacidade</a>
                 <button @click="logout" class="bg-red-500 hover:bg-red-700 text-white px-3 py-1 rounded">Sair</button>
             </nav>
@@ -387,6 +392,28 @@
                         <iframe :key="frameKey" :src="'/site/' + currentSite.domain + '/index.html'" class="w-full" style="height: 70vh"></iframe>
                     </div>
                     <aside class="border rounded p-4 bg-gray-50 flex flex-col">
+                        <label class="flex items-start gap-2 text-sm mb-4 pb-4 border-b" data-testid="gallery-optin">
+                            <input type="checkbox" :checked="galleryOptin" @change="setGallery($event.target.checked)" class="mt-1">
+                            <span><strong>Mostrar na galeria pública</strong><br>
+                                <span class="text-gray-500">Autoriza divulgar este site, com link, na galeria da plataforma. Você pode desfazer quando quiser.</span></span>
+                        </label>
+                        <label class="flex items-start gap-2 text-sm mb-4 pb-4 border-b" data-testid="report-optin">
+                            <input type="checkbox" :checked="reportEnabled" @change="setReport($event.target.checked)" class="mt-1">
+                            <span><strong>Receber o relatório mensal por e-mail</strong><br>
+                                <span class="text-gray-500">Visitas e contatos do mês anterior. Também dá para cancelar pelo link no e-mail.</span></span>
+                        </label>
+                        <div class="text-sm mb-4 pb-4 border-b" data-testid="whatsapp-share">
+                            <strong>Compartilhar no WhatsApp</strong>
+                            <textarea v-model="shareMessage" rows="2" maxlength="300" class="shadow border rounded w-full p-2 text-sm mt-1" aria-label="Mensagem" data-testid="share-message"></textarea>
+                            <label v-if="referrals.enabled" class="flex items-center gap-2 mt-1">
+                                <input type="checkbox" v-model="shareIncludeRef" data-testid="share-include-ref"> Incluir meu link de indicação
+                            </label>
+                            <a :href="whatsappLink" target="_blank" rel="noopener" class="inline-block mt-2 bg-green-600 hover:bg-green-700 text-white font-semibold py-1 px-3 rounded" data-testid="share-open">Abrir o WhatsApp</a>
+                            <label class="flex items-start gap-2 mt-3">
+                                <input type="checkbox" :checked="shareOnSite" @change="setShareOnSite($event.target.checked)" class="mt-1" data-testid="share-on-site">
+                                <span>Mostrar um botão de compartilhar no próprio site<br><span class="text-gray-500">Visitantes compartilham a página no WhatsApp, sem scripts de terceiros.</span></span>
+                            </label>
+                        </div>
                         <h3 class="font-semibold mb-2">Agente de IA</h3>
                         <p class="text-xs text-gray-500 mb-3">Descreva a alteração (ex.: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”).</p>
                         <form @submit.prevent="sendInstruction" class="flex flex-col gap-2">
@@ -425,6 +452,215 @@
                         <p class="text-gray-500">Subdomínios costumam usar CNAME; domínios raiz usam o registro A.</p>
                     </div>
                 </div>
+            </section>
+
+            <!-- Minha assinatura (openspec: add-stripe-subscriptions, 5.1) -->
+            <section v-else-if="view === 'subscription'" class="max-w-3xl" data-testid="subscription-screen">
+                <h2 class="text-2xl font-bold mb-4">Minha assinatura</h2>
+                <p v-if="billing.status === 'past_due' || billing.status === 'suspended'" class="mb-4 p-3 rounded bg-red-50 border border-red-300 text-red-800" data-testid="payment-warning">
+                    Há um problema com o pagamento<span v-if="billing.status === 'past_due' && billing.grace_until"> — regularize até {{ billing.grace_until }}</span>.
+                    A assinatura está {{ billing.status === 'suspended' ? 'suspensa' : 'em atraso' }}.
+                    <button v-if="billing.has_payment_method" @click="openPortal" class="underline font-semibold ml-1">Atualizar método de pagamento</button>
+                </p>
+                <div class="border rounded p-4 mb-4">
+                    <div class="flex flex-wrap justify-between gap-2">
+                        <div>
+                            <div class="text-sm text-gray-500">Plano atual</div>
+                            <div class="text-xl font-semibold" data-testid="current-plan">{{ billing.plan_name || billing.plan || 'Sem plano' }}</div>
+                            <div class="text-sm text-gray-600" data-testid="current-status">Estado: {{ billingStatusText(billing.status) }}</div>
+                        </div>
+                        <div class="text-sm text-gray-700 text-right">
+                            <div v-if="billing.period_end">{{ billing.cancel_at_period_end ? 'Acesso até' : 'Próxima cobrança' }}: <strong>{{ billing.period_end }}</strong></div>
+                            <div v-if="billing.cancel_at_period_end" class="text-amber-700" data-testid="cancel-note">Cancelamento agendado para o fim do período.</div>
+                        </div>
+                    </div>
+                    <div v-if="billing.provider === 'stripe'" class="flex flex-wrap gap-2 mt-4">
+                        <button @click="openPortal" class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded">Atualizar cartão</button>
+                        <button v-if="!billing.cancel_at_period_end" @click="cancelSubscription" class="bg-red-500 hover:bg-red-700 text-white py-1 px-3 rounded" data-testid="cancel-button">Cancelar ao fim do período</button>
+                        <button v-else @click="resumeSubscription" class="bg-green-600 hover:bg-green-700 text-white py-1 px-3 rounded" data-testid="resume-button">Reativar assinatura</button>
+                    </div>
+                </div>
+
+                <div class="border rounded p-4 mb-4" v-if="billing.usage">
+                    <h3 class="font-semibold mb-2">Uso do ciclo</h3>
+                    <ul class="text-sm text-gray-700 space-y-1">
+                        <li v-for="(m, name) in billing.usage.metrics" :key="name" :class="m.warning ? 'text-amber-700 font-semibold' : ''">
+                            {{ name }}: {{ m.used }}<span v-if="m.limit !== null"> / {{ m.limit }}</span><span v-else> (sem limite)</span>
+                        </li>
+                    </ul>
+                </div>
+
+                <div class="border rounded p-4 mb-4">
+                    <h3 class="font-semibold mb-2">{{ billing.provider === 'stripe' ? 'Trocar de plano' : 'Planos disponíveis' }}</h3>
+                    <p v-if="!billing.stripe_enabled" class="text-sm text-gray-500">O pagamento online não está habilitado neste momento.</p>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div v-for="p in billing.plans" :key="p.code" class="border rounded p-3" :data-plan="p.code">
+                            <div class="font-semibold">{{ p.name }}</div>
+                            <div class="text-sm text-gray-600">{{ money(p.price_cents, p.currency) }}/mês</div>
+                            <button v-if="p.code !== billing.plan && p.purchasable" @click="choosePlan(p.code)"
+                                    class="mt-2 bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded text-sm" :data-choose="p.code">
+                                {{ billing.provider === 'stripe' ? 'Mudar para este plano' : 'Assinar' }}
+                            </button>
+                            <span v-else-if="p.code === billing.plan" class="inline-block mt-2 text-sm text-green-700">Plano atual</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="border rounded p-4">
+                    <h3 class="font-semibold mb-2">Faturas</h3>
+                    <p v-if="!billing.invoices || billing.invoices.length === 0" class="text-sm text-gray-500">Nenhuma fatura ainda.</p>
+                    <table v-else class="w-full text-sm">
+                        <tr v-for="(i, idx) in billing.invoices" :key="idx" class="border-t">
+                            <td class="py-1">{{ i.issued_at }}</td>
+                            <td>{{ money(i.amount_cents, i.currency) }}</td>
+                            <td>{{ i.status === 'paid' ? 'Paga' : i.status === 'open' ? 'Em aberto' : i.status }}</td>
+                            <td><a v-if="i.receipt_url" :href="i.receipt_url" target="_blank" rel="noopener" class="text-blue-600 hover:underline">Recibo</a></td>
+                        </tr>
+                    </table>
+                </div>
+            </section>
+
+            <!-- Assinaturas dos usuários (openspec: add-stripe-subscriptions, 5.2) -->
+            <section v-else-if="view === 'admin-subscriptions'" data-testid="admin-subscriptions-screen">
+                <h2 class="text-2xl font-bold mb-4">Assinaturas dos usuários</h2>
+                <form @submit.prevent="loadAdminSubscriptions(1)" class="flex flex-wrap gap-2 mb-4">
+                    <input v-model="adminSubs.q" placeholder="Buscar por usuário ou e-mail" class="border rounded px-2 py-1" aria-label="Buscar">
+                    <select v-model="adminSubs.status" @change="loadAdminSubscriptions(1)" class="border rounded px-2 py-1" aria-label="Estado">
+                        <option value="">Todos os estados</option>
+                        <option value="trialing">Em teste</option>
+                        <option value="active">Ativa</option>
+                        <option value="past_due">Em atraso</option>
+                        <option value="suspended">Suspensa</option>
+                    </select>
+                    <button class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded">Buscar</button>
+                </form>
+                <table class="w-full text-sm border">
+                    <thead class="bg-gray-100 text-left"><tr><th class="p-2">Usuário</th><th>Plano</th><th>Estado</th><th>Vencimento</th><th>Última fatura</th><th></th></tr></thead>
+                    <tbody>
+                        <tr v-for="r in adminSubs.rows" :key="r.account" class="border-t" :data-account="r.account">
+                            <td class="p-2">{{ r.username }}<div class="text-xs text-gray-500">{{ r.email }}</div></td>
+                            <td>{{ r.plan || '—' }}<span v-if="r.provider === 'stripe'" class="text-xs text-gray-500"> (Stripe)</span></td>
+                            <td>{{ billingStatusText(r.status) }}<span v-if="r.cancel_at_period_end" class="text-xs text-amber-700"> · cancela</span></td>
+                            <td>{{ r.period_end || '—' }}</td>
+                            <td>{{ r.last_invoice || '—' }}</td>
+                            <td><button @click="openAdminSubscription(r.account)" class="text-blue-600 hover:underline">Detalhes</button></td>
+                        </tr>
+                        <tr v-if="adminSubs.rows.length === 0"><td colspan="6" class="p-3 text-gray-500">Nenhum usuário encontrado.</td></tr>
+                    </tbody>
+                </table>
+                <div class="flex items-center gap-3 mt-3 text-sm">
+                    <button :disabled="adminSubs.page <= 1" @click="loadAdminSubscriptions(adminSubs.page - 1)" class="border rounded px-2 py-1 disabled:opacity-40">Anterior</button>
+                    <span>Página {{ adminSubs.page }} de {{ Math.max(1, Math.ceil(adminSubs.total / adminSubs.per_page)) }} ({{ adminSubs.total }})</span>
+                    <button :disabled="adminSubs.page * adminSubs.per_page >= adminSubs.total" @click="loadAdminSubscriptions(adminSubs.page + 1)" class="border rounded px-2 py-1 disabled:opacity-40">Próxima</button>
+                </div>
+
+                <div v-if="adminSubs.detail" class="border rounded p-4 mt-6" data-testid="admin-subscription-detail">
+                    <div class="flex justify-between">
+                        <h3 class="font-semibold text-lg">{{ adminSubs.detail.username }} <span class="text-sm text-gray-500">{{ adminSubs.detail.email }}</span></h3>
+                        <button @click="adminSubs.detail = null" class="text-gray-500" aria-label="Fechar">✕</button>
+                    </div>
+                    <p class="text-sm my-2">Plano {{ adminSubs.detail.subscription.plan || '—' }} · {{ billingStatusText(adminSubs.detail.subscription.status) }}
+                        <span v-if="adminSubs.detail.subscription.period_end"> · até {{ adminSubs.detail.subscription.period_end }}</span></p>
+                    <div class="flex gap-2 mb-3">
+                        <button @click="adminSyncSubscription" class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded text-sm" data-testid="admin-sync">Sincronizar com a Stripe</button>
+                        <button @click="adminCancelSubscription" class="bg-red-500 hover:bg-red-700 text-white py-1 px-3 rounded text-sm" data-testid="admin-cancel">Cancelar assinatura</button>
+                    </div>
+                    <h4 class="font-semibold text-sm">Faturas</h4>
+                    <ul class="text-sm mb-2"><li v-for="(i, idx) in adminSubs.detail.invoices" :key="idx">{{ i.issued_at }} — {{ money(i.amount_cents, i.currency) }} — {{ i.status }}</li>
+                        <li v-if="adminSubs.detail.invoices.length === 0" class="text-gray-500">Nenhuma.</li></ul>
+                    <h4 class="font-semibold text-sm">Eventos recentes</h4>
+                    <ul class="text-xs text-gray-600"><li v-for="(e, idx) in adminSubs.detail.events" :key="idx">{{ e.received_at }} — {{ e.type }} {{ e.applied_at ? '' : '(pendente)' }}</li>
+                        <li v-if="adminSubs.detail.events.length === 0">Nenhum.</li></ul>
+                </div>
+            </section>
+
+            <!-- Indique e ganhe (openspec: add-referral-program, 3.1) -->
+            <section v-else-if="view === 'referrals'" class="max-w-2xl" data-testid="referrals-screen">
+                <h2 class="text-2xl font-bold mb-4">Indique e ganhe</h2>
+                <p v-if="!referrals.enabled" class="text-gray-600">O programa de indicação não está ativo no momento.</p>
+                <template v-else>
+                    <p class="text-gray-700 mb-3">Compartilhe o seu link. Quando quem você indicou pagar a primeira fatura, vocês dois ganham:
+                        você recebe {{ money(referrals.reward_cents, 'BRL') }} de crédito na assinatura e a pessoa recebe desconto no primeiro período.
+                        O crédito não vale dinheiro e há um limite de {{ referrals.monthly_cap }} recompensas por mês.</p>
+                    <div class="border rounded p-3 mb-4 flex gap-2 items-center">
+                        <input :value="referrals.link" readonly class="flex-1 border rounded px-2 py-1 text-sm" aria-label="Seu link de indicação" data-testid="referral-link">
+                        <button @click="copyReferralLink" class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded text-sm">Copiar</button>
+                    </div>
+                    <p class="mb-3">Saldo de crédito: <strong data-testid="referral-balance">{{ money(referrals.balance_cents, 'BRL') }}</strong></p>
+                    <h3 class="font-semibold mb-2">Convites</h3>
+                    <p v-if="referrals.invitations.length === 0" class="text-sm text-gray-500">Ninguém usou o seu link ainda.</p>
+                    <ul v-else class="text-sm">
+                        <li v-for="(i, idx) in referrals.invitations" :key="idx" class="border-t py-1">{{ i.name }} — {{ referralStatusText(i.status) }} <span class="text-gray-500">({{ i.created_at }})</span></li>
+                    </ul>
+                </template>
+            </section>
+
+            <!-- Afiliados (openspec: add-affiliate-program, 3.1) -->
+            <section v-else-if="view === 'affiliate'" class="max-w-2xl" data-testid="affiliate-screen">
+                <h2 class="text-2xl font-bold mb-4">Programa de afiliados</h2>
+                <p v-if="!affiliate.enabled" class="text-gray-600">O programa de afiliados não está ativo no momento.</p>
+                <template v-else>
+                    <p class="text-gray-700 mb-3">Indique clientes e receba {{ affiliate.percent }}% de comissão sobre cada fatura paga por eles, durante {{ affiliate.months }} meses.
+                        O pagamento é feito manualmente todo mês.</p>
+                    <div v-if="affiliate.status === 'none'">
+                        <button @click="applyAffiliate" class="bg-blue-500 hover:bg-blue-700 text-white py-2 px-4 rounded" data-testid="affiliate-apply">Quero ser afiliado</button>
+                    </div>
+                    <p v-else-if="affiliate.status === 'pending'" class="p-3 rounded bg-amber-50 border border-amber-300" data-testid="affiliate-pending">Sua solicitação está em análise.</p>
+                    <p v-else-if="affiliate.status === 'rejected'" class="p-3 rounded bg-red-50 border border-red-300">Sua solicitação não foi aprovada.</p>
+                    <template v-else>
+                        <div class="border rounded p-3 mb-4 flex gap-2 items-center">
+                            <input :value="affiliate.link" readonly class="flex-1 border rounded px-2 py-1 text-sm" aria-label="Seu link de afiliado" data-testid="affiliate-link">
+                        </div>
+                        <p class="mb-3">Indicados: <strong>{{ affiliate.referrals }}</strong> · Conversões: <strong>{{ affiliate.conversions }}</strong></p>
+                        <h3 class="font-semibold mb-2">Extrato mensal</h3>
+                        <p v-if="!affiliate.statement || affiliate.statement.length === 0" class="text-sm text-gray-500">Ainda sem comissões.</p>
+                        <table v-else class="w-full text-sm">
+                            <tr v-for="m in affiliate.statement" :key="m.month" class="border-t">
+                                <td class="py-1">{{ m.month }}</td><td>{{ money(m.amount_cents, 'BRL') }}</td>
+                                <td>{{ m.state === 'paid' ? 'Pago' : m.state === 'closed' ? 'Fechado, a pagar' : 'Em aberto' }}</td>
+                                <td class="text-gray-500">{{ m.reference }}</td>
+                            </tr>
+                        </table>
+                    </template>
+                </template>
+            </section>
+
+            <!-- Gestão de afiliados (openspec: add-affiliate-program, 3.2) -->
+            <section v-else-if="view === 'admin-affiliates'" data-testid="admin-affiliates-screen">
+                <h2 class="text-2xl font-bold mb-4">Gestão de afiliados</h2>
+                <table class="w-full text-sm border mb-4">
+                    <thead class="bg-gray-100 text-left"><tr><th class="p-2">Usuário</th><th>Estado</th><th>Indicados</th><th>Saldo</th><th></th></tr></thead>
+                    <tbody>
+                        <tr v-for="a in adminAff.affiliates" :key="a.user" class="border-t" :data-affiliate="a.user">
+                            <td class="p-2">{{ a.username }}<div class="text-xs text-gray-500">{{ a.email }}</div></td>
+                            <td>{{ a.status === 'pending' ? 'Pendente' : a.status === 'approved' ? 'Aprovado' : 'Recusado' }}</td>
+                            <td>{{ a.referrals }}</td><td>{{ money(a.balance_cents, 'BRL') }}</td>
+                            <td class="space-x-2">
+                                <button v-if="a.status !== 'approved'" @click="decideAffiliate(a.user, 'approve')" class="text-green-700 hover:underline" data-action="approve">Aprovar</button>
+                                <button v-if="a.status !== 'rejected'" @click="decideAffiliate(a.user, 'reject')" class="text-red-700 hover:underline" data-action="reject">Recusar</button>
+                            </td>
+                        </tr>
+                        <tr v-if="adminAff.affiliates.length === 0"><td colspan="5" class="p-3 text-gray-500">Nenhum afiliado ainda.</td></tr>
+                    </tbody>
+                </table>
+                <div class="border rounded p-3 mb-4">
+                    <h3 class="font-semibold mb-2">Fechamento mensal</h3>
+                    <form @submit.prevent="closeAffiliateMonth" class="flex gap-2 items-center">
+                        <input v-model="adminAff.month" placeholder="AAAA-MM" class="border rounded px-2 py-1" aria-label="Mês" pattern="\d{4}-\d{2}">
+                        <button class="bg-blue-500 hover:bg-blue-700 text-white py-1 px-3 rounded">Fechar mês</button>
+                    </form>
+                </div>
+                <h3 class="font-semibold mb-2">Pagamentos</h3>
+                <table class="w-full text-sm border">
+                    <tr v-for="p in adminAff.payouts" :key="p.id" class="border-t" :data-payout="p.id">
+                        <td class="p-2">{{ p.username }}</td><td>{{ p.month }}</td><td>{{ money(p.amount_cents, 'BRL') }}</td>
+                        <td>
+                            <span v-if="p.paid_at">Pago ({{ p.reference }})</span>
+                            <button v-else @click="payAffiliate(p.id)" class="text-blue-600 hover:underline" data-action="pay">Marcar como pago</button>
+                        </td>
+                    </tr>
+                    <tr v-if="adminAff.payouts.length === 0"><td class="p-3 text-gray-500">Nenhum fechamento ainda.</td></tr>
+                </table>
             </section>
 
             <!-- LGPD / Privacy -->
@@ -475,6 +711,34 @@ const app = createApp({
         const importError = ref('')
 
         const loginForm = reactive({ login: '', password: '' })
+        // Referral link (openspec: add-referral-program): ?ref=CODE is kept for 30 days and sent with the sign-up.
+        const REF_KEY = 'ref'
+        const captureRef = () => {
+            try {
+                const code = new URLSearchParams(window.location.search).get('ref')
+                if (code && /^[a-z0-9]{4,32}$/i.test(code)) localStorage.setItem(REF_KEY, JSON.stringify({ code, until: Date.now() + 30 * 86400000 }))
+            } catch (e) {}
+        }
+        const storedRef = () => {
+            try {
+                const item = JSON.parse(localStorage.getItem(REF_KEY) || 'null')
+                return item && item.until > Date.now() ? item.code : ''
+            } catch (e) { return '' }
+        }
+        const storedAff = () => {
+            try {
+                const item = JSON.parse(localStorage.getItem('aff') || 'null')
+                return item && item.until > Date.now() ? item.code : ''
+            } catch (e) { return '' }
+        }
+        const captureAff = () => {
+            try {
+                const code = new URLSearchParams(window.location.search).get('aff')
+                if (code && /^[a-z0-9]{4,32}$/i.test(code)) localStorage.setItem('aff', JSON.stringify({ code, until: Date.now() + 30 * 86400000 }))
+            } catch (e) {}
+        }
+        captureRef()
+        captureAff()
         const registerForm = reactive({ username: '', email: '', password: '', consent: false })
         const recoveryForm = reactive({ login: '' })
         const resetForm = reactive({ token: '', password: '' })
@@ -539,7 +803,7 @@ const app = createApp({
         const register = async () => {
             const result = await api('/api/register', {
                 method: 'POST',
-                body: JSON.stringify(registerForm)
+                body: JSON.stringify(Object.assign({}, registerForm, { ref: storedRef(), aff: storedAff() }))
             })
             if (result.ok) {
                 setToken(result.data.token, result.data.user)
@@ -918,6 +1182,41 @@ const app = createApp({
             window.location.hash = '#/site/' + site.domain
             view.value = 'site'
             await loadDomains()
+            const g = await api('/api/sites/' + domain + '/gallery')
+            galleryOptin.value = g.ok && g.data.optin === true
+            const rep = await api('/api/sites/' + domain + '/report')
+            reportEnabled.value = !(rep.ok && rep.data.enabled === false)
+            shareMessage.value = 'Conheça o meu site:'
+            shareIncludeRef.value = false
+            const sh = await api('/api/sites/' + domain + '/share')
+            shareOnSite.value = sh.ok && sh.data.whatsapp === true
+            await loadReferrals()
+        }
+        // ---- WhatsApp share (openspec: add-whatsapp-share) ----
+        const shareMessage = ref('Conheça o meu site:')
+        const shareIncludeRef = ref(false)
+        const shareOnSite = ref(false)
+        const whatsappLink = computed(() => {
+            const parts = [shareMessage.value.trim().slice(0, 300), 'https://' + (currentSite.value.domain || '')]
+            if (shareIncludeRef.value && referrals.enabled && referrals.link) parts.push(referrals.link)
+            return 'https://wa.me/?text=' + encodeURIComponent(parts.filter(Boolean).join(' '))
+        })
+        const setShareOnSite = async (value) => {
+            const result = await api('/api/sites/' + currentSite.value.domain + '/share', { method: 'POST', body: JSON.stringify({ whatsapp: value }) })
+            if (result.ok) { shareOnSite.value = value; notify(value ? 'Botão de compartilhar ativado no site.' : 'Botão de compartilhar removido do site.'); frameKey.value++ }
+            else { shareOnSite.value = !value; handleFailure(result) }
+        }
+        const reportEnabled = ref(true)
+        const setReport = async (value) => {
+            const result = await api('/api/sites/' + currentSite.value.domain + '/report', { method: 'POST', body: JSON.stringify({ enabled: value }) })
+            if (result.ok) { reportEnabled.value = value; notify(value ? 'Relatório mensal ativado.' : 'Relatório mensal desativado.') }
+            else { reportEnabled.value = !value; handleFailure(result) }
+        }
+        const galleryOptin = ref(false)
+        const setGallery = async (value) => {
+            const result = await api('/api/sites/' + currentSite.value.domain + '/gallery', { method: 'POST', body: JSON.stringify({ optin: value }) })
+            if (result.ok) { galleryOptin.value = value; notify(value ? 'Site incluído na galeria.' : 'Site removido da galeria.') }
+            else { galleryOptin.value = !value; handleFailure(result) }
         }
 
         const openSiteByDomain = async (domain) => {
@@ -976,6 +1275,106 @@ const app = createApp({
             } else handleFailure(result)
         }
 
+        // ---- Subscription (openspec: add-stripe-subscriptions) ----
+        const billing = reactive({ plan: '', plan_name: '', status: 'none', provider: '', period_end: null, grace_until: '', cancel_at_period_end: false,
+            stripe_enabled: false, has_payment_method: false, usage: null, invoices: [], plans: [] })
+        const adminSubs = reactive({ rows: [], total: 0, page: 1, per_page: 25, q: '', status: '', detail: null })
+        const STATUS_TEXT = { trialing: 'em teste', active: 'ativa', past_due: 'em atraso', suspended: 'suspensa', canceled: 'cancelada', none: 'sem assinatura', legacy: 'ativa' }
+        const billingStatusText = (s) => STATUS_TEXT[s] || s || '—'
+        const money = (cents, currency) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: currency || 'BRL' }).format((cents || 0) / 100)
+        const loadBilling = async () => {
+            const result = await api('/api/billing/subscription')
+            if (result.ok) Object.assign(billing, result.data)
+            else handleFailure(result)
+        }
+        const goTo = (url) => { window.location.href = url }
+        const choosePlan = async (code) => {
+            const changing = billing.provider === 'stripe'
+            if (changing && !window.confirm('Mudar para este plano? O valor será ajustado proporcionalmente.')) return
+            const result = await api(changing ? '/api/billing/subscription/change' : '/api/billing/checkout', { method: 'POST', body: JSON.stringify({ plan: code }) })
+            if (!result.ok) { handleFailure(result); return }
+            if (changing) { notify('Plano alterado.'); await loadBilling() } else goTo(result.data.url)
+        }
+        const openPortal = async () => {
+            const result = await api('/api/billing/portal', { method: 'POST', body: '{}' })
+            if (result.ok) goTo(result.data.url); else handleFailure(result)
+        }
+        const cancelSubscription = async () => {
+            if (!window.confirm('Cancelar ao fim do período pago? Você mantém o acesso até lá.')) return
+            const result = await api('/api/billing/subscription/cancel', { method: 'POST', body: '{}' })
+            if (result.ok) { notify('Cancelamento agendado.'); await loadBilling() } else handleFailure(result)
+        }
+        const resumeSubscription = async () => {
+            const result = await api('/api/billing/subscription/resume', { method: 'POST', body: '{}' })
+            if (result.ok) { notify('Assinatura reativada.'); await loadBilling() } else handleFailure(result)
+        }
+        const loadAdminSubscriptions = async (page) => {
+            adminSubs.page = page || 1
+            const params = new URLSearchParams({ q: adminSubs.q, status: adminSubs.status, page: String(adminSubs.page) })
+            const result = await api('/api/admin/subscriptions?' + params.toString())
+            if (result.ok) { adminSubs.rows = result.data.subscriptions; adminSubs.total = result.data.total; adminSubs.per_page = result.data.per_page }
+            else handleFailure(result)
+        }
+        const openAdminSubscription = async (account) => {
+            const result = await api('/api/admin/subscriptions/' + account)
+            if (result.ok) adminSubs.detail = result.data; else handleFailure(result)
+        }
+        const adminSyncSubscription = async () => {
+            const result = await api('/api/admin/subscriptions/' + adminSubs.detail.account + '/sync', { method: 'POST', body: '{}' })
+            if (result.ok) { notify('Sincronizado com a Stripe.'); await openAdminSubscription(adminSubs.detail.account); await loadAdminSubscriptions(adminSubs.page) }
+            else handleFailure(result)
+        }
+        const adminCancelSubscription = async () => {
+            if (!window.confirm('Cancelar a assinatura deste usuário agora?')) return
+            const result = await api('/api/admin/subscriptions/' + adminSubs.detail.account + '/cancel', { method: 'POST', body: '{}' })
+            if (result.ok) { notify('Assinatura cancelada.'); await openAdminSubscription(adminSubs.detail.account); await loadAdminSubscriptions(adminSubs.page) }
+            else handleFailure(result)
+        }
+
+        // ---- Referrals (openspec: add-referral-program) ----
+        const referrals = reactive({ enabled: false, code: '', link: '', invitations: [], balance_cents: 0, reward_cents: 0, monthly_cap: 0 })
+        const REF_STATUS = { pending: 'aguardando o primeiro pagamento', rewarded: 'recompensa liberada', review: 'em revisão', capped: 'limite mensal atingido' }
+        const referralStatusText = (s) => REF_STATUS[s] || s
+        const loadReferrals = async () => {
+            const result = await api('/api/referrals')
+            if (result.ok) Object.assign(referrals, { invitations: [] }, result.data)
+            else handleFailure(result)
+        }
+        const copyReferralLink = async () => {
+            try { await navigator.clipboard.writeText(referrals.link); notify('Link copiado.') } catch (e) { notify('Copie o link manualmente.', 'error') }
+        }
+
+        // ---- Affiliates (openspec: add-affiliate-program) ----
+        const affiliate = reactive({ enabled: false, status: 'none', percent: 0, months: 0, link: '', referrals: 0, conversions: 0, statement: [] })
+        const adminAff = reactive({ affiliates: [], payouts: [], month: '' })
+        const loadAffiliate = async () => {
+            const result = await api('/api/affiliate')
+            if (result.ok) Object.assign(affiliate, { statement: [], link: '' }, result.data); else handleFailure(result)
+        }
+        const applyAffiliate = async () => {
+            const result = await api('/api/affiliate/apply', { method: 'POST', body: '{}' })
+            if (result.ok) { Object.assign(affiliate, result.data); notify('Solicitação enviada.') } else handleFailure(result)
+        }
+        const loadAdminAffiliates = async () => {
+            const result = await api('/api/admin/affiliates')
+            if (result.ok) { adminAff.affiliates = result.data.affiliates; adminAff.payouts = result.data.payouts } else handleFailure(result)
+        }
+        const decideAffiliate = async (id, action) => {
+            if (action === 'reject' && !window.confirm('Recusar este afiliado? O link deixa de funcionar.')) return
+            const result = await api('/api/admin/affiliates/' + id + '/' + action, { method: 'POST', body: '{}' })
+            if (result.ok) { notify(action === 'approve' ? 'Afiliado aprovado.' : 'Afiliado recusado.'); await loadAdminAffiliates() } else handleFailure(result)
+        }
+        const closeAffiliateMonth = async () => {
+            const result = await api('/api/admin/affiliates/close', { method: 'POST', body: JSON.stringify({ month: adminAff.month }) })
+            if (result.ok) { notify('Mês fechado: ' + result.data.closed + ' pagamento(s).'); await loadAdminAffiliates() } else handleFailure(result)
+        }
+        const payAffiliate = async (id) => {
+            const reference = window.prompt('Referência do pagamento (ex.: comprovante do Pix):')
+            if (!reference) return
+            const result = await api('/api/admin/affiliates/payouts/' + id + '/paid', { method: 'POST', body: JSON.stringify({ reference }) })
+            if (result.ok) { notify('Pagamento registrado.'); await loadAdminAffiliates() } else handleFailure(result)
+        }
+
         const route = async () => {
             if (view.value === 'editor' && editor.value && editorDirty.value && editor.value.domain !== (window.location.hash.split('/')[2] || '')) {
                 if (!window.confirm('Há alterações não salvas neste conteúdo. Sair mesmo assim?')) {
@@ -999,6 +1398,11 @@ const app = createApp({
             else if (head === 'sites') { view.value = 'sites'; await loadSites() }
             else if (head === 'editor') { view.value = 'editor'; await loadEditor(param) }
             else if (head === 'site') { await loadSites(); await openSiteByDomain(param) }
+            else if (head === 'subscription') { view.value = 'subscription'; await loadBilling() }
+            else if (head === 'admin-subscriptions') { if (user.value.is_admin) { view.value = 'admin-subscriptions'; adminSubs.detail = null; await loadAdminSubscriptions(1) } else view.value = 'dashboard' }
+            else if (head === 'referrals') { view.value = 'referrals'; await loadReferrals() }
+            else if (head === 'affiliate') { view.value = 'affiliate'; await loadAffiliate() }
+            else if (head === 'admin-affiliates') { if (user.value.is_admin) { view.value = 'admin-affiliates'; await loadAdminAffiliates() } else view.value = 'dashboard' }
             else if (head === 'lgpd') { view.value = 'lgpd'; await loadConsents() }
             else view.value = 'dashboard'
             loading.value = false
@@ -1024,6 +1428,13 @@ const app = createApp({
             loadSites, loadDomains, addDomain, removeDomain, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount,
             editor, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
+            affiliate, adminAff, applyAffiliate, decideAffiliate, closeAffiliateMonth, payAffiliate,
+            shareMessage, shareIncludeRef, shareOnSite, whatsappLink, setShareOnSite,
+            reportEnabled, setReport,
+            galleryOptin, setGallery,
+            referrals, referralStatusText, copyReferralLink,
+            billing, adminSubs, billingStatusText, money, choosePlan, openPortal, cancelSubscription, resumeSubscription,
+            loadAdminSubscriptions, openAdminSubscription, adminSyncSubscription, adminCancelSubscription,
             importForm, importPreview, importBusy, importError, previewImport, remapImport, confirmImport, cancelImport,
         }
     }

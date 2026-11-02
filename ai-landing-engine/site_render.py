@@ -14,6 +14,8 @@ from __future__ import annotations
 import site_compression
 import lead_form
 import seo
+import badge
+import share
 import html
 import importlib.util
 import json
@@ -248,6 +250,9 @@ def render_site(name: str, domain: str, data: dict) -> dict[str, str]:
              for rel, content in pages.items()}
     # Lead form when the owner enabled it (add-growth-features, group 1), then SEO artifacts.
     pages = lead_form.inject(domain, data, pages)
+    # Platform badge for plans without removal (add-powered-by-badge), before SEO so its link is in the sitemap pass.
+    pages = share.apply(domain, data, pages)
+    pages = badge.apply(domain, data, pages)
     # SEO artifacts (canonical, metadata, sitemap, robots) are part of every render (add-growth-features, 3.1-3.4).
     return seo.apply(domain, data, pages)
 
@@ -397,10 +402,33 @@ def set_seo(site_dir: str, settings: dict) -> dict:
     return result
 
 
+def set_badge(site_dir: str, settings: dict) -> dict:
+    """Stores whether the site shows the platform badge (decided by the edge from the owner's plan) and publishes."""
+    data = read_site_data(site_dir)
+    cleaned = badge.normalize(settings)
+    previous = (data.get("site", {}) or {}).get("badge") or {}
+    data.setdefault("site", {})["badge"] = cleaned
+    if previous == cleaned:
+        return {"status": "unchanged", "badge": cleaned}
+    result = publish_rerender(site_dir, data)
+    result["badge"] = cleaned
+    return result
+
+
+def set_share(site_dir: str, settings: dict) -> dict:
+    """Saves the owner's share settings in the site data and publishes the site again."""
+    data = read_site_data(site_dir)
+    cleaned = share.normalize(settings)
+    data.setdefault("site", {})["share"] = cleaned
+    result = publish_rerender(site_dir, data)
+    result["share"] = cleaned
+    return result
+
+
 def read_settings(site_dir: str) -> dict:
     """The owner's current form and SEO settings as stored in the site data."""
     site = read_site_data(site_dir).get("site", {}) or {}
-    return {"form": site.get("form") or {}, "seo": site.get("seo") or {}}
+    return {"form": site.get("form") or {}, "seo": site.get("seo") or {}, "share": site.get("share") or {}}
 
 
 def _cli(argv: list[str] | None = None) -> int:
@@ -429,6 +457,14 @@ def _cli(argv: list[str] | None = None) -> int:
     p_form = sub.add_parser("form-set", help="save lead-form settings (JSON on stdin) and re-render")
     p_form.add_argument("--site-dir", required=True)
     p_form.set_defaults(func=lambda a: _cmd_form_set(a))
+
+    p_badge = sub.add_parser("badge-set", help="set the platform badge (JSON on stdin) and re-render")
+    p_badge.add_argument("--site-dir", required=True)
+    p_badge.set_defaults(func=lambda a: _cmd_badge_set(a))
+
+    p_share = sub.add_parser("share-set", help="save share settings (JSON on stdin) and re-render")
+    p_share.add_argument("--site-dir", required=True)
+    p_share.set_defaults(func=lambda a: _cmd_share_set(a))
 
     p_seo = sub.add_parser("seo-set", help="save SEO settings (JSON on stdin) and re-render")
     p_seo.add_argument("--site-dir", required=True)
@@ -495,6 +531,30 @@ def _cmd_seo_set(args) -> int:
 
     try:
         result = set_seo(args.site_dir, json.load(sys.stdin))
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 3
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_badge_set(args) -> int:
+    import json
+
+    try:
+        result = set_badge(args.site_dir, json.load(sys.stdin))
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 3
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_share_set(args) -> int:
+    import json
+
+    try:
+        result = set_share(args.site_dir, json.load(sys.stdin))
     except ValueError as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         return 3

@@ -29,6 +29,9 @@
 #include "jobs.h"
 #include "abuse.h"
 #include "billing.h"
+#include "stripe.h"
+#include "growth.h"
+#include "reports.h"
 #include "models.h"
 #include "core/host_routing.h"
 
@@ -252,6 +255,13 @@ void handle_register(Storage& db, int sock, const json& payload,
     User user{-1, username, hash_password(password, salt), salt, role_id, email, api::now_string()};
     int user_id = db.insert(user);
     assign_legacy_subscription(user_id);
+    {
+        jobs::Db growth_db;
+        if (growth_db) {
+            growth::attribute_signup(growth_db.db, user_id, email, payload.value("ref", ""));
+            growth::attribute_affiliate(growth_db.db, user_id, email, payload.value("aff", ""));
+        }
+    }
 
     // LGPD: record the consent given at registration.
     db.insert(Consent{-1, user_id, "terms_privacy", api::now_string(), client_ip, user_agent});
@@ -597,6 +607,7 @@ void handle_create_site(Storage& db, int sock, const User& user, const json& pay
 
     UserSite site{-1, user.id, name, domain, tpl, api::now_string(), 1};
     int site_id = db.insert(site);
+    { jobs::Db badge_db; if (badge_db) growth::queue_badge_refresh(badge_db.db, user.id); }
     site.id = site_id;
 
     api::send_json(sock, "201 Created", json{{"site", site_json(site)}});
@@ -3307,7 +3318,15 @@ inline void run_site_refresh_once(sqlite3* db) {
     for (const auto& item : items) {
         bool ok = false;
         std::string dir = engine + "/output/" + item.site;
-        if (api::valid_domain(item.site) && api::valid_domain(item.custom) && std::filesystem::is_directory(dir)) {
+        if (item.action == "badge") {
+            // Platform badge (openspec: add-powered-by-badge): the owner's plan decides, the engine obeys.
+            if (api::valid_domain(item.site) && std::filesystem::is_directory(dir)) {
+                int rc = -1;
+                api::run_process({"python3", engine + "/site_render.py", "badge-set", "--site-dir", dir}, 60, rc,
+                                 256 * 1024, growth::badge_payload(db, item.site).dump());
+                ok = rc == 0;
+            }
+        } else if (api::valid_domain(item.site) && api::valid_domain(item.custom) && std::filesystem::is_directory(dir)) {
             int rc = -1;
             std::string out = api::run_process({"python3", engine + "/site_render.py", "settings-get", "--site-dir", dir}, 30, rc);
             json settings;
@@ -3595,7 +3614,7 @@ inline const std::vector<std::string>& known_limits() {
 }
 
 inline const std::vector<std::string>& known_features() {
-    static const std::vector<std::string> keys = {"custom_domains", "form_leads", "ai_customizations"};
+    static const std::vector<std::string> keys = {"custom_domains", "form_leads", "ai_customizations", "remove_badge"};
     return keys;
 }
 
@@ -3724,6 +3743,13 @@ void handle_subscribe(Storage& db, int sock, const User& user, const std::string
     bool trial = payload.is_object() && payload.value("trial", false);
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    {
+        std::string live_provider;
+        if (stripe::local_subscription(queue.db, account, &live_provider) && !live_provider.empty()) {
+            api::send_json(sock, "409 Conflict", json{{"error", "this account has a Stripe subscription; change it through Stripe"}, {"code", "stripe_managed"}});
+            return;
+        }
+    }
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(queue.db,
         "SELECT v.id, v.period_days FROM plans p JOIN plan_versions v ON v.plan_id = p.id"
@@ -3760,6 +3786,7 @@ void handle_subscribe(Storage& db, int sock, const User& user, const std::string
     sqlite3_step(st);
     sqlite3_finalize(st);
     write_entitlements_snapshot(queue.db, account);
+    growth::queue_badge_refresh(queue.db, account);
     abuse::append_audit(queue.db, user.id, "subscription_start", "account-" + std::to_string(account), plan + " " + status);
     jobs::exec(queue.db, "COMMIT");
     api::ok_json(sock, json{{"account", account}, {"plan", plan}, {"status", status}});
@@ -3815,11 +3842,607 @@ void handle_billing_usage(Storage& db, int sock, const User& user) {
     api::ok_json(sock, billing::usage_report(queue.db, user.id, owned_sites(db, user), owned_domains(db, user)));
 }
 
+// ---- Stripe subscriptions (openspec: add-stripe-subscriptions) ----
+inline std::string panel_url() { return stripe::env_or("PANEL_URL", "https://usuario.ideiasemacao.com.br/admin/"); }
+
+inline std::string stripe_customer_of(sqlite3* db, long long account) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT provider_customer_id FROM subscriptions WHERE account_id = ? AND provider_customer_id <> ''"
+                           " ORDER BY id DESC LIMIT 1", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account);
+    std::string c = sqlite3_step(st) == SQLITE_ROW ? stripe::text(st, 0) : "";
+    sqlite3_finalize(st);
+    return c;
+}
+
+// Refuses with 503 when the integration is off, so plans and limits stay exactly as they are.
+inline bool stripe_available(int sock) {
+    if (!stripe::enabled()) { api::send_json(sock, "503 Service Unavailable", json{{"error", "payments are not enabled"}, {"code", "payments_disabled"}}); return false; }
+    return true;
+}
+
+// POST /api/stripe webhook: /api/webhooks/stripe. Verified, recorded, applied once.
+inline void handle_stripe_webhook(int sock, const std::string& body, const std::string& signature) {
+    std::string secret = stripe::env_or("STRIPE_WEBHOOK_SECRET");
+    if (!stripe::enabled() || !stripe::verify_signature(body, signature, secret, api::now_epoch())) {
+        api::error(sock, 400, "invalid signature");
+        return;
+    }
+    json event = json::parse(body, nullptr, false);
+    if (event.is_discarded() || !event.is_object() || event.value("id", "").empty()) { api::error(sock, 400, "invalid event"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    std::string id = event.value("id", "");
+    int seen = stripe::record_event(queue.db, id, event.value("type", ""), body);
+    if (seen == 1) { api::ok_json(sock, json{{"received", true}, {"duplicate", true}}); return; }
+    if (!stripe::process_event(queue.db, event)) { api::error(sock, 503, "could not apply the event yet"); return; }
+    stripe::mark_applied(queue.db, id);
+    api::ok_json(sock, json{{"received", true}});
+}
+
+// POST /api/billing/checkout — {"plan": "pro"}.
+template <class Storage>
+void handle_billing_checkout(Storage& db, int sock, const User& user, const json& payload) {
+    if (!stripe_available(sock)) return;
+    std::string plan = payload.is_object() ? payload.value("plan", "") : "";
+    std::string price = plan == "legacy" ? "" : stripe::price_for_plan(plan);
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT 1 FROM plans WHERE code = ?", -1, &st, nullptr);
+    stripe::bind_text(st, 1, plan);
+    bool exists = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    if (!exists) { api::error(sock, 404, "plan not found"); return; }
+    if (price.empty()) { api::send_json(sock, "400 Bad Request", json{{"error", "this plan cannot be purchased online"}, {"code", "plan_not_purchasable"}}); return; }
+    std::string provider;
+    long long current = stripe::local_subscription(queue.db, user.id, &provider);
+    if (current && !provider.empty()) { api::send_json(sock, "409 Conflict", json{{"error", "you already have a subscription; change the plan instead"}, {"code", "already_subscribed"}}); return; }
+    std::string error;
+    std::string coupon = growth::referrals_enabled() && growth::has_pending_referral(queue.db, user.id) ? stripe::env_or("STRIPE_REFERRAL_COUPON") : "";
+    json out = stripe::call("checkout", json{{"price", price}, {"account_id", user.id}, {"email", user.email}, {"coupon", coupon},
+                                             {"customer", stripe_customer_of(queue.db, user.id)},
+                                             {"success_url", panel_url() + "?billing=success"}, {"cancel_url", panel_url() + "?billing=cancel"}}, error);
+    if (out.empty() || out.value("url", "").empty()) { api::error(sock, 502, error.empty() ? "could not start the checkout" : error); return; }
+    api::ok_json(sock, json{{"url", out["url"]}});
+}
+
+// POST /api/billing/portal — the hosted portal for the card and invoices.
+template <class Storage>
+void handle_billing_portal(Storage& db, int sock, const User& user) {
+    if (!stripe_available(sock)) return;
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    std::string customer = stripe_customer_of(queue.db, user.id), error;
+    if (customer.empty()) { api::error(sock, 409, "no payment method on file yet"); return; }
+    json out = stripe::call("portal", json{{"customer", customer}, {"return_url", panel_url()}}, error);
+    if (out.empty() || out.value("url", "").empty()) { api::error(sock, 502, error.empty() ? "could not open the portal" : error); return; }
+    api::ok_json(sock, json{{"url", out["url"]}});
+}
+
+inline json subscription_json(sqlite3* db, long long account) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db,
+        "SELECT p.code, p.name, s.status, s.period_end, s.grace_until, s.provider, s.cancel_at_period_end, v.price_cents, v.currency"
+        " FROM subscriptions s JOIN plan_versions v ON v.id = s.plan_version_id JOIN plans p ON p.id = v.plan_id"
+        " WHERE s.account_id = ? AND s.status <> 'canceled' ORDER BY s.id DESC LIMIT 1", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account);
+    json out = {{"plan", nullptr}, {"status", "none"}};
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        std::string end = stripe::text(st, 3);
+        out = {{"plan", stripe::text(st, 0)}, {"plan_name", stripe::text(st, 1)}, {"status", stripe::text(st, 2)},
+               {"period_end", end.rfind("9999", 0) == 0 ? json(nullptr) : json(end)}, {"grace_until", stripe::text(st, 4)},
+               {"provider", stripe::text(st, 5)}, {"cancel_at_period_end", sqlite3_column_int(st, 6) != 0},
+               {"price_cents", sqlite3_column_int64(st, 7)}, {"currency", stripe::text(st, 8)}};
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+inline json invoices_json(sqlite3* db, long long account) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT amount_cents, currency, status, period_start, period_end, issued_at, receipt_url FROM invoices"
+                           " WHERE account_id = ? ORDER BY id DESC LIMIT 50", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account);
+    json list = json::array();
+    while (sqlite3_step(st) == SQLITE_ROW)
+        list.push_back({{"amount_cents", sqlite3_column_int64(st, 0)}, {"currency", stripe::text(st, 1)}, {"status", stripe::text(st, 2)},
+                        {"period_start", stripe::text(st, 3)}, {"period_end", stripe::text(st, 4)}, {"issued_at", stripe::text(st, 5)},
+                        {"receipt_url", stripe::text(st, 6)}});
+    sqlite3_finalize(st);
+    return list;
+}
+
+// GET /api/billing/subscription — the caller's own plan, usage, invoices and the plans they could pick.
+template <class Storage>
+void handle_billing_subscription(Storage& db, int sock, const User& user) {
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    json out = subscription_json(queue.db, user.id);
+    out["stripe_enabled"] = stripe::enabled();
+    out["has_payment_method"] = !stripe_customer_of(queue.db, user.id).empty();
+    out["usage"] = billing::usage_report(queue.db, user.id, owned_sites(db, user), owned_domains(db, user));
+    out["invoices"] = invoices_json(queue.db, user.id);
+    json plans = json::array();
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT p.code, p.name, v.price_cents, v.currency, v.limits_json, v.features_json FROM plans p JOIN plan_versions v ON v.plan_id = p.id"
+        " WHERE p.code <> 'legacy' AND v.version = (SELECT MAX(version) FROM plan_versions WHERE plan_id = p.id) ORDER BY v.price_cents", -1, &st, nullptr);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        std::string code = stripe::text(st, 0);
+        plans.push_back({{"code", code}, {"name", stripe::text(st, 1)}, {"price_cents", sqlite3_column_int64(st, 2)},
+                         {"currency", stripe::text(st, 3)}, {"limits", json::parse(stripe::text(st, 4), nullptr, false)},
+                         {"features", json::parse(stripe::text(st, 5), nullptr, false)},
+                         {"purchasable", stripe::enabled() && !stripe::price_for_plan(code).empty()}});
+    }
+    sqlite3_finalize(st);
+    out["plans"] = plans;
+    api::ok_json(sock, out);
+}
+
+template <class Storage>
+void handle_billing_invoices(Storage& db, int sock, const User& user) {
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    api::ok_json(sock, json{{"invoices", invoices_json(queue.db, user.id)}});
+}
+
+// POST /api/billing/subscription/{change|cancel|resume}
+template <class Storage>
+void handle_billing_change(Storage& db, int sock, const User& user, const std::string& action, const json& payload) {
+    if (!stripe_available(sock)) return;
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    std::string stripe_id;
+    long long current = stripe::local_subscription(queue.db, user.id, &stripe_id);
+    if (!current || stripe_id.empty()) { api::send_json(sock, "409 Conflict", json{{"error", "no Stripe subscription to change"}, {"code", "no_subscription"}}); return; }
+    json request = {{"id", stripe_id}};
+    if (action == "change") {
+        std::string plan = payload.is_object() ? payload.value("plan", "") : "";
+        std::string price = plan == "legacy" ? "" : stripe::price_for_plan(plan);
+        if (price.empty()) { api::send_json(sock, "400 Bad Request", json{{"error", "this plan cannot be purchased online"}, {"code", "plan_not_purchasable"}}); return; }
+        request["price"] = price;
+    } else if (action == "cancel") request["cancel_at_period_end"] = true;
+    else if (action == "resume") request["cancel_at_period_end"] = false;
+    else { api::error(sock, 404, "not found"); return; }
+    std::string error;
+    json remote = stripe::call("update-subscription", request, error);
+    if (remote.empty()) { api::error(sock, 502, error.empty() ? "could not update the subscription" : error); return; }
+    stripe::sync_subscription(queue.db, user.id, remote);
+    abuse::append_audit(queue.db, user.id, "billing_" + action, "account-" + std::to_string(user.id), "");
+    api::ok_json(sock, subscription_json(queue.db, user.id));
+}
+
+// GET /api/admin/subscriptions?q=&status=&page=
+template <class Storage>
+void handle_admin_subscriptions(Storage& db, int sock, const User& user) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    std::string q = api::query_param("q"), status = api::query_param("status");
+    int page = 1;
+    try { page = std::max(1, std::stoi(api::query_param("page"))); } catch (...) {}
+    std::string like = "%" + q + "%";
+    const char* from =
+        " FROM users u LEFT JOIN subscriptions s ON s.id = (SELECT MAX(id) FROM subscriptions WHERE account_id = u.id AND status <> 'canceled')"
+        " LEFT JOIN plan_versions v ON v.id = s.plan_version_id LEFT JOIN plans p ON p.id = v.plan_id"
+        " WHERE (? = '' OR u.username LIKE ? OR COALESCE(u.email, '') LIKE ?) AND (? = '' OR COALESCE(s.status, 'none') = ?)";
+    auto bind_filters = [&](sqlite3_stmt* st) {
+        stripe::bind_text(st, 1, q); stripe::bind_text(st, 2, like); stripe::bind_text(st, 3, like);
+        stripe::bind_text(st, 4, status); stripe::bind_text(st, 5, status);
+    };
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, (std::string("SELECT COUNT(*)") + from).c_str(), -1, &st, nullptr);
+    bind_filters(st);
+    long long total = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    const int per_page = 25;
+    std::string sql = std::string("SELECT u.id, u.username, COALESCE(u.email, ''), COALESCE(p.code, ''), COALESCE(s.status, 'none'),"
+        " COALESCE(s.period_end, ''), COALESCE(s.provider, ''), COALESCE(s.cancel_at_period_end, 0), COALESCE(s.grace_until, ''),"
+        " COALESCE((SELECT status FROM invoices WHERE account_id = u.id ORDER BY id DESC LIMIT 1), '')") + from +
+        " ORDER BY u.id LIMIT 25 OFFSET ?";
+    sqlite3_prepare_v2(queue.db, sql.c_str(), -1, &st, nullptr);
+    bind_filters(st);
+    sqlite3_bind_int(st, 6, (page - 1) * per_page);
+    json rows = json::array();
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        std::string end = stripe::text(st, 5);
+        rows.push_back({{"account", sqlite3_column_int64(st, 0)}, {"username", stripe::text(st, 1)}, {"email", stripe::text(st, 2)},
+                        {"plan", stripe::text(st, 3)}, {"status", stripe::text(st, 4)},
+                        {"period_end", end.rfind("9999", 0) == 0 ? json("") : json(end)}, {"provider", stripe::text(st, 6)},
+                        {"cancel_at_period_end", sqlite3_column_int(st, 7) != 0}, {"grace_until", stripe::text(st, 8)},
+                        {"last_invoice", stripe::text(st, 9)}});
+    }
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"subscriptions", rows}, {"total", total}, {"page", page}, {"per_page", per_page}});
+}
+
+// GET /api/admin/subscriptions/{account}
+template <class Storage>
+void handle_admin_subscription_detail(Storage& db, int sock, const User& user, const std::string& raw_id) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    long long account = 0;
+    try { account = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "account not found"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT username, COALESCE(email, ''), COALESCE(created_at, '') FROM users WHERE id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, account);
+    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "account not found"); return; }
+    json out = {{"account", account}, {"username", stripe::text(st, 0)}, {"email", stripe::text(st, 1)}, {"created_at", stripe::text(st, 2)}};
+    sqlite3_finalize(st);
+    out["subscription"] = subscription_json(queue.db, account);
+    out["invoices"] = invoices_json(queue.db, account);
+    std::string stripe_id;
+    stripe::local_subscription(queue.db, account, &stripe_id);
+    json events = json::array();
+    if (!stripe_id.empty()) {
+        sqlite3_prepare_v2(queue.db, "SELECT event_type, received_at, applied_at FROM billing_events WHERE payload_json LIKE ?"
+                                     " ORDER BY id DESC LIMIT 20", -1, &st, nullptr);
+        stripe::bind_text(st, 1, "%\"" + stripe_id + "\"%");
+        while (sqlite3_step(st) == SQLITE_ROW)
+            events.push_back({{"type", stripe::text(st, 0)}, {"received_at", stripe::text(st, 1)}, {"applied_at", stripe::text(st, 2)}});
+        sqlite3_finalize(st);
+    }
+    out["events"] = events;
+    api::ok_json(sock, out);
+}
+
+// POST /api/admin/subscriptions/{account}/{cancel|sync}
+template <class Storage>
+void handle_admin_subscription_action(Storage& db, int sock, const User& user, const std::string& raw_id, const std::string& action) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    long long account = 0;
+    try { account = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "account not found"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+    std::string stripe_id;
+    long long current = stripe::local_subscription(queue.db, account, &stripe_id);
+    if (db.template count<User>(sqlite_orm::where(sqlite_orm::c(&User::id) == static_cast<int>(account))) == 0) { api::error(sock, 404, "account not found"); return; }
+    std::string error;
+    if (action == "sync") {
+        if (!stripe_available(sock)) return;
+        std::string status = stripe::sync_account(queue.db, account, error);
+        if (status.empty()) { api::error(sock, error.find("no Stripe") != std::string::npos ? 409 : 502, error); return; }
+        abuse::append_audit(queue.db, user.id, "admin_subscription_sync", "account-" + std::to_string(account), status);
+        api::ok_json(sock, json{{"account", account}, {"status", status}, {"subscription", subscription_json(queue.db, account)}});
+        return;
+    }
+    if (action != "cancel") { api::error(sock, 404, "not found"); return; }
+    if (!current) { api::error(sock, 409, "the account has no active subscription"); return; }
+    if (!stripe_id.empty()) {
+        if (!stripe_available(sock)) return;
+        json remote = stripe::call("cancel-subscription", json{{"id", stripe_id}}, error);
+        if (remote.empty()) { api::error(sock, 502, error.empty() ? "could not cancel at Stripe" : error); return; }
+        remote["status"] = "canceled";
+        stripe::sync_subscription(queue.db, account, remote);
+    } else {
+        sqlite3_stmt* st = nullptr;
+        sqlite3_prepare_v2(queue.db, "UPDATE subscriptions SET status = 'canceled', updated_at = ? WHERE id = ?", -1, &st, nullptr);
+        stripe::bind_text(st, 1, api::now_string()); sqlite3_bind_int64(st, 2, current);
+        sqlite3_step(st); sqlite3_finalize(st);
+        stripe::assign_fallback(queue.db, account);
+        write_entitlements_snapshot(queue.db, account);
+        growth::queue_badge_refresh(queue.db, account);
+    }
+    abuse::append_audit(queue.db, user.id, "admin_subscription_cancel", "account-" + std::to_string(account), "");
+    stripe::notify(queue.db, account, "Assinatura cancelada", "A sua assinatura foi cancelada por um administrador.");
+    api::ok_json(sock, json{{"account", account}, {"subscription", subscription_json(queue.db, account)}});
+}
+
+// GET /api/referrals — the caller's code, link, invitations (names masked) and credit balance.
+template <class Storage>
+void handle_referrals(Storage& db, int sock, const User& user) {
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "referrals are not available"); return; }
+    if (!growth::referrals_enabled()) { api::ok_json(sock, json{{"enabled", false}}); return; }
+    std::string code = growth::code_for(queue.db, user.id);
+    json invitations = json::array();
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT u.username, r.status, r.created_at FROM referrals r JOIN users u ON u.id = r.referred_id"
+                                 " WHERE r.referrer_id = ? ORDER BY r.id DESC LIMIT 100", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, user.id);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        std::string name = stripe::text(st, 0);
+        invitations.push_back({{"name", name.substr(0, 2) + "***"}, {"status", stripe::text(st, 1)}, {"created_at", stripe::text(st, 2)}});
+    }
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"enabled", true}, {"code", code}, {"link", panel_url() + "?ref=" + code},
+                            {"invitations", invitations}, {"balance_cents", growth::balance_cents(queue.db, user.id)},
+                            {"reward_cents", growth::reward_cents()}, {"monthly_cap", growth::monthly_cap()},
+                            {"rewarded_this_month", growth::rewarded_this_month(queue.db, user.id)}});
+}
+
+// GET /api/admin/referrals?status= — every referral, flagged ones included.
+template <class Storage>
+void handle_admin_referrals(Storage& db, int sock, const User& user) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "referrals are not available"); return; }
+    std::string status = api::query_param("status");
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT r.id, a.username, b.username, r.status, r.reason, r.created_at, r.rewarded_at FROM referrals r"
+                                 " JOIN users a ON a.id = r.referrer_id JOIN users b ON b.id = r.referred_id"
+                                 " WHERE (? = '' OR r.status = ?) ORDER BY r.id DESC LIMIT 200", -1, &st, nullptr);
+    stripe::bind_text(st, 1, status); stripe::bind_text(st, 2, status);
+    json rows = json::array();
+    while (sqlite3_step(st) == SQLITE_ROW)
+        rows.push_back({{"id", sqlite3_column_int64(st, 0)}, {"referrer", stripe::text(st, 1)}, {"referred", stripe::text(st, 2)},
+                        {"status", stripe::text(st, 3)}, {"reason", stripe::text(st, 4)}, {"created_at", stripe::text(st, 5)},
+                        {"rewarded_at", stripe::text(st, 6)}});
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"referrals", rows}});
+}
+
+// POST /api/admin/badge/refresh — queues the badge update for every site (after turning BADGE_ENABLED on).
+template <class Storage>
+void handle_admin_badge_refresh(Storage& db, int sock, const User& user) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "badge refresh is not available"); return; }
+    if (!growth::badge_enabled()) { api::error(sock, 409, "BADGE_ENABLED is off"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT DISTINCT user_id FROM user_sites", -1, &st, nullptr);
+    std::vector<long long> owners;
+    while (sqlite3_step(st) == SQLITE_ROW) owners.push_back(sqlite3_column_int64(st, 0));
+    sqlite3_finalize(st);
+    for (long long owner : owners) growth::queue_badge_refresh(queue.db, owner);
+    abuse::append_audit(queue.db, user.id, "badge_refresh_all", "sites", std::to_string(owners.size()) + " owners");
+    api::ok_json(sock, json{{"owners", owners.size()}});
+}
+
+// GET/POST /api/sites/{domain}/gallery — the owner's opt-in to the public gallery (off by default).
+template <class Storage>
+void handle_site_gallery(Storage& db, int sock, const User& user, const std::string& domain, const std::string& method, const json& payload) {
+    auto sites = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+    if (sites.empty() || (sites.front().user_id != user.id && !user_is_admin(db, user))) { api::error(sock, 404, "site not found"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "gallery is not available"); return; }
+    if (method == "POST") {
+        if (!payload.is_object() || !payload.contains("optin") || !payload["optin"].is_boolean()) { api::error(sock, 400, "optin must be true or false"); return; }
+        bool optin = payload["optin"].get<bool>();
+        sqlite3_stmt* st = nullptr;
+        sqlite3_prepare_v2(queue.db, "INSERT INTO site_gallery (site_domain, user_id, optin, updated_at) VALUES (?, ?, ?, ?)"
+                                     " ON CONFLICT (site_domain) DO UPDATE SET optin = excluded.optin, updated_at = excluded.updated_at", -1, &st, nullptr);
+        stripe::bind_text(st, 1, domain); sqlite3_bind_int64(st, 2, sites.front().user_id); sqlite3_bind_int(st, 3, optin ? 1 : 0);
+        stripe::bind_text(st, 4, api::now_string());
+        sqlite3_step(st); sqlite3_finalize(st);
+        abuse::append_audit(queue.db, user.id, optin ? "gallery_optin" : "gallery_optout", domain, "");
+        growth::rebuild_marketing(queue.db);
+        api::ok_json(sock, json{{"domain", domain}, {"optin", optin}});
+        return;
+    }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT optin FROM site_gallery WHERE site_domain = ?", -1, &st, nullptr);
+    stripe::bind_text(st, 1, domain);
+    bool optin = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 1;
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"domain", domain}, {"optin", optin}});
+}
+
+// ---- Affiliates (openspec: add-affiliate-program) ----
+inline json affiliate_statement(sqlite3* db, long long affiliate) {
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT c.month, SUM(c.amount_cents), p.id, COALESCE(p.amount_cents, -1), COALESCE(p.paid_at, ''), COALESCE(p.reference, '')"
+                           " FROM commissions c LEFT JOIN affiliate_payouts p ON p.affiliate_id = c.affiliate_id AND p.month = c.month"
+                           " WHERE c.affiliate_id = ? GROUP BY c.month ORDER BY c.month DESC LIMIT 36", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, affiliate);
+    json months = json::array();
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        bool closed = sqlite3_column_type(st, 2) != SQLITE_NULL;
+        std::string paid_at = stripe::text(st, 4);
+        months.push_back({{"month", stripe::text(st, 0)}, {"amount_cents", sqlite3_column_int64(st, 1)},
+                          {"state", !closed ? "open" : (paid_at.empty() ? "closed" : "paid")},
+                          {"paid_at", paid_at}, {"reference", stripe::text(st, 5)}});
+    }
+    sqlite3_finalize(st);
+    return months;
+}
+
+// GET /api/affiliate — the caller's application, link, referrals, conversions and statement.
+template <class Storage>
+void handle_affiliate(Storage& db, int sock, const User& user) {
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "affiliates are not available"); return; }
+    if (!growth::affiliates_enabled()) { api::ok_json(sock, json{{"enabled", false}}); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "SELECT status, code FROM affiliates WHERE user_id = ?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, user.id);
+    json out = {{"enabled", true}, {"status", "none"}, {"percent", growth::affiliate_percent()}, {"months", growth::affiliate_months()}};
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        out["status"] = stripe::text(st, 0);
+        if (stripe::text(st, 0) == "approved") { out["code"] = stripe::text(st, 1); out["link"] = panel_url() + "?aff=" + stripe::text(st, 1); }
+    }
+    sqlite3_finalize(st);
+    if (out["status"] == "approved") {
+        sqlite3_prepare_v2(queue.db, "SELECT COUNT(*), (SELECT COUNT(DISTINCT referred_id) FROM commissions WHERE affiliate_id = ? AND kind = 'commission')"
+                                     " FROM affiliate_attributions WHERE affiliate_id = ?", -1, &st, nullptr);
+        sqlite3_bind_int64(st, 1, user.id); sqlite3_bind_int64(st, 2, user.id);
+        if (sqlite3_step(st) == SQLITE_ROW) { out["referrals"] = sqlite3_column_int64(st, 0); out["conversions"] = sqlite3_column_int64(st, 1); }
+        sqlite3_finalize(st);
+        out["statement"] = affiliate_statement(queue.db, user.id);
+    }
+    api::ok_json(sock, out);
+}
+
+// POST /api/affiliate/apply
+template <class Storage>
+void handle_affiliate_apply(Storage& db, int sock, const User& user) {
+    if (!growth::affiliates_enabled()) { api::error(sock, 404, "affiliate program is not active"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "affiliates are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db, "INSERT OR IGNORE INTO affiliates (user_id, status, applied_at) VALUES (?, 'pending', ?)", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, user.id); stripe::bind_text(st, 2, api::now_string());
+    sqlite3_step(st); sqlite3_finalize(st);
+    handle_affiliate(db, sock, user);
+}
+
+// GET /api/admin/affiliates — applications and affiliates with their referrals and balance.
+template <class Storage>
+void handle_admin_affiliates(Storage& db, int sock, const User& user) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "affiliates are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(queue.db,
+        "SELECT f.user_id, u.username, COALESCE(u.email, ''), f.status, f.code, f.applied_at,"
+        " (SELECT COUNT(*) FROM affiliate_attributions WHERE affiliate_id = f.user_id),"
+        " COALESCE((SELECT SUM(amount_cents) FROM commissions WHERE affiliate_id = f.user_id), 0)"
+        " FROM affiliates f JOIN users u ON u.id = f.user_id ORDER BY (f.status = 'pending') DESC, f.user_id DESC LIMIT 200", -1, &st, nullptr);
+    json rows = json::array();
+    while (sqlite3_step(st) == SQLITE_ROW)
+        rows.push_back({{"user", sqlite3_column_int64(st, 0)}, {"username", stripe::text(st, 1)}, {"email", stripe::text(st, 2)},
+                        {"status", stripe::text(st, 3)}, {"code", stripe::text(st, 4)}, {"applied_at", stripe::text(st, 5)},
+                        {"referrals", sqlite3_column_int64(st, 6)}, {"balance_cents", sqlite3_column_int64(st, 7)}});
+    sqlite3_finalize(st);
+    json payouts = json::array();
+    sqlite3_prepare_v2(queue.db, "SELECT p.id, u.username, p.month, p.amount_cents, p.paid_at, p.reference FROM affiliate_payouts p"
+                                 " JOIN users u ON u.id = p.affiliate_id ORDER BY p.id DESC LIMIT 100", -1, &st, nullptr);
+    while (sqlite3_step(st) == SQLITE_ROW)
+        payouts.push_back({{"id", sqlite3_column_int64(st, 0)}, {"username", stripe::text(st, 1)}, {"month", stripe::text(st, 2)},
+                           {"amount_cents", sqlite3_column_int64(st, 3)}, {"paid_at", stripe::text(st, 4)}, {"reference", stripe::text(st, 5)}});
+    sqlite3_finalize(st);
+    api::ok_json(sock, json{{"affiliates", rows}, {"payouts", payouts}, {"percent", growth::affiliate_percent()}, {"months", growth::affiliate_months()}});
+}
+
+// POST /api/admin/affiliates/{user}/{approve|reject}, /api/admin/affiliates/close {"month"}, /api/admin/affiliates/payouts/{id}/paid {"reference"}
+template <class Storage>
+void handle_admin_affiliate_action(Storage& db, int sock, const User& user, const std::string& rest, const json& payload) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "affiliates are not available"); return; }
+    sqlite3_stmt* st = nullptr;
+    std::string now = api::now_string();
+    if (rest == "close") {
+        std::string month = payload.is_object() ? payload.value("month", "") : "";
+        if (month.size() != 7 || month[4] != '-' || month.substr(0, 4).find_first_not_of("0123456789") != std::string::npos ||
+            month.substr(5).find_first_not_of("0123456789") != std::string::npos) { api::error(sock, 400, "month must be YYYY-MM"); return; }
+        if (month >= now.substr(0, 7)) { api::error(sock, 409, "only a finished month can be closed"); return; }
+        sqlite3_prepare_v2(queue.db, "INSERT OR IGNORE INTO affiliate_payouts (affiliate_id, month, amount_cents, closed_at)"
+                                     " SELECT affiliate_id, month, SUM(amount_cents), ? FROM commissions WHERE month = ?"
+                                     " GROUP BY affiliate_id HAVING SUM(amount_cents) > 0", -1, &st, nullptr);
+        stripe::bind_text(st, 1, now); stripe::bind_text(st, 2, month);
+        sqlite3_step(st);
+        int closed = sqlite3_changes(queue.db);
+        sqlite3_finalize(st);
+        abuse::append_audit(queue.db, user.id, "affiliate_close_month", month, std::to_string(closed) + " payouts");
+        api::ok_json(sock, json{{"month", month}, {"closed", closed}});
+        return;
+    }
+    if (rest.rfind("payouts/", 0) == 0 && rest.size() > 13 && rest.compare(rest.size() - 5, 5, "/paid") == 0) {
+        long long id = 0;
+        try { id = std::stoll(rest.substr(8, rest.size() - 8 - 5)); } catch (...) { api::error(sock, 404, "payout not found"); return; }
+        std::string reference = payload.is_object() ? payload.value("reference", "") : "";
+        if (reference.empty() || reference.size() > 120) { api::error(sock, 400, "a payment reference is required"); return; }
+        sqlite3_prepare_v2(queue.db, "UPDATE affiliate_payouts SET paid_at = ?, reference = ? WHERE id = ? AND paid_at = ''", -1, &st, nullptr);
+        stripe::bind_text(st, 1, now); stripe::bind_text(st, 2, reference); sqlite3_bind_int64(st, 3, id);
+        sqlite3_step(st);
+        bool changed = sqlite3_changes(queue.db) == 1;
+        sqlite3_finalize(st);
+        if (!changed) { api::error(sock, 409, "payout not found or already paid"); return; }
+        abuse::append_audit(queue.db, user.id, "affiliate_payout_paid", "payout-" + std::to_string(id), reference);
+        api::ok_json(sock, json{{"id", id}, {"paid", true}});
+        return;
+    }
+    size_t slash = rest.find('/');
+    if (slash == std::string::npos) { api::error(sock, 404, "not found"); return; }
+    long long target = 0;
+    std::string action = rest.substr(slash + 1);
+    try { target = std::stoll(rest.substr(0, slash)); } catch (...) { api::error(sock, 404, "affiliate not found"); return; }
+    if (action != "approve" && action != "reject") { api::error(sock, 404, "not found"); return; }
+    std::string code = action == "approve" ? growth::random_code(8) : "";
+    sqlite3_prepare_v2(queue.db, "UPDATE affiliates SET status = ?, code = CASE WHEN ? = 'approved' AND code = '' THEN ? WHEN ? = 'rejected' THEN '' ELSE code END,"
+                                 " decided_at = ?, decided_by = ? WHERE user_id = ?", -1, &st, nullptr);
+    std::string status = action == "approve" ? "approved" : "rejected";
+    stripe::bind_text(st, 1, status); stripe::bind_text(st, 2, status); stripe::bind_text(st, 3, code); stripe::bind_text(st, 4, status);
+    stripe::bind_text(st, 5, now); sqlite3_bind_int64(st, 6, user.id); sqlite3_bind_int64(st, 7, target);
+    sqlite3_step(st);
+    bool changed = sqlite3_changes(queue.db) == 1;
+    sqlite3_finalize(st);
+    if (!changed) { api::error(sock, 404, "affiliate not found"); return; }
+    abuse::append_audit(queue.db, user.id, "affiliate_" + action, "account-" + std::to_string(target), "");
+    api::ok_json(sock, json{{"user", target}, {"status", status}});
+}
+
+// ---- Monthly site report (openspec: add-monthly-site-report) ----
+// GET /api/reports/unsubscribe/{site}/{token} — public, one click from the e-mail, no login.
+inline void handle_report_unsubscribe(int sock, const std::string& rest) {
+    size_t slash = rest.find('/');
+    std::string site = slash == std::string::npos ? "" : rest.substr(0, slash), token = slash == std::string::npos ? "" : rest.substr(slash + 1);
+    if (!api::valid_domain(site) || !reports::token_valid(site, token)) {
+        api::send_raw(sock, "400 Bad Request", "<!doctype html><meta charset=utf-8><p>Link inválido ou expirado.</p>", "text/html; charset=utf-8");
+        return;
+    }
+    jobs::Db queue;
+    if (queue) {
+        sqlite3_stmt* st = nullptr;
+        sqlite3_prepare_v2(queue.db, "INSERT OR IGNORE INTO site_report_optout (site_domain, optout_at) VALUES (?, ?)", -1, &st, nullptr);
+        stripe::bind_text(st, 1, site); stripe::bind_text(st, 2, api::now_string());
+        sqlite3_step(st); sqlite3_finalize(st);
+    }
+    api::send_raw(sock, "200 OK", "<!doctype html><meta charset=utf-8><title>Relatório cancelado</title>"
+                  "<p>Pronto: você não receberá mais o relatório mensal deste site. Para voltar a receber, ative a opção na tela do site.</p>",
+                  "text/html; charset=utf-8");
+}
+
+// GET/POST /api/sites/{domain}/report — the owner's switch for the monthly report ({"enabled": bool}).
+template <class Storage>
+void handle_site_report(Storage& db, int sock, const User& user, const std::string& domain, const std::string& method, const json& payload) {
+    auto sites = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+    if (sites.empty() || (sites.front().user_id != user.id && !user_is_admin(db, user))) { api::error(sock, 404, "site not found"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "reports are not available"); return; }
+    if (method == "POST") {
+        if (!payload.is_object() || !payload.contains("enabled") || !payload["enabled"].is_boolean()) { api::error(sock, 400, "enabled must be true or false"); return; }
+        sqlite3_stmt* st = nullptr;
+        if (payload["enabled"].get<bool>()) sqlite3_prepare_v2(queue.db, "DELETE FROM site_report_optout WHERE site_domain = ?", -1, &st, nullptr);
+        else sqlite3_prepare_v2(queue.db, "INSERT OR IGNORE INTO site_report_optout (site_domain, optout_at) VALUES (?, datetime('now'))", -1, &st, nullptr);
+        stripe::bind_text(st, 1, domain);
+        sqlite3_step(st); sqlite3_finalize(st);
+    }
+    api::ok_json(sock, json{{"domain", domain}, {"enabled", !reports::owner_opted_out(queue.db, domain)}});
+}
+
+// POST /api/admin/reports/run — runs the monthly pass now (also how the first send is tested).
+template <class Storage>
+void handle_admin_reports_run(Storage& db, int sock, const User& user) {
+    if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
+    if (!reports::enabled()) { api::error(sock, 409, "SITE_REPORT_ENABLED is off"); return; }
+    jobs::Db queue;
+    if (!queue) { api::error(sock, 500, "reports are not available"); return; }
+    reports::RunCounts c = reports::run_monthly(queue.db, api::now_epoch());
+    abuse::append_audit(queue.db, user.id, "reports_run", "monthly", std::to_string(c.sent) + " sent");
+    api::ok_json(sock, json{{"sent", c.sent}, {"skipped", c.skipped}, {"failed", c.failed}});
+}
+
+// ---- WhatsApp share button on the site (openspec: add-whatsapp-share) ----
+// GET/POST /api/sites/{domain}/share — {"whatsapp": bool}. Off by default; the engine stores and renders it.
+template <class Storage>
+void handle_site_share(Storage& db, int sock, const User& user, const std::string& domain, const std::string& method, const json& payload) {
+    auto sites = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+    if (sites.empty() || (sites.front().user_id != user.id && !user_is_admin(db, user))) { api::error(sock, 404, "site not found"); return; }
+    std::string engine = api::engine_dir(), dir = engine + "/output/" + domain;
+    if (engine.empty() || !api::valid_domain(domain) || !std::filesystem::is_directory(dir)) { api::error(sock, 404, "site not found"); return; }
+    int rc = -1;
+    if (method == "POST") {
+        if (!payload.is_object() || !payload.contains("whatsapp") || !payload["whatsapp"].is_boolean()) { api::error(sock, 400, "whatsapp must be true or false"); return; }
+        std::string out = api::run_process({"python3", engine + "/site_render.py", "share-set", "--site-dir", dir}, 60, rc, 256 * 1024, json{{"whatsapp", payload["whatsapp"]}}.dump());
+        if (rc != 0) { api::error(sock, 500, "could not update the site"); return; }
+        api::ok_json(sock, json{{"domain", domain}, {"whatsapp", payload["whatsapp"]}});
+        return;
+    }
+    std::string out = api::run_process({"python3", engine + "/site_render.py", "settings-get", "--site-dir", dir}, 30, rc);
+    json settings = json::parse(out, nullptr, false);
+    if (rc != 0 || !settings.is_object()) { api::error(sock, 500, "could not read the site settings"); return; }
+    api::ok_json(sock, json{{"domain", domain}, {"whatsapp", settings.value("share", json::object()).value("whatsapp", false)}});
+}
+
 template <class Storage>
 bool handle_api(Storage& db, int sock, const std::string& method, const std::string& path,
                 const std::string& body, const std::string& auth_token,
                 const std::string& client_ip, const std::string& user_agent,
-                const std::string& content_type = "") {
+                const std::string& content_type = "", const std::string& stripe_signature = "") {
     // The public abuse report is the one route outside /api/ (openspec: add-compliance-and-abuse, 1.2).
     if (path.rfind("/api/", 0) != 0 && !(path == "/abuse/report" && method == "POST") &&
         !(path.rfind("/forms/", 0) == 0 && method == "POST")) return false;
@@ -3887,6 +4510,16 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     // Public abuse report (no account needed).
     if (path == "/abuse/report" && method == "POST") {
         handle_abuse_report(sock, client_ip, payload);
+        return true;
+    }
+    // Stripe webhook: public, authenticated by its signature (openspec: add-stripe-subscriptions, 2.2).
+    if (path == "/api/webhooks/stripe" && method == "POST") {
+        handle_stripe_webhook(sock, body, stripe_signature);
+        return true;
+    }
+    // One-click unsubscribe from the monthly report (openspec: add-monthly-site-report, 2.3): public, signed link.
+    if (path.rfind("/api/reports/unsubscribe/", 0) == 0 && method == "GET") {
+        handle_report_unsubscribe(sock, path.substr(25));
         return true;
     }
     // Public list of data processors (openspec: add-compliance-and-abuse, 3.2).
@@ -3988,6 +4621,70 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         handle_plans_list(db, sock);
         return true;
     }
+    if (path == "/api/affiliate" && method == "GET") {
+        handle_affiliate(db, sock, user);
+        return true;
+    }
+    if (path == "/api/affiliate/apply" && method == "POST") {
+        handle_affiliate_apply(db, sock, user);
+        return true;
+    }
+    if (path == "/api/admin/affiliates" && method == "GET") {
+        handle_admin_affiliates(db, sock, user);
+        return true;
+    }
+    if (path.rfind("/api/admin/affiliates/", 0) == 0 && method == "POST") {
+        handle_admin_affiliate_action(db, sock, user, path.substr(22), payload);
+        return true;
+    }
+    if (path == "/api/admin/badge/refresh" && method == "POST") {
+        handle_admin_badge_refresh(db, sock, user);
+        return true;
+    }
+    if (path == "/api/referrals" && method == "GET") {
+        handle_referrals(db, sock, user);
+        return true;
+    }
+    if (path == "/api/admin/referrals" && method == "GET") {
+        handle_admin_referrals(db, sock, user);
+        return true;
+    }
+    if (path == "/api/billing/subscription" && method == "GET") {
+        handle_billing_subscription(db, sock, user);
+        return true;
+    }
+    if (path == "/api/billing/invoices" && method == "GET") {
+        handle_billing_invoices(db, sock, user);
+        return true;
+    }
+    if (path == "/api/billing/checkout" && method == "POST") {
+        handle_billing_checkout(db, sock, user, payload);
+        return true;
+    }
+    if (path == "/api/billing/portal" && method == "POST") {
+        handle_billing_portal(db, sock, user);
+        return true;
+    }
+    if (path.rfind("/api/billing/subscription/", 0) == 0 && method == "POST") {
+        handle_billing_change(db, sock, user, path.substr(26), payload);
+        return true;
+    }
+    if (path == "/api/admin/subscriptions" && method == "GET") {
+        handle_admin_subscriptions(db, sock, user);
+        return true;
+    }
+    if (path.rfind("/api/admin/subscriptions/", 0) == 0) {
+        std::string rest = path.substr(25);
+        size_t slash = rest.find('/');
+        if (slash == std::string::npos && method == "GET") {
+            handle_admin_subscription_detail(db, sock, user, rest);
+            return true;
+        }
+        if (slash != std::string::npos && method == "POST") {
+            handle_admin_subscription_action(db, sock, user, rest.substr(0, slash), rest.substr(slash + 1));
+            return true;
+        }
+    }
     if (path == "/api/billing/usage" && method == "GET") {
         handle_billing_usage(db, sock, user);
         return true;
@@ -4021,6 +4718,25 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     }
     if (path == "/api/sites/import" && method == "POST") {
         handle_import_create(db, sock, user, payload);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && path.size() > 18 && path.compare(path.size() - 8, 8, "/gallery") == 0 &&
+        (method == "GET" || method == "POST")) {
+        handle_site_gallery(db, sock, user, path.substr(11, path.size() - 11 - 8), method, payload);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && path.size() > 18 && path.compare(path.size() - 7, 7, "/report") == 0 &&
+        (method == "GET" || method == "POST")) {
+        handle_site_report(db, sock, user, path.substr(11, path.size() - 11 - 7), method, payload);
+        return true;
+    }
+    if (path == "/api/admin/reports/run" && method == "POST") {
+        handle_admin_reports_run(db, sock, user);
+        return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && path.size() > 17 && path.compare(path.size() - 6, 6, "/share") == 0 &&
+        (method == "GET" || method == "POST")) {
+        handle_site_share(db, sock, user, path.substr(11, path.size() - 11 - 6), method, payload);
         return true;
     }
     if (path == "/api/sites" && method == "POST") {

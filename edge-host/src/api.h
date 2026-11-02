@@ -104,6 +104,40 @@ inline std::string& request_idempotency_key() {
 }
 inline void set_request_idempotency_key(const std::string& key) { request_idempotency_key() = key; }
 
+// Query string of the current request (the router sees the path without it). Set per request by the worker.
+inline std::string& request_query() {
+    static std::string q;
+    return q;
+}
+inline void set_request_query(const std::string& target) {
+    size_t i = target.find('?');
+    request_query() = i == std::string::npos ? "" : target.substr(i + 1);
+}
+inline std::string query_param(const std::string& name) {
+    const std::string& q = request_query();
+    size_t pos = 0;
+    while (pos <= q.size()) {
+        size_t amp = q.find('&', pos);
+        std::string part = q.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+        size_t eq = part.find('=');
+        if (part.substr(0, eq) == name) {
+            std::string v = eq == std::string::npos ? "" : part.substr(eq + 1), out;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (v[i] == '+') out += ' ';
+                else if (v[i] == '%' && i + 2 < v.size() + 0 && std::isxdigit(static_cast<unsigned char>(v[i + 1])) &&
+                         std::isxdigit(static_cast<unsigned char>(v[i + 2]))) {
+                    out += static_cast<char>(std::stoi(v.substr(i + 1, 2), nullptr, 16));
+                    i += 2;
+                } else out += v[i];
+            }
+            return out;
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return "";
+}
+
 // Whether the request being answered is for the admin panel (/admin). The panel
 // loads its libraries from a CDN and compiles templates at runtime, so it gets a
 // wider CSP than the rest of the edge; see security_header_lines.
@@ -209,6 +243,8 @@ inline void error(int fd, int code, const std::string& message) {
         case 429: status = "429 Too Many Requests"; break;
         case 431: status = "431 Request Header Fields Too Large"; break;
         case 500: status = "500 Internal Server Error"; break;
+        case 502: status = "502 Bad Gateway"; break;
+        case 503: status = "503 Service Unavailable"; break;
         case 504: status = "504 Gateway Timeout"; break;
         default: status = "500 Internal Server Error"; break;
     }
