@@ -1,0 +1,53 @@
+name: release
+
+# Versioned release on every v* tag: same build as CI, then package the
+# runtime artifacts (binary, engine, ops/) into a tarball with a sha256
+# checksum and publish them as release assets. Production deploys download
+# the artifact instead of building on the operator's machine.
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # needed to create the GitHub release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libssl-dev sqlite3
+
+      - name: Build edge-host (Release)
+        working-directory: edge-host
+        run: |
+          cmake -DCMAKE_BUILD_TYPE=Release .
+          make -j"$(nproc)"
+
+      - name: Package artifacts
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          STAGING="superserver-${TAG}"
+          mkdir -p "${STAGING}"
+          cp edge-host/edge_host "${STAGING}/"
+          cp -r ai-landing-engine "${STAGING}/ai-landing-engine"
+          find "${STAGING}/ai-landing-engine" -type d -name __pycache__ -prune -exec rm -rf {} +
+          find "${STAGING}/ai-landing-engine" -type d -name output -prune -exec rm -rf {} +
+          cp -r ops "${STAGING}/ops"
+          tar -czf "superserver-${TAG}.tar.gz" "${STAGING}"
+          sha256sum "superserver-${TAG}.tar.gz" > "superserver-${TAG}.tar.gz.sha256"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "${TAG}" \
+            "superserver-${TAG}.tar.gz" \
+            "superserver-${TAG}.tar.gz.sha256" \
+            --title "Superserver ${TAG}" \
+            --generate-notes
