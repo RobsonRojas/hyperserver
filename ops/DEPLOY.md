@@ -91,8 +91,22 @@ Ele reaproveita `deploy-release.sh` (build, candidato, troca atômica, rollback 
 ops/setup-and-deploy.sh setup    # provisiona o servidor (root/sudo, idempotente)
 ops/setup-and-deploy.sh deploy   # build + release do commit atual
 ops/setup-and-deploy.sh all      # setup e deploy (padrão)
+ops/setup-and-deploy.sh verify   # confere setup e deploy (sai com 1 se algo falhar)
 ops/setup-and-deploy.sh status   # release ativa, serviço e /healthz
 ```
+
+**`verify`** só lê, nunca altera nada, e nunca imprime segredos. `deploy` e `all` o rodam no
+fim (`VERIFY=0` desliga). Cada item é PASS, WARN (não reprova) ou FAIL (sai com código 1):
+
+- **toolchain:** comandos, módulos Python e `libbrotli-dev`;
+- **provisionamento:** usuário, diretórios, dono de `shared/`, `edge.env` com modo sem leitura
+  pública, `ADMIN_PASSWORD` e `DEPLOY_SECRET` definidos, senha padrão e `EDGE_DEV_MODE=1`
+  reprovados;
+- **systemd:** unit instalada, habilitada e ativa, reinícios, timers de backup, sudoers válido;
+- **release:** `current`, binário executável, migrações, seeds, painel, engine, `output`
+  apontando para `shared/`, bibliotecas do binário (`ldd`), `rollback.sh`, último log de deploy;
+- **runtime:** `/healthz` = `ok`, `GET /` sem erro 5xx, porta não exposta em todas as
+  interfaces, `integrity_check` do SQLite e erros recentes no journal.
 
 **`setup`** (Ubuntu/Debian com systemd):
 

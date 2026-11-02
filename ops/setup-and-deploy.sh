@@ -24,6 +24,7 @@
 # Environment overrides: APP_ROOT (/opt/superserver), DEPLOY_USER (deploy), SERVICE
 # (superserver-edge), ENV_DIR (/etc/superserver), HEALTH_PORT (8080), MIGRATE_DB, SKIP_PACKAGES=1,
 # SKIP_BACKUP_TIMERS=1, DEPLOY_REF (git ref to deploy, default HEAD).
+# `all` and `deploy` run `verify` at the end; VERIFY=0 turns that off. verify never prints secrets.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,7 +47,7 @@ as_root() {
   if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
 
-usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # Install a root-owned file only when absent. If present and different, keep it and say so.
 install_if_absent() { # install_if_absent <src> <dest> <mode>
@@ -222,6 +223,137 @@ do_deploy() {
   log "deploy complete: $sha"
 }
 
+# ---------------------------------------------------------------------------------------------
+# verify: read-only checks of the provisioning and of the running release. Exit 1 on any FAIL;
+# WARN does not fail. Secrets are checked for presence only, never printed.
+# ---------------------------------------------------------------------------------------------
+V_PASS=0; V_WARN=0; V_FAIL=0
+ok()    { V_PASS=$((V_PASS + 1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+vwarn() { V_WARN=$((V_WARN + 1)); printf '  \033[33mWARN\033[0m %s\n' "$*"; }
+fail()  { V_FAIL=$((V_FAIL + 1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+check() { # check <description> <command...>: PASS when the command succeeds
+  local d="$1"; shift
+  if "$@" >/dev/null 2>&1; then ok "$d"; else fail "$d"; fi
+}
+
+do_verify() {
+  V_PASS=0; V_WARN=0; V_FAIL=0
+  local cur rel port code body
+
+  echo "== toolchain"
+  for b in g++ cmake make curl sqlite3 python3 openssl; do
+    check "command $b" command -v "$b"
+  done
+  check "python3 modules (jsonschema, requests, yaml)" python3 -c 'import jsonschema, requests, yaml'
+  [ -e /usr/include/brotli/encode.h ] && ok "libbrotli-dev" || vwarn "libbrotli-dev missing: .br variants are disabled"
+
+  echo "== provisioning"
+  check "user $DEPLOY_USER exists" id "$DEPLOY_USER"
+  for d in releases shared shared/output shared/logs shared/state ops; do
+    check "dir $APP_ROOT/$d" test -d "$APP_ROOT/$d"
+  done
+  if [ -d "$APP_ROOT/shared" ]; then
+    [ "$(stat -c %U "$APP_ROOT/shared")" = "$DEPLOY_USER" ] && ok "shared/ owned by $DEPLOY_USER" || fail "shared/ not owned by $DEPLOY_USER"
+  fi
+  check "deploy.conf has HEALTH_PORT" grep -q '^HEALTH_PORT=' "$APP_ROOT/shared/deploy.conf"
+  if as_root test -f "$ENV_FILE"; then
+    ok "$ENV_FILE exists"
+    local mode; mode="$(as_root stat -c %a "$ENV_FILE")"
+    case "$mode" in 600|640|400|440) ok "env file mode $mode (not world-readable)" ;; *) fail "env file mode $mode: must not be world-readable" ;; esac
+    for k in ADMIN_PASSWORD DEPLOY_SECRET; do
+      if as_root grep -Eq "^$k=.+" "$ENV_FILE"; then ok "$k is set"; else fail "$k missing or empty in $ENV_FILE"; fi
+    done
+    as_root grep -Eq '^ADMIN_PASSWORD=(change-me|admin|password)$' "$ENV_FILE" && fail "ADMIN_PASSWORD is a default value"
+    as_root grep -Eq '^EDGE_DEV_MODE=1' "$ENV_FILE" && fail "EDGE_DEV_MODE=1 must never be set in production"
+    as_root grep -Eq '^ANTHROPIC_API_KEY=.+' "$ENV_FILE" || vwarn "ANTHROPIC_API_KEY not set: the LLM customizer uses the regex fallback"
+  else
+    fail "$ENV_FILE missing"
+  fi
+
+  echo "== systemd"
+  if command -v systemctl >/dev/null; then
+    check "unit $SERVICE.service installed" test -f "$UNIT_DIR/$SERVICE.service"
+    check "service enabled at boot" systemctl is-enabled "$SERVICE"
+    check "service active" systemctl is-active "$SERVICE"
+    if systemctl show -p NRestarts --value "$SERVICE" >/dev/null 2>&1; then
+      local n; n="$(systemctl show -p NRestarts --value "$SERVICE")"
+      [ "${n:-0}" -le 2 ] && ok "service restarts since start: ${n:-0}" || vwarn "service restarted $n times (crash loop?): journalctl -u $SERVICE -n 50"
+    fi
+    for t in superserver-backup.timer superserver-backup-verify.timer; do
+      if [ "${SKIP_BACKUP_TIMERS:-0}" = "1" ]; then break; fi
+      systemctl is-active "$t" >/dev/null 2>&1 && ok "timer $t active" || vwarn "timer $t not active"
+    done
+    local sf="/etc/sudoers.d/$SERVICE"
+    if as_root test -f "$sf"; then
+      as_root visudo -cf "$sf" >/dev/null 2>&1 && ok "sudoers rule parses" || fail "sudoers rule $sf does not parse"
+      as_root sudo -n -l -U "$DEPLOY_USER" 2>/dev/null | grep -q "systemctl" && ok "$DEPLOY_USER may run systemctl for the service" || fail "$DEPLOY_USER has no sudo rule for systemctl"
+    else
+      fail "sudoers rule $sf missing"
+    fi
+  else
+    fail "systemctl not found"
+  fi
+
+  echo "== release"
+  cur="$APP_ROOT/current"
+  if [ -L "$cur" ]; then
+    rel="$(readlink -f "$cur")"
+    ok "current -> $(basename "$rel")"
+    check "release has executable edge_host" test -x "$rel/edge-host/edge_host"
+    check "release has migrations" test -d "$rel/edge-host/migrations"
+    check "release has seeds" test -d "$rel/edge-host/seeds"
+    check "release has admin-panel" test -d "$rel/admin-panel"
+    check "release has ai-landing-engine" test -f "$rel/ai-landing-engine/main.py"
+    [ "$(readlink -f "$rel/ai-landing-engine/output")" = "$(readlink -f "$APP_ROOT/shared/output")" ] \
+      && ok "generated sites live in shared/output" || fail "ai-landing-engine/output does not point to shared/output"
+    # The binary must not depend on a library that is absent on this host.
+    if command -v ldd >/dev/null && ldd "$rel/edge-host/edge_host" 2>/dev/null | grep -q 'not found'; then
+      fail "edge_host has missing shared libraries (ldd)"
+    else
+      ok "edge_host libraries resolve"
+    fi
+  else
+    fail "no active release ($cur is not a symlink): run '$0 deploy'"
+  fi
+  check "rollback.sh available" test -x "$APP_ROOT/ops/rollback.sh"
+  [ -f "$APP_ROOT/shared/state/previous" ] && ok "previous release recorded for rollback" || vwarn "no previous release yet (normal after the first deploy)"
+  if [ -f "$APP_ROOT/shared/logs/deploy.log" ]; then
+    tail -n 1 "$APP_ROOT/shared/logs/deploy.log" | grep -Eq 'FAILED|ROLLBACK FAILED|rolled back|switch failed' \
+      && fail "last deploy log line reports a problem: $(tail -n 1 "$APP_ROOT/shared/logs/deploy.log")" \
+      || ok "last deploy log line is clean"
+  fi
+
+  echo "== runtime"
+  port="$HEALTH_PORT"
+  body="$(curl -fsS --max-time 3 "http://127.0.0.1:$port/healthz" 2>/dev/null || true)"
+  [ "$body" = "ok" ] && ok "GET /healthz on :$port answers ok" || fail "GET /healthz on :$port did not answer ok"
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$port/" 2>/dev/null || true)"
+  case "${code:-000}" in 000|5??) fail "GET / on :$port returned $code" ;; *) ok "GET / on :$port returned $code" ;; esac
+  if command -v ss >/dev/null; then
+    ss -ltn "sport = :$port" 2>/dev/null | grep -Eq '(^|[[:space:]])(0\.0\.0\.0|\*|\[::\]):'"$port"'[[:space:]]' \
+      && vwarn "port $port listens on all interfaces: expected 127.0.0.1 behind Caddy (EDGE_BIND)" \
+      || ok "port $port is not exposed on all interfaces"
+  fi
+  local db="$APP_ROOT/shared/hosting_admin.sqlite"
+  if [ -f "$db" ]; then
+    ok "database exists"
+    local ic; ic="$(sqlite3 "file:$db?mode=ro" 'PRAGMA integrity_check;' 2>&1 || true)"
+    [ "$ic" = "ok" ] && ok "sqlite integrity_check ok" || fail "sqlite integrity_check: $ic"
+  else
+    vwarn "database not created yet (the service creates it on first boot)"
+  fi
+  if command -v journalctl >/dev/null; then
+    local errs; errs="$(journalctl -u "$SERVICE" --since '-10 min' -p err --no-pager -q 2>/dev/null | wc -l)"
+    [ "$errs" -eq 0 ] && ok "no error-level journal entries in the last 10 min" || vwarn "$errs error-level journal entries in the last 10 min: journalctl -u $SERVICE -p err"
+  fi
+
+  echo
+  printf 'verify: %d passed, %d warnings, %d failed\n' "$V_PASS" "$V_WARN" "$V_FAIL"
+  [ "$V_FAIL" -eq 0 ]
+}
+
+maybe_verify() { [ "${VERIFY:-1}" = "0" ] || { echo; log "verifying"; do_verify; }; }
+
 do_status() {
   echo "active release : $(readlink "$APP_ROOT/current" 2>/dev/null || echo none)"
   echo "service        : $(systemctl is-active "$SERVICE" 2>/dev/null || true)"
@@ -232,8 +364,9 @@ do_status() {
 
 case "${1:-all}" in
   setup)   do_setup ;;
-  deploy)  do_deploy ;;
-  all)     do_setup; do_deploy ;;
+  deploy)  do_deploy; maybe_verify ;;
+  all)     do_setup; do_deploy; maybe_verify ;;
+  verify)  do_verify ;;
   status)  do_status ;;
   -h|--help|help) usage ;;
   *) usage >&2; exit 64 ;;
