@@ -104,7 +104,8 @@ fim (`VERIFY=0` desliga). Cada item é PASS, WARN (não reprova) ou FAIL (sai co
   reprovados;
 - **systemd:** unit instalada, habilitada e ativa, reinícios, timers de backup, sudoers válido;
 - **release:** `current`, binário executável, migrações, seeds, painel, engine, `output`
-  apontando para `shared/`, bibliotecas do binário (`ldd`), `rollback.sh`, último log de deploy;
+  apontando para `shared/`, renderizador (`site_render.py list`, o `/healthz` não o exercita),
+  bibliotecas do binário (`ldd`), `rollback.sh`, último log de deploy;
 - **runtime:** `/healthz` = `ok`, `GET /` sem erro 5xx, porta não exposta em todas as
   interfaces, `integrity_check` do SQLite e erros recentes no journal.
 
@@ -129,6 +130,10 @@ usuário `deploy` sobre uma exportação do commit (`git archive` para `shared/s
 no fim), então o repositório pode ficar em qualquer lugar, inclusive em `/root`. Depois copia
 `ops/` para `/opt/superserver/ops`, onde o `rollback.sh` fica. Mudanças não commitadas não
 entram na release; o script avisa se houver.
+
+O rollback volta o binário e o engine da release anterior. Se a release anterior tiver um defeito
+de engine (por exemplo, o módulo `compression.py` que encobre a biblioteca padrão do Python 3.14, antes
+da release que o renomeou para `site_compression.py`), o rollback não corrige esse defeito.
 
 Variáveis: `APP_ROOT`, `DEPLOY_USER`, `SERVICE`, `ENV_DIR`, `HEALTH_PORT`, `MIGRATE_DB`,
 `DEPLOY_REF`, `SKIP_PACKAGES=1`, `SKIP_BACKUP_TIMERS=1`.

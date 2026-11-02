@@ -56,7 +56,7 @@ std::string content_type_for(const std::string& filepath) {
 }
 
 // Compressed variants, negotiation and caching (openspec: productionize-runtime-p1, 2.2-2.4).
-// The renderer writes <file>.br and <file>.gz next to textual files (ai-landing-engine/compression.py).
+// The renderer writes <file>.br and <file>.gz next to textual files (ai-landing-engine/site_compression.py).
 inline bool compression_enabled() { return api::env_flag("COMPRESSION_ENABLED", true); }
 
 inline bool is_textual_path(const std::string& path) {

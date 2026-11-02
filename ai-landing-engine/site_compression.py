@@ -6,7 +6,7 @@ For every textual file larger than MIN_BYTES the renderer writes:
 Variants are removed again when the file becomes small or is no longer textual, so
 no orphaned variant is ever served. The edge picks a variant from Accept-Encoding.
 
-    python3 compression.py rebuild <output-dir>   # regenerate variants for existing sites
+    python3 site_compression.py rebuild <output-dir>   # regenerate variants for existing sites
 """
 
 from __future__ import annotations
@@ -103,5 +103,5 @@ if __name__ == "__main__":
         generated = rebuild_tree(sys.argv[2])
         print(f"{len(generated)} variant(s) written")
         sys.exit(0)
-    print("usage: compression.py rebuild <output-dir>", file=sys.stderr)
+    print("usage: site_compression.py rebuild <output-dir>", file=sys.stderr)
     sys.exit(64)

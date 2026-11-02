@@ -27,7 +27,7 @@ add_executable(edge_host src/main.cpp)
 
 target_link_libraries(edge_host PRIVATE sqlite_orm SQLite3 crypt OpenSSL::SSL OpenSSL::Crypto resolv)
 
-# Brotli helper used by ai-landing-engine/compression.py to write .br variants.
+# Brotli helper used by ai-landing-engine/site_compression.py to write .br variants.
 # Optional: without libbrotli the engine simply writes gzip variants only.
 find_library(BROTLIENC_LIB brotlienc)
 find_library(BROTLICOMMON_LIB brotlicommon)

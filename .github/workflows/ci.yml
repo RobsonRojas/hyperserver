@@ -67,6 +67,28 @@ jobs:
 
   # Browser checks for the admin panel (create-site flow and content editor), run in a
   # real headless Chrome against a freshly built edge host. See tests/browser/run.sh.
+  # The production host runs the system Python (3.14 today) while the image and the jobs above use
+  # 3.12. Python 3.14 added a stdlib package named `compression` that an engine module of the same
+  # name used to shadow (openspec: fix-engine-module-shadows-stdlib). Run the engine suite on both.
+  engine-python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+      - name: Install engine dependencies
+        run: pip install -r ai-landing-engine/requirements.txt
+      - name: Engine unit tests
+        run: python3 -m unittest discover -s ai-landing-engine/tests -v
+      - name: Renderer starts and lists templates
+        run: cd / && python3 "$GITHUB_WORKSPACE/ai-landing-engine/site_render.py" list
+
   browser-checks:
     runs-on: ubuntu-latest
     steps:

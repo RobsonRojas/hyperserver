@@ -306,6 +306,15 @@ do_verify() {
     check "release has ai-landing-engine" test -f "$rel/ai-landing-engine/main.py"
     [ "$(readlink -f "$rel/ai-landing-engine/output")" = "$(readlink -f "$APP_ROOT/shared/output")" ] \
       && ok "generated sites live in shared/output" || fail "ai-landing-engine/output does not point to shared/output"
+    # The edge launches the renderer as a separate Python process: exercise the same imports here,
+    # because /healthz does not (openspec: fix-engine-module-shadows-stdlib). -B keeps this read-only
+    # (no __pycache__ written into the release as root); cd / mirrors a working dir the edge does not own.
+    local rout
+    if rout="$(cd / && PYTHONDONTWRITEBYTECODE=1 python3 -B "$rel/ai-landing-engine/site_render.py" list 2>&1)"; then
+      ok "renderer starts (site_render.py list)"
+    else
+      fail "renderer cannot start: $(printf '%s' "$rout" | tail -n 1 | cut -c1-160)"
+    fi
     # The binary must not depend on a library that is absent on this host.
     if command -v ldd >/dev/null && ldd "$rel/edge-host/edge_host" 2>/dev/null | grep -q 'not found'; then
       fail "edge_host has missing shared libraries (ldd)"

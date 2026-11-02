@@ -11,7 +11,7 @@ implements (capabilities: site-templates, site-data-model, site-rendering).
 
 from __future__ import annotations
 
-import compression
+import site_compression
 import lead_form
 import seo
 import html
@@ -242,7 +242,7 @@ def write_site(out_dir: str, pages: dict[str, str], only_changed: bool = False) 
             continue
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(content)
-        compression.write_variants(path)
+        site_compression.write_variants(path)
         written.append(rel.replace(os.sep, "/"))
     return written
 
