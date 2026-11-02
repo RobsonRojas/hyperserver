@@ -67,7 +67,10 @@ plataforma; rótulo reservado ou inválido fica `failed` (não é servido) e é 
 | `USER_HOST` (`usuario.<base>`) | usuário | painel e API, exceto `/api/admin/*` |
 | qualquer outro | site | conteúdo do site, `/forms/*`, `/privacy`, `/abuse/report` |
 
-Rotas fora da superfície respondem `404`. Variáveis: `PLATFORM_BASE_DOMAIN`, `ADMIN_HOST`, `USER_HOST`,
+A raiz (`/`) de `ADMIN_HOST` e de `USER_HOST` abre o painel, com ou sem `HOST_ROUTING_ENFORCE`. Antes isso só
+valia com o enforcement ligado, e sem ele a raiz do host do painel respondia `404` sem corpo. Rotas fora da
+superfície respondem `404`; toda resposta de erro gerada pelo edge (404, 410, 400, 401) leva `Content-Type` e um
+corpo curto e genérico, igual para qualquer rota, que não revela onde a rota existe. Variáveis: `PLATFORM_BASE_DOMAIN`, `ADMIN_HOST`, `USER_HOST`,
 `RESERVED_LABELS`, `HOST_ROUTING_ENFORCE` (padrão `false`: despacho por caminho, como antes) e
 `LEGACY_PANEL_HOST` (host antigo cujo `/admin*` redireciona `302` ao painel do usuário).
 

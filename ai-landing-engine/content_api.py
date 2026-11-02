@@ -115,7 +115,7 @@ def describe(content: dict) -> dict:
         {"path": "site.title", "label": "Título do site", "type": "text", "required": True, "max": MAX_TITLE},
         {"path": "site.header.content", "label": "Texto do cabeçalho", "type": "text", "required": True,
          "max": MAX_HEADER},
-        {"path": "site.header.color", "label": "Cor do cabeçalho (ex.: #7c3aed)", "type": "color", "required": True},
+        {"path": "site.header.color", "label": "Cor do cabeçalho", "type": "color", "required": True},
     ]
     menu_fields = [
         {"name": "label", "type": "text", "required": True, "max": MAX_LABEL},

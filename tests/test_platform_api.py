@@ -431,6 +431,9 @@ class PlatformCase(unittest.TestCase):
         self.assertEqual(status, 200)
         names = {t["name"] for t in data}
         self.assertLessEqual({"landing-page", "real-estate", "salon"}, names)
+        for t in data:  # Portuguese display title next to the identifier (openspec: show-template-names-in-portuguese)
+            self.assertTrue(t.get("title"), t["name"])
+            self.assertTrue(t.get("description"), t["name"])
 
     def test_09_create_and_open_site(self):
         _, _, _, token = self.register()

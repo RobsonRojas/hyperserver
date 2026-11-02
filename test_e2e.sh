@@ -25,5 +25,6 @@ echo "4. Host-based routing: admin, user and site hosts (openspec: add-host-base
 tests/host_routing_smoke.sh edge-host/edge_host
 tests/platform_subdomain_smoke.sh edge-host/edge_host
 tests/session_surface_smoke.sh edge-host/edge_host
+tests/panel_root_smoke.sh edge-host/edge_host
 
 echo "5. Testing complete."

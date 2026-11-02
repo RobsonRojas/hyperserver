@@ -19,7 +19,7 @@ import site_render  # noqa: E402
 SITE_LABELS = {
     "site.title": "Título do site",
     "site.header.content": "Texto do cabeçalho",
-    "site.header.color": "Cor do cabeçalho (ex.: #7c3aed)",
+    "site.header.color": "Cor do cabeçalho",
 }
 
 

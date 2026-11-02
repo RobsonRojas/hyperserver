@@ -149,9 +149,29 @@ Não cobre Caddy/TLS (`ops/TLS.md`), o runner de CI nem o caminho Docker (`ops/C
   deploy.
 - **Runner offline:** o job fica pendente. Verifique o serviço do runner no servidor.
 
+## Regerar os sites existentes após mudar o renderizador
+
+O deploy troca o binário e o engine, mas os sites já gerados ficam em `shared/output/` com o HTML
+antigo. Depois de uma mudança no renderizador (por exemplo, as URLs relativas dos arquivos do site),
+regere todos os sites, a partir do usuário `deploy`:
+
+```bash
+sudo -u deploy python3 /opt/superserver/current/ai-landing-engine/site_render.py \
+    rerender-all --output /opt/superserver/shared/output
+```
+
+Cada site é regerado de forma atômica a partir dos dados guardados nele; um site com erro é
+informado e fica como estava, e os demais seguem. A saída traz uma linha por site e, no fim,
+"N regenerated, M failed" (código de saída 1 se algum falhou). Para um site só, use
+`site_render.py rerender --site-dir /opt/superserver/shared/output/<domínio>`. Rode fora de edições
+em andamento: o comando não usa o bloqueio de edição do painel.
+
 ## Roteamento por host (admin / usuário / sites)
 
 Antes de ativar `HOST_ROUTING_ENFORCE=true`: DNS dos três nomes publicado, wildcard emitido (veja
 `ops/TLS.md`) e avisos `host-routing:` do boot resolvidos. A webhook `/deploy` continua no host
 `SUPERSERVER_HOST`, que não é bloqueado pela superfície. Rollback: `HOST_ROUTING_ENFORCE=false`.
+
+A raiz dos hosts do painel (`https://admin.<base>/`, `https://usuario.<base>/`) abre o painel mesmo com
+`HOST_ROUTING_ENFORCE=false`; só o nome desconhecido responde `404` (agora com um corpo curto).
 Detalhes e tabela de hosts em `ops/DOMAINS.md`.

@@ -1,5 +1,6 @@
 {
   "name": "real-estate",
+  "title": "Imobiliária",
   "description": "Site de imobiliária com catálogo de imóveis e uma página de detalhe por imóvel.",
   "has_catalog": true
 }

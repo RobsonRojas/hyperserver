@@ -1176,6 +1176,13 @@ void handle_content_put(Storage& db, int sock, const User& user, const std::stri
 // only user who receives the URL.
 constexpr long CONTENT_PREVIEW_TTL_SECONDS = 10 * 60;
 
+// Automatic previews run while the owner types, so they have their own bucket, separate from the one that
+// protects saving, and a larger burst: CONTENT_PREVIEW_RATE_SCALE times the default (openspec:
+// add-automatic-editor-preview). Saving is never starved by previews.
+inline double content_preview_rate_scale() {
+    return static_cast<double>(api::env_size("CONTENT_PREVIEW_RATE_SCALE", 4));
+}
+
 inline std::string previews_root() {
     std::string engine = api::engine_dir();
     return engine.empty() ? std::string() : engine + "/output/.previews";
@@ -1202,6 +1209,21 @@ inline void sweep_expired_previews() {
     }
 }
 
+// One preview copy per user and site: once a new preview is ready, the owner's earlier copies of the same
+// site are removed, so automatic previews do not pile up a copy of the site per refresh until they expire.
+// The owner is recorded in <dir>/.owner as "<user id>:<domain>".
+inline void remove_previous_previews(const std::string& owner, const std::string& keep_token) {
+    std::string root = previews_root();
+    std::error_code ec;
+    if (root.empty() || !std::filesystem::is_directory(root, ec)) return;
+    for (auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (entry.path().filename().string() == keep_token) continue;
+        std::ifstream meta(entry.path() / ".owner");
+        std::string recorded;
+        if (std::getline(meta, recorded) && recorded == owner) std::filesystem::remove_all(entry.path(), ec);
+    }
+}
+
 // Returns the directory of a live preview, or "" when the token is unknown or expired.
 inline std::string live_preview_dir(const std::string& token) {
     if (!valid_preview_token(token)) return "";
@@ -1225,7 +1247,7 @@ void handle_content_preview(Storage& db, int sock, const User& user, const std::
     }
     UserSite site{};
     if (!content_site_for(db, sock, user, domain, site)) return;
-    if (!api::rate_limit_allow("content-write:" + std::to_string(user.id))) {
+    if (!api::rate_limit_allow("content-preview:" + std::to_string(user.id), content_preview_rate_scale())) {
         api::send_json(sock, "429 Too Many Requests", json{{"error", "too many content changes, slow down"}});
         return;
     }
@@ -1279,9 +1301,14 @@ void handle_content_preview(Storage& db, int sock, const User& user, const std::
 
     long expires = api::now_epoch() + CONTENT_PREVIEW_TTL_SECONDS;
     {
+        std::ofstream owner_file(dir / ".owner");
+        owner_file << user.id << ":" << site.domain << "\n";
+    }
+    {
         std::ofstream meta(dir / ".expires");
         meta << expires << "\n";
     }
+    remove_previous_previews(std::to_string(user.id) + ":" + site.domain, token);
     api::send_json(sock, "201 Created",
                    json{{"url", "/site-preview/" + token + "/index.html"},
                         {"expires_at", expires},

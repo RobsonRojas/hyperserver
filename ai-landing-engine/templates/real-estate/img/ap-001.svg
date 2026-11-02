@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" role="img" aria-label="Imagem ilustrativa de apartamento">
+  <rect width="640" height="400" fill="#dbeafe"/>
+  <path d="M320 90 130 240h50v100h280V240h50z" fill="#1e3a8a" opacity="0.9"/>
+  <rect x="290" y="250" width="60" height="90" fill="#dbeafe"/>
+  <rect x="200" y="250" width="60" height="50" fill="#dbeafe"/>
+  <rect x="380" y="250" width="60" height="50" fill="#dbeafe"/>
+</svg>

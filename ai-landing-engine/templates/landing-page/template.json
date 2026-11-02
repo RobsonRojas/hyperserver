@@ -1,5 +1,6 @@
 {
   "name": "landing-page",
+  "title": "Página de apresentação",
   "description": "Landing page com cabeçalho, menu e seções de destaque e contato.",
   "has_catalog": false
 }

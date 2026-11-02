@@ -172,7 +172,7 @@
                     <li v-for="site in sites" :key="site.id" class="flex justify-between items-center p-4">
                         <div>
                             <a :href="'#/site/' + site.domain" class="font-semibold text-blue-600 hover:underline">{{ site.name }}</a>
-                            <p class="text-gray-500 text-sm">{{ site.template }} · {{ site.domain }}</p>
+                            <p class="text-gray-500 text-sm">{{ templateTitle(site.template) }} · {{ site.domain }}</p>
                         </div>
                         <div class="flex gap-3">
                             <a :href="'#/editor/' + site.domain" class="text-blue-600 hover:underline text-sm">Editar conteúdo</a>
@@ -208,7 +208,15 @@
                             <legend class="font-bold px-1">Configuração</legend>
                             <div v-for="f in editorFields('site')" :key="f.path">
                                 <label :for="'f-' + f.path" class="block text-gray-700 font-bold mb-1">{{ f.label }}</label>
-                                <input :id="'f-' + f.path" :value="getByPath(editor.model, f.path)" @input="setByPath(editor.model, f.path, $event.target.value); clearError(f.path)" type="text" class="shadow border rounded w-full py-2 px-3"
+                                <div v-if="f.type === 'color'" class="flex items-center gap-3">
+                                    <input :id="'f-' + f.path" type="color" :value="colorForPicker(getByPath(editor.model, f.path))"
+                                           @input="setByPath(editor.model, f.path, $event.target.value); clearError(f.path)"
+                                           class="h-10 w-16 p-1 border rounded cursor-pointer" :class="editorError(f.path) ? 'border-red-500' : ''"
+                                           :aria-invalid="editorError(f.path) ? 'true' : 'false'"
+                                           :aria-describedby="editorError(f.path) ? 'err-' + f.path : 'val-' + f.path">
+                                    <code :id="'val-' + f.path" class="text-sm text-gray-600" aria-live="polite">{{ colorForPicker(getByPath(editor.model, f.path)) }}</code>
+                                </div>
+                                <input v-else :id="'f-' + f.path" :value="getByPath(editor.model, f.path)" @input="setByPath(editor.model, f.path, $event.target.value); clearError(f.path)" type="text" class="shadow border rounded w-full py-2 px-3"
                                        :class="editorError(f.path) ? 'border-red-500' : ''" :aria-invalid="editorError(f.path) ? 'true' : 'false'"
                                        :aria-describedby="editorError(f.path) ? 'err-' + f.path : null">
                                 <p v-if="editorError(f.path)" :id="'err-' + f.path" class="text-red-600 text-sm mt-1">{{ editorError(f.path) }}</p>
@@ -273,7 +281,11 @@
                     </form>
 
                     <div class="border rounded overflow-hidden bg-white">
-                        <p class="text-sm text-gray-600 p-2 border-b">Pré-visualização (não publicada)</p>
+                        <p class="text-sm text-gray-600 p-2 border-b flex flex-wrap justify-between gap-2">
+                            <span>Pré-visualização (não publicada)</span>
+                            <span role="status" aria-live="polite" data-testid="preview-state" :data-state="editor.previewState"
+                                  :class="['invalid','stale','error'].includes(editor.previewState) ? 'text-amber-700' : 'text-gray-500'">{{ previewStateText }}</span>
+                        </p>
                         <iframe v-if="editor.previewUrl" :key="editor.previewUrl" :src="editor.previewUrl" title="Pré-visualização do site (não publicada)" class="w-full" style="height: 70vh"></iframe>
                         <p v-else class="text-gray-500 p-4 text-sm">Clique em “Pré-visualizar” para ver as alterações antes de salvar.</p>
                     </div>
@@ -287,7 +299,7 @@
                     <button v-for="tpl in templates" :key="tpl.name" type="button" @click="selectedTemplate = tpl.name"
                             :class="selectedTemplate === tpl.name ? 'border-blue-600 ring-2 ring-blue-200' : 'border-gray-200'"
                             class="text-left p-4 border rounded hover:shadow">
-                        <h3 class="font-semibold">{{ tpl.name }}</h3>
+                        <h3 class="font-semibold">{{ templateTitle(tpl.name) }}</h3>
                         <p class="text-sm text-gray-600">{{ tpl.description }}</p>
                     </button>
                 </div>
@@ -324,7 +336,7 @@
                             <label for="import-template" class="block text-gray-700 font-bold mb-1">Template</label>
                             <select id="import-template" v-model="importPreview.template" @change="remapImport"
                                     class="shadow border rounded w-full py-2 px-3" :disabled="importBusy">
-                                <option v-for="tpl in templates" :key="tpl.name" :value="tpl.name">{{ tpl.name }}</option>
+                                <option v-for="tpl in templates" :key="tpl.name" :value="tpl.name">{{ tpl.title || tpl.name }}</option>
                             </select>
                         </div>
                         <div>
@@ -437,7 +449,7 @@
 </div>
 
 <script>
-const { createApp, ref, reactive, onMounted, computed } = Vue
+const { createApp, ref, reactive, onMounted, computed, watch } = Vue
 
 createApp({
     setup() {
@@ -635,6 +647,11 @@ createApp({
             else handleFailure(result)
         }
 
+        // Display name of a template (Portuguese title from the catalog), falling back to its identifier.
+        const templateTitle = (name) => {
+            const tpl = templates.value.find(t => t.name === name)
+            return (tpl && tpl.title) || name
+        }
         const loadTemplates = async () => {
             const result = await api('/api/templates')
             if (result.ok) templates.value = result.data
@@ -740,6 +757,24 @@ createApp({
             const target = keys.reduce((o, k) => o[k], obj)
             target[last] = value
         }
+        // The native color picker only takes #rrggbb. Convert what the site stores (#rgb, a color name) for
+        // display only, so opening the editor never changes the content. The names mirror NAMED_COLORS in
+        // ai-landing-engine/site_render.py; unknown or empty values fall back to the renderer's default.
+        const DEFAULT_HEADER_COLOR = '#1e3a8a'
+        const NAMED_COLORS = {
+            azul: '#1e3a8a', vermelho: '#dc2626', verde: '#16a34a', amarelo: '#facc15', roxo: '#7c3aed',
+            laranja: '#ea580c', preto: '#111827', branco: '#ffffff', cinza: '#6b7280',
+            blue: '#1e3a8a', red: '#dc2626', green: '#16a34a', purple: '#7c3aed', black: '#111827',
+            white: '#ffffff', gray: '#6b7280', grey: '#6b7280',
+        }
+        const colorForPicker = (value) => {
+            let v = String(value || '').trim().toLowerCase()
+            if (NAMED_COLORS[v]) return NAMED_COLORS[v]
+            if (v && v[0] !== '#') v = '#' + v
+            if (/^#[0-9a-f]{3}$/.test(v)) return '#' + v[1] + v[1] + v[2] + v[2] + v[3] + v[3]
+            if (/^#[0-9a-f]{6}$/.test(v)) return v
+            return DEFAULT_HEADER_COLOR
+        }
         const editorError = (path) => (editor.value && editor.value.errors[path]) || ''
         const clearError = (path) => { if (editor.value) delete editor.value.errors[path] }
         const editorFields = (sectionId) => {
@@ -755,7 +790,8 @@ createApp({
             if (!result.ok) { handleFailure(result); if (result.status === 404) view.value = 'sites'; return }
             const model = JSON.parse(JSON.stringify(result.data.content))
             editor.value = { domain, version: result.data.version, descriptor: result.data.descriptor, model,
-                             original: JSON.stringify(model), errors: {}, formError: '', conflict: false, previewUrl: '', busy: false }
+                             original: JSON.stringify(model), errors: {}, formError: '', conflict: false, previewUrl: '/site/' + encodeURIComponent(domain) + '/index.html',
+                             previewState: 'published', busy: false }
         }
         const reloadEditor = async () => { if (editor.value) await loadEditor(editor.value.domain) }
         const addMenuEntry = () => { editor.value.model.site.menu.push({ label: '', href: '/' }) }
@@ -779,15 +815,84 @@ createApp({
             editor.value.formError = 'Corrija os campos destacados antes de salvar.'
             setTimeout(() => { const first = document.querySelector('[aria-invalid="true"]'); if (first) first.focus() }, 0)
         }
+        // Automatic preview (openspec: add-automatic-editor-preview). A preview is requested a moment after the
+        // owner stops editing, one request at a time; edits made while one runs produce a single follow-up with the
+        // latest content. Field errors found this way are shown without moving the focus, and the last valid
+        // preview stays on screen.
+        const PREVIEW_DELAY_MS = 800
+        let previewTimer = null
+        let previewInFlight = false
+        let previewPending = false
+        const publishedUrl = (domain) => '/site/' + encodeURIComponent(domain) + '/index.html'
+        const previewStateText = computed(() => {
+            const st = editor.value && editor.value.previewState
+            return ({
+                published: 'Mostrando o site publicado.',
+                pending: 'Atualizando…', loading: 'Atualizando…',
+                ready: 'Pré-visualização atualizada.',
+                invalid: 'Corrija os campos destacados. Mostrando a última pré-visualização válida.',
+                stale: 'Pré-visualização não atualizada. Tente novamente em instantes.',
+                error: 'Pré-visualização não atualizada.',
+            })[st] || ''
+        })
+        const runPreview = async (manual) => {
+            const ed = editor.value
+            if (!ed || ed.conflict || view.value !== 'editor') return
+            if (previewInFlight) { previewPending = true; return }
+            previewInFlight = true
+            ed.previewState = 'loading'
+            const sentVersion = ed.version
+            const sentModel = JSON.stringify(ed.model)
+            const result = await api('/api/sites/' + encodeURIComponent(ed.domain) + '/content/preview',
+                                     { method: 'POST', body: JSON.stringify({ version: sentVersion, content: ed.model }) })
+            previewInFlight = false
+            const again = previewPending
+            previewPending = false
+            if (editor.value !== ed) return  // the editor was closed or reloaded meanwhile
+            if (result.ok) {
+                ed.previewUrl = result.data.url; ed.errors = {}; ed.formError = ''
+                ed.previewState = (sentModel === JSON.stringify(ed.model)) ? 'ready' : 'pending'
+            } else if (result.status === 422) {
+                if (manual) { ed.previewState = 'invalid'; applyEditorErrors(result.data.errors) }
+                else { ed.errors = { ...result.data.errors }; ed.previewState = 'invalid' }
+            } else if (result.status === 409) {
+                // A save made while this request ran moves the version; that is not an edit conflict.
+                if (ed.version !== sentVersion) { previewPending = true } else { ed.conflict = true; ed.previewState = 'stale' }
+            } else if (result.status === 429) {
+                ed.previewState = 'stale'
+            } else {
+                ed.previewState = 'error'
+                if (manual) ed.formError = (result.data && result.data.error) || 'Não foi possível gerar a pré-visualização.'
+            }
+            if ((again || previewPending) && !ed.conflict && sentModel !== JSON.stringify(ed.model)) {
+                previewPending = false
+                runPreview(false)
+            } else {
+                previewPending = false
+            }
+        }
+        const schedulePreview = () => {
+            clearTimeout(previewTimer)
+            const ed = editor.value
+            if (!ed || ed.conflict) return
+            if (JSON.stringify(ed.model) === ed.original) {
+                // Back to the saved content: the published site is the right thing to show.
+                ed.previewUrl = publishedUrl(ed.domain); ed.previewState = 'published'; ed.errors = {}
+                return
+            }
+            ed.previewState = 'pending'
+            previewTimer = setTimeout(() => runPreview(false), PREVIEW_DELAY_MS)
+        }
+        // Fires on every change of the editor's content. When the editor itself was replaced (opened or reloaded),
+        // the new content is the saved content and there is nothing to preview yet.
+        watch(() => [editor.value, editor.value ? JSON.stringify(editor.value.model) : null], ([ed], [oldEd]) => {
+            if (!ed || ed !== oldEd) return
+            schedulePreview()
+        })
         const previewEditor = async () => {
-            editor.value.busy = true
-            const result = await api('/api/sites/' + encodeURIComponent(editor.value.domain) + '/content/preview',
-                                     { method: 'POST', body: JSON.stringify(editorPayload()) })
-            editor.value.busy = false
-            if (result.ok) { editor.value.previewUrl = result.data.url; editor.value.formError = ''; editor.value.errors = {}; return }
-            if (result.status === 422) return applyEditorErrors(result.data.errors)
-            if (result.status === 409) { editor.value.conflict = true; return }
-            editor.value.formError = (result.data && result.data.error) || 'Não foi possível gerar a pré-visualização.'
+            // Manual refresh: immediate, and field errors move the focus like a save would.
+            clearTimeout(previewTimer)
+            await runPreview(true)
         }
         const saveEditor = async () => {
             editor.value.busy = true
@@ -911,7 +1016,7 @@ createApp({
         })
 
         return {
-            view, token, user, sites, templates, consents, currentSite, agentResult, frameKey,
+            view, token, user, sites, templates, templateTitle, colorForPicker, previewStateText, consents, currentSite, agentResult, frameKey,
             domains, dnsTargets, siteDomains,
             loading, flash, flashType, recoveryToken, selectedTemplate,
             loginForm, registerForm, recoveryForm, resetForm, profileForm, passwordForm, siteForm, agentForm, domainForm,

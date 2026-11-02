@@ -44,13 +44,23 @@ async function waitFor(evaluate, expr, ms = 15000) {
 }
 
 const results = [];
-const check = (name, ok, detail = "") => results.push({ name, ok, detail });
+const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); if (process.env.BROWSER_TEST_VERBOSE) console.error((ok ? "ok   " : "FAIL ") + name + (detail ? "  (" + detail + ")" : "")); };
 const hasText = (t) => `document.body.innerText.includes(${JSON.stringify(t)})`;
 // The editor labels sit right before their input.
 const setByLabel = (label, value) => `(() => {
   const l = [...document.querySelectorAll('label')].find(x => x.innerText.trim() === ${JSON.stringify(label)});
   if (!l) return false;
   const input = l.nextElementSibling;
+  input.focus();
+  input.value = ${JSON.stringify(value)};
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+})()`;
+const setColorByLabel = (label, value) => `(() => {
+  const l = [...document.querySelectorAll('label')].find(x => x.innerText.trim() === ${JSON.stringify(label)});
+  if (!l) return false;
+  const input = document.getElementById(l.getAttribute('for'));
+  if (!input || input.type !== 'color') return false;
   input.value = ${JSON.stringify(value)};
   input.dispatchEvent(new Event('input', { bubbles: true }));
   return true;
@@ -72,6 +82,35 @@ async function main() {
   await send("Page.navigate", { url: EDGE + "/admin/index.html" });
   await waitFor(evaluate, hasText("Meus sites"));
 
+  // Runs first, while no editor holds unsaved changes (leaving a dirty editor asks for confirmation).
+  // A site whose stored colour is the short form #abc: the picker shows #aabbcc and the form stays clean.
+  const shortSite = await api("/api/sites", { name: "Editor Cor Curta", template: "salon" }, token);
+  const shortDomain = shortSite.data.site.domain;
+  const shortSaved = await api("/api/sites/" + shortDomain + "/content", { version: 1, content: { site: { header: { color: "#abc" } } } }, token, "PUT");
+  check("cor curta #abc salva (pré-condição)", shortSaved.status === 200, JSON.stringify(shortSaved.data).slice(0, 100));
+  await evaluate(`location.hash = '#/editor/${shortDomain}'`);
+  const shortShown = await waitFor(evaluate, `(() => { const i = document.querySelector('input[type=color]'); return !!i && i.value === '#aabbcc'; })()`, 10000);
+  check("cor curta aparece expandida no seletor", shortShown);
+  check("cor curta não marca alterações ao abrir", !(await evaluate(hasText("Há alterações não salvas"))));
+
+  // A published real-estate site viewed under /site/<domain>/ (the panel's path prefix) must load its stylesheet and images
+  // (openspec: fix-site-asset-urls-under-path-prefix). Done before any editor is dirty, then back to the panel.
+  const estate = await api("/api/sites", { name: "Imob UI", template: "real-estate" }, token);
+  const estateDomain = estate.data.site.domain;
+  await send("Page.navigate", { url: EDGE + "/site/" + estateDomain + "/index.html" });
+  await waitFor(evaluate, `document.readyState === 'complete' && document.images.length > 0`, 15000);
+  await waitFor(evaluate, `[...document.images].every(i => i.complete)`, 10000);
+  const sheetsLoaded = await evaluate(`[...document.styleSheets].some(s => { try { return !!s.href && s.cssRules.length > 0; } catch (e) { return false; } })`);
+  check("site publicado sob /site/<dominio>/ aplica o estilo", sheetsLoaded === true);
+  const imagesLoaded = await evaluate(`[...document.images].length > 0 && [...document.images].every(i => i.naturalWidth > 0)`);
+  check("site publicado mostra as imagens de exemplo", imagesLoaded === true);
+  await send("Page.navigate", { url: EDGE + "/site/" + estateDomain + "/imovel/ap-001" });
+  await waitFor(evaluate, `document.readyState === 'complete'`, 15000);
+  const itemStyled = await evaluate(`document.contentType === 'text/html' && [...document.styleSheets].some(s => { try { return !!s.href && s.cssRules.length > 0; } catch (e) { return false; } })`);
+  check("página de imóvel abre como HTML e com estilo", itemStyled === true);
+  await send("Page.navigate", { url: EDGE + "/admin/index.html" });
+  await waitFor(evaluate, hasText("Meus sites"));
+
   // Open the editor from the site list / view link, like a user would.
   await evaluate("location.hash = '#/sites'");
   await waitFor(evaluate, `!!document.querySelector('a[href="#/editor/${domain}"]')`);
@@ -79,11 +118,45 @@ async function main() {
   const opened = await waitFor(evaluate, hasText("Editar conteúdo") && hasText("Cor do cabeçalho"));
   check("editor abre a partir da lista de sites", opened, `hash=${await evaluate("location.hash")}`);
 
+  // The header colour is a picker (not a text box) showing the site's current colour, and opening changes nothing.
+  const pickerInfo = await evaluate(`(() => { const l = [...document.querySelectorAll('label')].find(x => x.innerText.trim() === 'Cor do cabeçalho'); const i = l && document.getElementById(l.getAttribute('for')); return i ? JSON.stringify({ type: i.type, value: i.value }) : ''; })()`);
+  const picker = pickerInfo ? JSON.parse(pickerInfo) : {};
+  check("cor do cabeçalho é um seletor de cor", picker.type === "color", pickerInfo);
+  check("seletor mostra a cor atual do site", /^#[0-9a-f]{6}$/.test(picker.value || ""), pickerInfo);
+  check("abrir o editor não marca alterações", !(await evaluate(hasText("Há alterações não salvas"))));
+
   // Change the header colour and preview: the public page must not change.
-  await evaluate(setByLabel("Cor do cabeçalho (ex.: #7c3aed)", "#123456"));
-  await evaluate(clickButton("Pré-visualizar"));
+  // Opening the editor shows the published site, before any edit (openspec: add-automatic-editor-preview).
+  const openedSrc = await evaluate(`(document.querySelector('main iframe, iframe') || {}).getAttribute ? document.querySelector('iframe').getAttribute('src') : ''`);
+  check("ao abrir, o iframe mostra o site publicado", typeof openedSrc === "string" && openedSrc.includes("/site/" + domain + "/index.html"), String(openedSrc));
+  check("ao abrir, nenhuma pré-visualização foi pedida", !(await evaluate(`performance.getEntriesByType('resource').some(r => r.name.includes('/content/preview'))`)));
+
+  // Editing refreshes the preview on its own: no click on "Pré-visualizar".
+  await evaluate(setColorByLabel("Cor do cabeçalho", "#123456"));
   const previewed = await waitFor(evaluate, `!!document.querySelector('iframe[src*="/site-preview/"]')`, 15000);
-  check("pré-visualização aparece em iframe", previewed);
+  check("pré-visualização aparece em iframe sem clicar", previewed);
+  const autoState = await waitFor(evaluate, `(document.querySelector('[data-testid=preview-state]') || {}).dataset && document.querySelector('[data-testid=preview-state]').dataset.state === 'ready'`, 15000);
+  check("indicador mostra pré-visualização atualizada", autoState);
+  // The manual button still refreshes immediately.
+  await evaluate(clickButton("Pré-visualizar"));
+  const manualOk = await waitFor(evaluate, `document.querySelector('[data-testid=preview-state]').dataset.state === 'ready'`, 15000);
+  check("botão Pré-visualizar continua funcionando", manualOk);
+
+  // Rapid typing is coalesced: at most one request at a time and a preview of the final text.
+  await evaluate(`performance.clearResourceTimings()`);
+  for (let i = 1; i <= 8; i++) {
+    await evaluate(setByLabel("Título do site", "Titulo rapido " + i));
+    await sleep(40);
+  }
+  await waitFor(evaluate, `(() => { const f = document.querySelector('iframe'); return !!f && f.src.includes('/site-preview/') && document.querySelector('[data-testid=preview-state]').dataset.state === 'ready'; })()`, 20000);
+  const previewRequests = await evaluate(`performance.getEntriesByType('resource').filter(r => r.name.includes('/content/preview')).length`);
+  check("digitação rápida não gera um pedido por tecla", previewRequests >= 1 && previewRequests <= 3, "pedidos=" + previewRequests);
+  const finalFrame = await evaluate(`document.querySelector('iframe').src`);
+  const finalHtml = await (await fetch(finalFrame)).text();
+  check("a pré-visualização final mostra o último texto digitado", finalHtml.includes("Titulo rapido 8"));
+  await waitFor(evaluate, `(() => { const f = document.querySelector('iframe[src*="/site-preview/"]'); return !!f && f.contentDocument && f.contentDocument.readyState === 'complete'; })()`, 10000);
+  const previewStyled = await evaluate(`(() => { const f = document.querySelector('iframe[src*="/site-preview/"]'); const d = f && f.contentDocument; return !!d && [...d.styleSheets].some(s => { try { return !!s.href && s.cssRules.length > 0; } catch (e) { return false; } }); })()`);
+  check("pré-visualização aplica o estilo do template", previewStyled === true);
   const publicAfterPreview = await (await fetch(EDGE + "/site/" + domain + "/index.html")).text();
   check("pré-visualização não altera a página pública", publicAfterPreview === originalPage);
 
@@ -95,7 +168,14 @@ async function main() {
   check("página pública mostra a cor salva", publicAfterSave.includes("#123456"));
 
   // Validation: markup in a menu label is reported on that field and nothing is saved.
-  await evaluate(`(() => { const l = [...document.querySelectorAll('label')].find(x => x.innerText.trim() === 'Rótulo'); const input = l.nextElementSibling; input.value = '<b>x</b>'; input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  await evaluate(`(() => { const l = [...document.querySelectorAll('label')].find(x => x.innerText.trim() === 'Rótulo'); const input = l.nextElementSibling; input.focus(); input.value = '<b>x</b>'; input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  // Automatic preview of an invalid field: the error shows on the field, the focus stays, the last good preview stays.
+  const frameBefore = await evaluate(`document.querySelector('iframe').src`);
+  const autoError = await waitFor(evaluate, hasText("não pode conter '<' ou '>'"), 10000);
+  check("campo inválido é apontado sem clicar em nada", autoError);
+  const focusKept = await evaluate(`(() => { const a = document.activeElement; return !!a && a.tagName === 'INPUT' && a.value === '<b>x</b>'; })()`);
+  check("o foco continua no campo que está sendo digitado", focusKept === true);
+  check("a última pré-visualização válida continua visível", (await evaluate(`document.querySelector('iframe').src`)) === frameBefore);
   await evaluate(clickButton("Salvar"));
   const fieldError = await waitFor(evaluate, hasText("não pode conter '<' ou '>'"), 10000);
   check("erro por campo aparece no rótulo do menu", fieldError);

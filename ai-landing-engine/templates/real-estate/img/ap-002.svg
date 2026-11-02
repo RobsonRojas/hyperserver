@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" role="img" aria-label="Imagem ilustrativa de casa">
+  <rect width="640" height="400" fill="#dcfce7"/>
+  <path d="M320 90 130 240h50v100h280V240h50z" fill="#166534" opacity="0.9"/>
+  <rect x="290" y="250" width="60" height="90" fill="#dcfce7"/>
+  <rect x="200" y="250" width="60" height="50" fill="#dcfce7"/>
+  <rect x="380" y="250" width="60" height="50" fill="#dcfce7"/>
+</svg>

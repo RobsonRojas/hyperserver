@@ -423,8 +423,10 @@ inline double rate_limit_window() {
 }
 
 // Returns true when the operation is allowed, consuming one token.
-inline bool rate_limit_local_allow(const std::string& key) {
-    double capacity = rate_limit_max();
+// `scale` multiplies the burst size (and so the refill rate) for operations that are meant to run more
+// often than the default, such as the automatic editor preview; the bucket is still keyed by `key`.
+inline bool rate_limit_local_allow(const std::string& key, double scale = 1.0) {
+    double capacity = rate_limit_max() * scale;
     double window = rate_limit_window();
     if (capacity <= 0.0 || window <= 0.0) return true; // disabled
     double refill = capacity / window;
@@ -829,11 +831,11 @@ inline int64_t monotonic_ms() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-inline bool rate_limit_allow(const std::string& key) {
-    double capacity = rate_limit_max();
+inline bool rate_limit_allow(const std::string& key, double scale = 1.0) {
+    double capacity = rate_limit_max() * scale;
     double window = rate_limit_window();
     if (capacity <= 0.0 || window <= 0.0) return true; // disabled
-    if (!g_rate_shared || !env_flag("RATE_LIMIT_GLOBAL", true)) return rate_limit_local_allow(key);
+    if (!g_rate_shared || !env_flag("RATE_LIMIT_GLOBAL", true)) return rate_limit_local_allow(key, scale);
 
     auto tokens = static_cast<int64_t>(capacity);
     // Refill rate in micro-tokens per second: capacity tokens every `window` seconds.

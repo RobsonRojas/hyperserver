@@ -33,6 +33,19 @@
 #define PORT 8080
 #define NUM_WORKERS 4
 
+// Error responses the edge produces itself carry a Content-Type and a short generic body, so a browser shows a
+// readable error page instead of an empty response (openspec: fix-panel-host-root-and-h3). The text depends only
+// on the status, never on why the request failed, so it reveals nothing about what exists on another host.
+inline std::string error_response(int code, const char* reason, const char* text) {
+    std::string body = std::string(text) + "\n";
+    std::string res = "HTTP/1.1 " + std::to_string(code) + " " + reason +
+                      "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n" + body;
+    api::record_raw_response(code, body.size());
+    return res;
+}
+inline std::string not_found_response() { return error_response(404, "Not Found", "Não encontrado"); }
+
 // Task 2.4: Zero-copy static asset delivery
 std::string content_type_for(const std::string& filepath) {
     auto ends_with = [&](const char* suffix) {
@@ -52,6 +65,14 @@ std::string content_type_for(const std::string& filepath) {
     if (ends_with(".webp")) return "image/webp";
     if (ends_with(".ico")) return "image/x-icon";
     if (ends_with(".woff2")) return "font/woff2";
+    // Generated site pages without an extension (catalog item pages such as imovel/<id>) are HTML.
+    // Limited to the generated-site trees (output/<domain>/..., previews copy the site under .../site/...).
+    {
+        size_t slash = filepath.find_last_of('/');
+        std::string last = slash == std::string::npos ? filepath : filepath.substr(slash + 1);
+        bool in_site_tree = filepath.find("/output/") != std::string::npos || filepath.find("/site/") != std::string::npos;
+        if (in_site_tree && !last.empty() && last.find('.') == std::string::npos) return "text/html; charset=utf-8";
+    }
     return "application/octet-stream";
 }
 
@@ -161,9 +182,7 @@ void serve_static_file(int client_fd, const std::string& filepath, const std::st
     // 404 with no body so we never disclose whether the target file exists.
     int file_fd = variant.path.empty() ? -1 : open(variant.path.c_str(), O_RDONLY);
     if (file_fd < 0) {
-        const char *not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        api::record_raw_response(404, 0);
-        api::send_response(client_fd, not_found);
+        api::send_response(client_fd, not_found_response());
         return;
     }
 
@@ -329,9 +348,7 @@ inline void track_view(const std::string& method, const std::string& domain, con
 }
 
 inline void serve_gone(int client_fd) {
-    const char* gone = "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n";
-    api::record_raw_response(410, 0);
-    api::send_response(client_fd, gone);
+    api::send_response(client_fd, error_response(410, "Gone", "Este site não está mais disponível"));
 }
 
 void worker_process(int server_fd, int worker_slot) {
@@ -471,9 +488,10 @@ void worker_process(int server_fd, int worker_slot) {
             const host_routing::Surface surface = host_routing::classify(host_hdr);
             const bool panel_surface = surface != host_routing::Surface::Site;
             bool legacy_panel_redirect = false;
+            // Panels are served from the root of their own host, with or without enforcement, so opening
+            // https://admin.<domain>/ shows the panel instead of an empty 404.
+            if (panel_surface && path == "/") path = "/admin/index.html";
             if (host_enforced) {
-                // Panels are served from the root of their own host.
-                if (panel_surface && path == "/") path = "/admin/index.html";
                 // The old shared host may send panel visitors to the user panel for a while.
                 const char* legacy_host = std::getenv("LEGACY_PANEL_HOST");
                 legacy_panel_redirect = legacy_host && *legacy_host &&
@@ -507,9 +525,7 @@ void worker_process(int server_fd, int worker_slot) {
             } else if (host_blocked) {
                 // Same neutral 404 for every route a surface does not own: it never reveals
                 // that the route exists on another host.
-                const char* not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-                api::record_raw_response(404, 0);
-                api::send_response(new_socket, not_found);
+                api::send_response(new_socket, not_found_response());
             } else if (path == "/deploy" && method == "POST") {
                 std::string output_root = engine_dir.empty() ? "" : engine_dir + "/output";
                 deploy::handle_deploy(new_socket, request, body, output_root);
@@ -525,9 +541,9 @@ void worker_process(int server_fd, int worker_slot) {
                 }
                 bool via_proxy = !req.header("x-forwarded-for").empty() || !req.header("x-forwarded-proto").empty();
                 bool allowed = !via_proxy && routes::tls_ask_allowed(db, asked);
-                const char* res = allowed ? "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
-                                          : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-                api::record_raw_response(allowed ? 200 : 404, 0);
+                std::string res = allowed ? std::string("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                          : not_found_response();
+                if (allowed) api::record_raw_response(200, 0);
                 api::send_response(new_socket, res);
             } else if (path == "/healthz") {
                 const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nok";
@@ -554,9 +570,7 @@ void worker_process(int server_fd, int worker_slot) {
                 auto db = init_db();
                 User app_user{};
                 if (!routes::auth_user(db, auth_token, app_user)) {
-                    std::string res = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
-                    api::record_raw_response(401, 0);
-                    api::send_response(new_socket, res);
+                    api::send_response(new_socket, error_response(401, "Unauthorized", "Não autorizado"));
                 } else {
                     int user_id = app_user.id;
                     auto role = db.get<Role>(app_user.role_id);
@@ -585,9 +599,7 @@ void worker_process(int server_fd, int worker_slot) {
                             api::record_raw_response(201, res_body.length());
                             api::send_response(new_socket, res);
                         } catch(...) {
-                            std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
-                            api::record_raw_response(400, 0);
-                            api::send_response(new_socket, res);
+                            api::send_response(new_socket, error_response(400, "Bad Request", "Requisição inválida"));
                         }
                     } else if (method == "DELETE") {
                         // Very simple path parsing for id: /api/applications/123
@@ -605,9 +617,7 @@ void worker_process(int server_fd, int worker_slot) {
                             api::record_raw_response(200, 0);
                             api::send_response(new_socket, res);
                         } catch(...) {
-                            std::string res = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
-                            api::record_raw_response(400, 0);
-                            api::send_response(new_socket, res);
+                            api::send_response(new_socket, error_response(400, "Bad Request", "Requisição inválida"));
                         }
                     }
                 }
@@ -640,9 +650,7 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string domain = (slash == std::string::npos) ? rest : rest.substr(0, slash);
                 std::string sub = (slash == std::string::npos) ? "/index.html" : rest.substr(slash);
                 if (engine_dir.empty() || !api::valid_domain(domain)) {
-                    const char* not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-                    api::record_raw_response(404, 0);
-                    api::send_response(new_socket, not_found);
+                    api::send_response(new_socket, not_found_response());
                 } else {
                     std::string resolved = api::safe_join(engine_dir + "/output", domain + sub);
                     if (site_blocked(domain, sub)) {

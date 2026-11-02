@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import http.server
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -43,6 +44,14 @@ class TestCatalogAndInstantiation(SiteTemplateTestBase):
         for tpl in site_render.list_templates():
             self.assertIn("description", tpl)
             self.assertIn("has_catalog", tpl)
+
+    def test_catalog_titles_are_portuguese_and_match_template_json(self):
+        expected = {"landing-page": "Página de apresentação", "real-estate": "Imobiliária", "salon": "Salão de beleza"}
+        for tpl in site_render.list_templates():
+            self.assertTrue(tpl.get("title"), tpl["name"])
+            if tpl["name"] in expected:
+                self.assertEqual(tpl["title"], expected[tpl["name"]])
+            self.assertEqual(site_render.get_template_meta(tpl["name"]).get("title"), tpl["title"])
 
     def test_instantiate_produces_assets(self):
         site_dir = self.instantiate()
@@ -120,7 +129,7 @@ class TestServerSideRendering(SiteTemplateTestBase):
     def test_item_links_resolve_to_generated_pages(self):
         site_dir = self.instantiate()
         html = self.read(os.path.join(site_dir, "index.html"))
-        self.assertIn('href="/imovel/ap-001"', html)
+        self.assertIn('href="imovel/ap-001"', html)
         self.assertTrue(os.path.isfile(os.path.join(site_dir, "imovel", "ap-001")))
 
     def test_landing_and_salon_render_from_data(self):
@@ -225,3 +234,78 @@ class TestEndToEnd(SiteTemplateTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAssetUrlsWorkUnderAnyPrefix(SiteTemplateTestBase):
+    """Generated pages must not depend on being served from the host root
+    (openspec: fix-site-asset-urls-under-path-prefix)."""
+
+    ROOT_REF = re.compile(r'\b(?:href|src)="/(?!/)')
+
+    def pages(self, template):
+        site_dir = self.instantiate(template, domain=f"{template}.example.test")
+        out = {}
+        for root, _dirs, files in os.walk(site_dir):
+            for fname in files:
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, site_dir).replace(os.sep, "/")
+                if fname.endswith((".br", ".gz")):
+                    continue
+                with open(full, encoding="utf-8", errors="replace") as fh:
+                    out[rel] = fh.read()
+        return site_dir, out
+
+    def test_pages_have_no_root_relative_references(self):
+        for tpl in site_render.list_templates():
+            _dir, pages = self.pages(tpl["name"])
+            for rel, content in pages.items():
+                if content.lstrip().startswith("<!DOCTYPE html"):
+                    self.assertIsNone(self.ROOT_REF.search(content), f"{tpl['name']}:{rel}")
+
+    def test_references_follow_page_depth(self):
+        _dir, pages = self.pages("real-estate")
+        home, item = pages["index.html"], pages["imovel/ap-001"]
+        self.assertIn('href="style.css"', home)
+        self.assertIn('src="app.js"', home)
+        self.assertIn('href="imovel/ap-001"', home)
+        self.assertIn('href="../style.css"', item)
+        self.assertIn('href="../index.html"', item)
+        self.assertIn('src="../img/ap-001.svg"', item)
+
+    def test_external_links_anchors_and_schemes_are_untouched(self):
+        html = ('<a href="https://example.com/x">a</a><a href="#contato">b</a><a href="mailto:a@b.c">c</a>'
+                '<a href="//cdn.example.com/x.js">d</a><a href="tel:+551100000000">e</a>')
+        self.assertEqual(site_render.relativize_html(html, "imovel/ap-001"), html)
+
+    def test_root_reference_rewrites(self):
+        self.assertEqual(site_render.relativize_html('<a href="/">x</a>', "index.html"), '<a href="./">x</a>')
+        self.assertEqual(site_render.relativize_html('<a href="/">x</a>', "imovel/a"), '<a href="../">x</a>')
+        self.assertEqual(site_render.relativize_html('<img src="/img/a.svg">', "index.html"), '<img src="img/a.svg">')
+
+    def test_embedded_data_keeps_its_original_values(self):
+        _dir, pages = self.pages("real-estate")
+        data = site_render.extract_data(pages["index.html"])
+        self.assertEqual(data["site"]["menu"][0]["href"], "/index.html")
+        self.assertEqual(data["items"][0]["image"], "/img/ap-001.svg")
+
+    def test_sample_images_exist_in_the_site(self):
+        site_dir, _pages = self.pages("real-estate")
+        data = site_render.read_site_data(site_dir)
+        for item in data["items"]:
+            self.assertTrue(os.path.isfile(os.path.join(site_dir, item["image"].lstrip("/"))), item["image"])
+
+    def test_rerender_all_upgrades_existing_sites(self):
+        site_dir = self.instantiate("real-estate", domain="old.example.test")
+        # Simulate a site generated before this change: root-relative HTML and the missing .jpg images.
+        index = os.path.join(site_dir, "index.html")
+        with open(index, encoding="utf-8") as fh:
+            old = fh.read().replace('href="style.css"', 'href="/style.css"').replace(".svg", ".jpg")
+        with open(index, "w", encoding="utf-8") as fh:
+            fh.write(old)
+        results = site_render.rerender_all(os.path.dirname(site_dir))
+        self.assertEqual([r["status"] for r in results], ["ok"])
+        with open(index, encoding="utf-8") as fh:
+            new = fh.read()
+        self.assertIn('href="style.css"', new)
+        self.assertNotIn(".jpg", new)
+        self.assertTrue(os.path.isfile(os.path.join(site_dir, "img", "ap-001.svg")))

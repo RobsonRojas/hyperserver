@@ -82,6 +82,25 @@ class StaticServingTests(unittest.TestCase):
     def page(self, path="index.html", headers=None):
         return get(f"/site/{self.domain}/{path}", headers)
 
+    def test_item_page_without_extension_is_html(self):
+        # openspec: fix-site-asset-urls-under-path-prefix (generated pages without an extension are HTML)
+        status, headers, body = self.page("imovel/ap-001")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
+        self.assertIn(b"Apartamento 2 quartos", body)
+
+    def test_site_assets_and_sample_images_are_served_under_the_site_prefix(self):
+        # The page references its files relatively, so they must resolve under /site/<domain>/.
+        status, headers, body = self.page("index.html")
+        self.assertEqual(status, 200)
+        self.assertIn(b'href="style.css"', body)
+        self.assertNotIn(b'href="/style.css"', body)
+        for path, ctype in (("style.css", "text/css"), ("app.js", "application/javascript"),
+                            ("img/ap-001.svg", "image/svg+xml")):
+            status, headers, _ = self.page(path)
+            self.assertEqual(status, 200, path)
+            self.assertTrue(headers["content-type"].startswith(ctype), (path, headers["content-type"]))
+
     def test_brotli_is_preferred_over_gzip(self):
         status, headers, body = self.page(headers={"Accept-Encoding": "gzip, br"})
         self.assertEqual(status, 200)

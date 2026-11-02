@@ -6,9 +6,18 @@
       "color": "#0f766e"
     },
     "menu": [
-      { "label": "Início", "href": "/index.html" },
-      { "label": "Imóveis", "href": "#catalogo" },
-      { "label": "Contato", "href": "#contato" }
+      {
+        "label": "Início",
+        "href": "/index.html"
+      },
+      {
+        "label": "Imóveis",
+        "href": "#catalogo"
+      },
+      {
+        "label": "Contato",
+        "href": "#contato"
+      }
     ],
     "texts": {
       "hero_title": "Encontre o imóvel dos seus sonhos",
@@ -24,7 +33,7 @@
       "title": "Apartamento 2 quartos",
       "price": "R$ 420.000",
       "address": "Rua das Flores, 120 - Centro",
-      "image": "/img/ap-001.jpg",
+      "image": "/img/ap-001.svg",
       "description": "Apartamento de 68m², 2 quartos, 1 suíte e 1 vaga de garagem."
     },
     {
@@ -32,7 +41,7 @@
       "title": "Casa 3 quartos com quintal",
       "price": "R$ 680.000",
       "address": "Av. Brasil, 900 - Jardim América",
-      "image": "/img/ap-002.jpg",
+      "image": "/img/ap-002.svg",
       "description": "Casa de 140m² em terreno de 300m², com quintal e churrasqueira."
     },
     {
@@ -40,7 +49,7 @@
       "title": "Cobertura vista mar",
       "price": "R$ 1.250.000",
       "address": "Rua da Praia, 45 - Beira-Mar",
-      "image": "/img/ap-003.jpg",
+      "image": "/img/ap-003.svg",
       "description": "Cobertura duplex de 210m² com terraço e vista panorâmica do mar."
     }
   ]
