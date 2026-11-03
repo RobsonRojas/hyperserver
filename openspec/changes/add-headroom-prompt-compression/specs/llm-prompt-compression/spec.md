@@ -5,32 +5,36 @@ Reduz os tokens do inventário enviado ao LLM do customizador sem comprometer a 
 ## ADDED Requirements
 
 ### Requirement: Compression is optional and off by default
-The system SHALL send exactly the request it sends today unless prompt compression is explicitly enabled, and SHALL work without the compression package installed.
+The system SHALL send exactly the request it sends today unless prompt compression is explicitly enabled, SHALL offer a mode that only serialises the inventory compactly without any extra package, and SHALL work without the compression package installed.
 
 #### Scenario: Default
 - **WHEN** compression is not enabled
 - **THEN** the request to the provider is byte-identical to a request built without the feature
 
+#### Scenario: Compact mode
+- **WHEN** the compact mode is enabled
+- **THEN** the inventory is serialised without spaces, carries the same data, and no extra package is needed
+
 #### Scenario: Package missing
 - **WHEN** compression is enabled but the package is not installed
 - **THEN** the customization proceeds with the original inventory and the usage log records that compression was unavailable
 
-### Requirement: Only the inventory is compressed
-The system SHALL compress only the site inventory part of the user message, and only when it exceeds a configured minimum size, and SHALL NOT alter the system prompt, the tool catalog or the user's instruction.
+### Requirement: Only the item list is compressed
+The system SHALL pass only the catalog item list of the inventory to the compression library, and only when the inventory exceeds a configured minimum size, and SHALL NOT alter the system prompt, the tool catalog, the user's instruction, the menu, the text keys or the file names.
 
 #### Scenario: Small inventory
 - **WHEN** the inventory is below the minimum size
-- **THEN** it is sent unchanged and no compression runs
+- **THEN** it is sent unchanged and the library is not run
 
 #### Scenario: Large inventory
 - **WHEN** the inventory exceeds the minimum size
-- **THEN** only the inventory is compressed and the instruction is sent verbatim
+- **THEN** only the item list is compressed and the instruction, menu, keys and file names are sent verbatim
 
-### Requirement: Exact identifiers survive or the original is used
-The system SHALL verify that every item identifier, menu link, text key and file name of the original inventory, and the instruction text, appear verbatim in the compressed request, and SHALL send the original inventory when any is missing, when compression fails, or when it exceeds its time limit.
+### Requirement: Exact items survive or the original is used
+The system SHALL verify that every catalog item of the original inventory comes back with the exact identifier and the exact title and that the count matches, and SHALL send the original inventory when any item is altered or missing, when compression fails, or when it exceeds its time limit.
 
 #### Scenario: Identifier lost
-- **WHEN** the compressed inventory is missing an item identifier
+- **WHEN** the compressed item list is missing an identifier or alters a title
 - **THEN** the original inventory is sent and the event is logged
 
 #### Scenario: Compressor error

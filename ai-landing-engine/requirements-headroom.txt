@@ -1,0 +1,6 @@
+# Optional: prompt compression for the LLM customizer (openspec: add-headroom-prompt-compression).
+# NOT part of requirements.txt. Install on the engine's Python only when LLM_COMPRESSION=headroom is wanted:
+#     python3 -m pip install -r requirements-headroom.txt
+# Base package only: no [ml] or [all] extras (they bring PyTorch). Checked on Python 3.12 and 3.14.7.
+# It pulls litellm, tiktoken and pydantic (about 305 MB installed); removing this file's packages turns the mode off safely.
+headroom-ai==0.42.0

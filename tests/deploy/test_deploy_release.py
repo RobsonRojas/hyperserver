@@ -22,7 +22,7 @@ import urllib.request
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DEPLOY = os.path.join(REPO, "ops", "deploy-release.sh")
 ROLLBACK = os.path.join(REPO, "ops", "rollback.sh")
-PORT = int(os.environ.get("TEST_DEPLOY_PORT", "18190"))
+PORT = int(os.environ.get("TEST_DEPLOY_PORT", "18420"))  # not 18190: tests/test_plans.py uses that one and may still be shutting down
 
 STUB = textwrap.dedent("""\
     #!/usr/bin/env python3

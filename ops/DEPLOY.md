@@ -356,3 +356,11 @@ O link do e-mail abre uma página de confirmação (o `GET` não muda nada, porq
 o botão faz o `POST` e há "voltar a receber". Os relatórios levam `List-Unsubscribe` e `List-Unsubscribe-Post`
 (um clique no cliente de e-mail). O relatório soma também os eventos ainda não consolidados, então o último dia do
 mês entra mesmo quando o envio roda no dia 1.
+
+## Compressão do prompt do customizador de LLM
+
+Desligada (`LLM_COMPRESSION=off`). `compact` reduz cerca de 15% dos tokens de entrada sem dependência; `headroom` só
+depois de `python3 tests/run_eval.py --compare-compression` com chave real dizer `ENABLE` (a biblioteca ocupa cerca de
+305 MB: `pip install -r ai-landing-engine/requirements-headroom.txt`, fora do `requirements.txt` padrão). O `verify` tem a
+seção "llm compression" e só avisa. Detalhes, medições e privacidade em `ai-landing-engine/LLM_SETUP.md` (3.5).
+Reverter: `LLM_COMPRESSION=off` no `edge.env` e reiniciar.

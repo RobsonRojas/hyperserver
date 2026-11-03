@@ -139,6 +139,79 @@ tail -n 5 ai-landing-engine/llm_usage.jsonl | python3 -m json.tool --json-lines
 
 Cada linha traz: `path` (primary/fallback), `tool`, `ok`, `latency_ms`, `tokens_in/out`, `cost_estimate_usd`, `retry_count`, `schema_reject` e `site_hash` (nunca o conteúdo do site). As instruções que mais caem em `noop` indicam as próximas ferramentas a implementar.
 
+## 3.5 Compressão do prompt (opcional, desligada por padrão)
+
+Cada instrução envia ao provedor o prompt de sistema, o catálogo de ferramentas e o inventário do site. Só o inventário
+cresce com o catálogo do cliente, então só ele é tocado; a instrução, o prompt de sistema e as ferramentas nunca mudam.
+
+`LLM_COMPRESSION` escolhe o modo:
+
+| Modo | O que faz | Dependência |
+| --- | --- | --- |
+| `off` (padrão) | A requisição é exatamente a de antes. | nenhuma |
+| `compact` | Serializa o inventário sem espaços. Nunca falha. | nenhuma |
+| `headroom` | `compact` mais a biblioteca [Headroom](https://github.com/headroomlabs-ai/headroom) na lista de itens, só quando o inventário passa de `LLM_COMPRESSION_MIN_TOKENS` (800, estimado a 4 caracteres por token). | `requirements-headroom.txt` |
+
+`LLM_COMPRESSION_TIMEOUT_MS` (1500) limita o tempo da biblioteca: a primeira chamada de cada processo leva de 0,2 a 0,3 s
+(aquecimento) e, como cada customização roda em um processo novo, isso vale em toda chamada. Estourou o limite, a
+requisição segue com o inventário original.
+
+### O que foi medido (Headroom 0.42.0, `tiktoken` cl100k_base, catálogo imobiliário de exemplo)
+
+Tokens só da lista de itens (id e título):
+
+| Itens | Formato de hoje | JSON compacto | Com Headroom |
+| ---: | ---: | ---: | ---: |
+| 10 | 272 | 232 | 232 |
+| 50 | 1342 | 1142 | 950 |
+| 200 | 5355 | 4555 | 3763 |
+| 500 | 13380 | 11380 | 9388 |
+
+Na requisição inteira (`python3 tests/measure_prompt_tokens.py`): cerca de **15%** a menos na mensagem do usuário só com
+`compact` e cerca de **24%** com `headroom` a partir de 50 itens; com 3 itens a biblioteca não faz nada. Em dinheiro é
+pouco: a 50 itens são cerca de 390 tokens por pedido além do `compact`, a 200 itens cerca de 790. O número que vale é o
+`tokens_in` que o provedor reporta no log de uso, não esta estimativa (o estimador de 4 caracteres por token mostra 5%
+onde o tokenizador real mostra 15%).
+
+Achados que moldaram o desenho:
+
+- A biblioteca **não altera mensagens de usuário**, nem com JSON puro; só comprime resultados de ferramenta. Por isso o
+  inventário é entregue a ela como um resultado de ferramenta descartável e o texto comprimido volta para a mensagem original.
+- Ela troca a lista de objetos por uma tabela (`[50]{id:string,title:string}` e linhas `id,título`), preservando ids e
+  títulos simples, mas **altera títulos com aspas, vírgula, tabulação ou quebra de linha**.
+- Na lista de **arquivos** ela corta entradas (18 de 45 mantidas) e deixa um marcador `<<ccr:…>>` de recuperação que o
+  modelo não sabe usar. Por isso a lista de arquivos, o menu, as chaves de texto e a instrução nunca passam por ela.
+- Cada item precisa voltar como a linha exata `id,título`; se um só mudar, a requisição original é enviada e o motivo
+  vai para o log (`fallback_reason`). Catálogos com títulos "difíceis" simplesmente não são comprimidos.
+
+### Decisão e como ligar
+
+- **`compact` é seguro para ligar já**: sem dependência, sem risco, cerca de 15%.
+- **`headroom` só deve ser ligado depois da avaliação com chave real**, que não foi feita (não havia chave de API na
+  máquina de desenvolvimento). Em um ambiente com `ANTHROPIC_API_KEY`:
+
+  ```bash
+  python3 -m pip install -r requirements-headroom.txt     # ocupa cerca de 305 MB (puxa litellm, tiktoken, pydantic)
+  python3 tests/run_eval.py --compare-compression         # 124 instruções, catálogo de 60 itens, com e sem
+  ```
+
+  A regra de aceitação está no relatório: **sem queda** de acerto de ferramenta nem de validade do esquema, compressão
+  aplicada em pelo menos 90% das chamadas e pelo menos 10% menos tokens de entrada. Qualquer outro resultado imprime
+  `KEEP OFF`. A economia pequena sobre o `compact` pode muito bem levar a essa decisão.
+- Medir o seu próprio uso: `python3 tests/measure_prompt_tokens.py --usage-log /var/log/superserver/llm_usage.jsonl`
+  mostra chamadas e `tokens_in` por dia.
+- **Reverter**: `LLM_COMPRESSION=off` (imediato, sem deploy) e, se quiser, desinstalar o pacote.
+
+### Privacidade
+
+Nada novo sai do servidor: a compressão roda dentro do processo do motor, sem rede, e o provedor recebe o mesmo dado,
+menor. Antes de importar a biblioteca o motor força `HEADROOM_OFFLINE=1`, `HEADROOM_TELEMETRY=off`, `HEADROOM_BEACON=off`,
+`HEADROOM_UPDATE_CHECK=off` e `DO_NOT_TRACK=1`, porque ela envia por padrão um sinal anônimo de uso e consulta o PyPI
+uma vez por dia. Não há novo subprocessador. O log de uso guarda apenas `compression` (`off`, `compact`, `applied`,
+`skipped_small`, `fallback` ou `unavailable`), `tokens_saved_estimate` e `fallback_reason`, nunca conteúdo do site.
+`./ops/setup-and-deploy.sh verify` tem a seção "llm compression" (pacote instalado, versão igual à fixada, compressão de
+teste exata) e só avisa: sem o pacote o customizador funciona do mesmo jeito.
+
 ## 4. Solução de problemas
 
 | Sintoma | Causa provável | Ação |

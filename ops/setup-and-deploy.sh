@@ -366,6 +366,19 @@ do_verify() {
     vwarn "payment checks skipped: no active release or no env file"
   fi
 
+  echo "== llm compression"
+  if [ -L "$cur" ] && as_root test -f "$ENV_FILE"; then
+    local cline
+    while IFS= read -r cline; do
+      case "$cline" in
+        PASS\ *) ok "${cline#PASS }" ;;
+        WARN\ *) vwarn "${cline#WARN }" ;;
+        FAIL\ *) fail "${cline#FAIL }" ;;
+        SKIP\ *) ok "${cline#SKIP }" ;;
+      esac
+    done < <(as_root cat "$ENV_FILE" | python3 -B "$APP_ROOT/ops/verify_compression.py" --engine-dir "$rel/ai-landing-engine" 2>/dev/null || echo "WARN compression checks could not run")
+  fi
+
   if command -v journalctl >/dev/null; then
     local errs; errs="$(journalctl -u "$SERVICE" --since '-10 min' -p err --no-pager -q 2>/dev/null | wc -l)"
     [ "$errs" -eq 0 ] && ok "no error-level journal entries in the last 10 min" || vwarn "$errs error-level journal entries in the last 10 min: journalctl -u $SERVICE -p err"

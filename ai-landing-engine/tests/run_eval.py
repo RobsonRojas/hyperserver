@@ -14,6 +14,7 @@ Modes (combine freely):
 Usage:
     python3 tests/run_eval.py --mode deterministic --mode contract   # CI
     python3 tests/run_eval.py --mode live                            # with keys
+    python3 tests/run_eval.py --compare-compression                  # live, compression off vs on (needs headroom-ai)
 
 Exit code is non-zero when any gate fails. See
 openspec/changes/add-llm-customizer (tasks 4.1/4.2) and
@@ -36,6 +37,7 @@ if ENGINE_DIR not in sys.path:
 import jsonschema  # noqa: E402
 
 import llm_adapter  # noqa: E402
+import prompt_compression  # noqa: E402
 import site_agent  # noqa: E402
 import site_render  # noqa: E402
 
@@ -143,21 +145,42 @@ def run_contract(entries: list[dict]) -> tuple[bool, str]:
     return ok, report
 
 
+def pad_inventory(inventory: dict, extra_items: int) -> dict:
+    """The inventory of a larger catalog: the real items first, then synthetic ones. Only the inventory grows (the site and
+    the golden instructions are unchanged), which is what makes prompt compression worth measuring."""
+    if extra_items <= 0:
+        return inventory
+    padded = json.loads(json.dumps(inventory))
+    hoods = ["Centro", "Jardim América", "Vila Nova", "Boa Vista"]
+    padded["item_ids"] = list(padded.get("item_ids", [])) + [
+        {"id": f"zz-{i:03d}", "title": f"Apartamento {2 + i % 3} quartos no bairro {hoods[i % 4]} #{i}"} for i in range(extra_items)]
+    return padded
+
+
 def run_live(entries: list[dict]) -> tuple[bool, str]:
+    result = score_live(entries)
+    return result["ok"], result["report"]
+
+
+def score_live(entries: list[dict], extra_items: int = 0) -> dict:
+    """Live scoring. Returns the numbers as well as the report, so two runs can be compared."""
     if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("GOOGLE_AI_API_KEY")):
-        return False, "live: no API key configured (set ANTHROPIC_API_KEY or GOOGLE_AI_API_KEY)"
+        return {"ok": False, "report": "live: no API key configured (set ANTHROPIC_API_KEY or GOOGLE_AI_API_KEY)",
+                "accuracy": 0.0, "schema_rate": 0.0, "tokens_in": 0, "calls": 0, "applied": 0}
 
     root = tempfile.mkdtemp(prefix="eval-live-")
     correct = 0
     scored = 0
     schema_valid = 0
     llm_calls = 0
+    tokens_in = 0
+    applied = 0
     noop_correct = 0
     noop_total = 0
     misses = []
     try:
         fixture = make_fixture(root)
-        inventory = llm_adapter.build_inventory(fixture)
+        inventory = pad_inventory(llm_adapter.build_inventory(fixture), extra_items)
         for entry in entries:
             if entry["expect"] == "deterministic":
                 continue  # live scoring covers LLM-reachable instructions only
@@ -167,6 +190,9 @@ def run_live(entries: list[dict]) -> tuple[bool, str]:
                 )
                 llm_calls += 1
                 schema_valid += 1
+                tokens_in += result.get("tokens_in", 0)
+                if prompt_compression.build(entry["instruction"], inventory, llm_adapter._plain_user_content).info["compression"] == "applied":
+                    applied += 1
             except llm_adapter.LLMInterpretError:
                 llm_calls += 1
                 misses.append(f"{entry['id']}: schema reject")
@@ -208,7 +234,62 @@ def run_live(entries: list[dict]) -> tuple[bool, str]:
     )
     if misses:
         report += "\n  " + "\n  ".join(misses[:15])
-    return ok, report
+    return {"ok": ok, "report": report, "accuracy": accuracy, "schema_rate": schema_rate, "tokens_in": tokens_in,
+            "calls": llm_calls, "applied": applied}
+
+
+# Acceptance rule for enabling prompt compression (openspec: add-headroom-prompt-compression, 5.2): no loss of tool accuracy
+# or of schema validity, compression actually applied, and at least this much saved on a large catalog.
+COMPRESSION_MIN_SAVING = 0.10
+COMPRESSION_MIN_APPLIED = 0.90
+COMPRESSION_CATALOG_ITEMS = 60
+
+
+def decide_compression(baseline: dict, compressed: dict) -> tuple[bool, str]:
+    """Pure decision from two scored runs (off, then compression on). Returns (enable, explanation)."""
+    if baseline["calls"] == 0 or compressed["calls"] == 0:
+        return False, "no live calls were made: nothing to compare"
+    saving = 1 - compressed["tokens_in"] / baseline["tokens_in"] if baseline["tokens_in"] else 0.0
+    applied = compressed["applied"] / compressed["calls"]
+    reasons = []
+    if compressed["accuracy"] < baseline["accuracy"]:
+        reasons.append(f"tool accuracy fell from {baseline['accuracy']:.1%} to {compressed['accuracy']:.1%}")
+    if compressed["schema_rate"] < baseline["schema_rate"]:
+        reasons.append(f"schema validity fell from {baseline['schema_rate']:.1%} to {compressed['schema_rate']:.1%}")
+    if applied < COMPRESSION_MIN_APPLIED:
+        reasons.append(f"compression was applied on only {applied:.0%} of calls (needs {COMPRESSION_MIN_APPLIED:.0%}); the guard falls back too often")
+    if saving < COMPRESSION_MIN_SAVING:
+        reasons.append(f"input tokens fell only {saving:.1%} (needs {COMPRESSION_MIN_SAVING:.0%})")
+    if reasons:
+        return False, "KEEP OFF: " + "; ".join(reasons)
+    return True, f"ENABLE: accuracy {baseline['accuracy']:.1%} -> {compressed['accuracy']:.1%}, input tokens -{saving:.1%}, applied on {applied:.0%} of calls"
+
+
+def run_compression_comparison(entries: list[dict], items: int = COMPRESSION_CATALOG_ITEMS) -> tuple[bool, str]:
+    """Live run of the golden set with compression off and with it on, over a large catalog, and the decision.
+    Fails (non-zero exit) only on a regression; 'keep off' because the saving is small is a decision, not a failure."""
+    saved = {k: os.environ.get(k) for k in ("LLM_COMPRESSION", "LLM_COMPRESSION_MIN_TOKENS")}
+    try:
+        os.environ["LLM_COMPRESSION_MIN_TOKENS"] = saved["LLM_COMPRESSION_MIN_TOKENS"] or "800"
+        os.environ["LLM_COMPRESSION"] = "off"
+        baseline = score_live(entries, extra_items=items)
+        os.environ["LLM_COMPRESSION"] = "headroom"
+        compressed = score_live(entries, extra_items=items)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    if baseline["calls"] == 0:
+        return False, baseline["report"]
+    enable, why = decide_compression(baseline, compressed)
+    regression = compressed["accuracy"] < baseline["accuracy"] or compressed["schema_rate"] < baseline["schema_rate"]
+    report = (f"compression comparison over a {items}-item catalog ({baseline['calls']} calls each)\n"
+              f"  off      : accuracy {baseline['accuracy']:.1%}, schema-valid {baseline['schema_rate']:.1%}, input tokens {baseline['tokens_in']}\n"
+              f"  headroom : accuracy {compressed['accuracy']:.1%}, schema-valid {compressed['schema_rate']:.1%}, input tokens {compressed['tokens_in']}, "
+              f"applied {compressed['applied']}/{compressed['calls']}\n  {why}")
+    return not regression, report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -219,7 +300,18 @@ def main(argv: list[str] | None = None) -> int:
         choices=["deterministic", "contract", "live"],
         help="mode(s) to run; default: deterministic + contract",
     )
+    parser.add_argument(
+        "--compare-compression",
+        action="store_true",
+        help="live: run the golden set with prompt compression off and on over a large catalog, and print the decision",
+    )
+    parser.add_argument("--catalog-items", type=int, default=COMPRESSION_CATALOG_ITEMS, help="catalog size for --compare-compression")
     args = parser.parse_args(argv)
+    if args.compare_compression:
+        ok, report = run_compression_comparison(load_entries(), items=args.catalog_items)
+        print(report)
+        print("COMPARISON DONE" if ok else "COMPARISON FAILED (regression or no live calls)")
+        return 0 if ok else 1
     modes = args.mode or ["deterministic", "contract"]
 
     entries = load_entries()

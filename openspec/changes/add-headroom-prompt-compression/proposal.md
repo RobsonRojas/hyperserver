@@ -4,8 +4,8 @@ Cada instrução do customizador envia ao provedor o prompt de sistema, o catál
 
 ## What Changes
 
-- Módulo opcional `prompt_compression.py` que, quando `LLM_COMPRESSION=headroom`, comprime somente o inventário da mensagem do usuário, depois de o inventário passar do limite mínimo de tamanho.
-- Garantia de exatidão: se qualquer id de item, href de menu, chave de texto, nome de arquivo ou a instrução do usuário não sobreviver literalmente, ou se a compressão falhar ou demorar, o pedido segue com o inventário original. A compressão nunca impede nem altera uma customização.
+- Módulo `prompt_compression.py` com três modos em `LLM_COMPRESSION`: `off` (padrão, requisição idêntica à de hoje), `compact` (só JSON compacto, sem dependência) e `headroom` (compacto mais a biblioteca na lista de itens, acima de um tamanho mínimo). A biblioteca recebe apenas a lista de itens: medido, ela corta entradas da lista de arquivos e substitui por um marcador de recuperação que o modelo não sabe usar.
+- Garantia de exatidão: menu, chaves de texto, nomes de arquivo e instrução nunca passam pela biblioteca (são copiados como estão). Cada item volta como a linha exata `id,título` ou a compressão é descartada, e se ela falhar, faltar o pacote ou demorar, o pedido segue com o inventário original. A compressão nunca impede nem altera uma customização.
 - Desligado por padrão e sem dependência obrigatória: pacote fixado em arquivo de requisitos separado e importado de forma tardia.
 - Privacidade: roda dentro do processo, sem rede; o sinal anônimo de telemetria e a checagem de atualização do Headroom são desligados por variáveis antes da importação.
 - Medição: o log de uso passa a registrar se a compressão rodou e quantos tokens economizou; uma ferramenta mede o prompt por parte e por tamanho de catálogo; a ativação em produção depende do critério de avaliação abaixo.
@@ -24,5 +24,5 @@ Cada instrução do customizador envia ao provedor o prompt de sistema, o catál
 ## Impact
 
 - `ai-landing-engine/llm_adapter.py` (montagem da mensagem e log de uso), novo `prompt_compression.py`, `requirements-headroom.txt`, `tests/run_eval.py` (comparação com e sem), `LLM_SETUP.md`, `.env.example`, `ops/setup-and-deploy.sh` (`verify`).
-- Dependência opcional `headroom-ai` 0.42.0 (Python 3.11 ou mais, inclui 3.14). Só o pacote base, sem os extras `ml` e `all`, que trazem PyTorch. O pacote base ainda puxa `litellm`, `tiktoken` e `pydantic`, então a instalação fica isolada e opcional.
+- Dependência opcional `headroom-ai` 0.42.0, verificada em Python 3.12 e 3.14.7. Só o pacote base, sem os extras `ml` e `all` (nenhum PyTorch ou ONNX no pacote base). Ocupa cerca de 305 MB por puxar `litellm`, `tiktoken` e `pydantic`, então a instalação fica isolada e opcional.
 - Sem novo subprocessador: nada novo sai do servidor, e o que vai ao provedor é o mesmo dado, menor.

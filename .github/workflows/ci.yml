@@ -94,6 +94,13 @@ jobs:
         run: python3 -m unittest discover -s ai-landing-engine/tests -v
       - name: Renderer starts and lists templates
         run: cd / && python3 "$GITHUB_WORKSPACE/ai-landing-engine/site_render.py" list
+      # The real Headroom package, on both Pythons: the engine tests above run without it (it is optional and absent), so
+      # these run the tests that skip themselves without it (openspec: add-headroom-prompt-compression).
+      - name: Prompt compression with the real library
+        run: |
+          pip install -r ai-landing-engine/requirements-headroom.txt
+          (cd ai-landing-engine && python3 -m unittest tests.test_prompt_compression -v)
+          python3 -m unittest tests.test_compression_verify -v
 
   browser-checks:
     runs-on: ubuntu-latest
