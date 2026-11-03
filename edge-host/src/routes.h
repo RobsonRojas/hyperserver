@@ -32,10 +32,15 @@
 #include "stripe.h"
 #include "growth.h"
 #include "reports.h"
+#include "crm.h"
 #include "models.h"
 #include "core/host_routing.h"
 
 namespace routes {
+
+// Defined in crm_routes.h (included before handle_api); used earlier by the site delete handler and the runner tick.
+inline void crm_erase_site_data(const std::string& domain, const std::string& actor, const std::string& role);
+inline void crm_tick(sqlite3* db);
 
 using api::json;
 
@@ -632,6 +637,7 @@ void handle_delete_site(Storage& db, int sock, const User& user, const std::stri
     db.template remove_all<CustomDomain>(
         sqlite_orm::where(sqlite_orm::c(&CustomDomain::site_id) == site.id));
     db.template remove<UserSite>(site.id);
+    crm_erase_site_data(site.domain, std::to_string(user.id), user_is_admin(db, user) ? "admin" : "owner");
     api::ok_json(sock, json{{"message", "site deleted"}});
 }
 
@@ -3387,6 +3393,7 @@ inline void lead_worker_tick(sqlite3* db) {
             last_retention = now;
             long long removed = run_lead_retention(db);
             if (removed > 0) std::cout << "lead retention: " << removed << " lead(s) removed" << std::endl;
+            crm_tick(db);  // expired CRM records and old submission digests (openspec: add-crm-module)
         }
     } catch (const std::exception& e) {
         std::cerr << "lead worker failed: " << e.what() << std::endl;
@@ -3634,7 +3641,7 @@ inline const std::vector<std::string>& known_limits() {
 }
 
 inline const std::vector<std::string>& known_features() {
-    static const std::vector<std::string> keys = {"custom_domains", "form_leads", "ai_customizations", "remove_badge"};
+    static const std::vector<std::string> keys = {"custom_domains", "form_leads", "ai_customizations", "remove_badge", "crm"};
     return keys;
 }
 
@@ -4671,18 +4678,21 @@ void handle_admin_reconcile(Storage& db, int sock, const User& user) {
     api::ok_json(sock, json{{"refreshed", refreshed}});
 }
 
+#include "crm_routes.h"
+
 template <class Storage>
 bool handle_api(Storage& db, int sock, const std::string& method, const std::string& path,
                 const std::string& body, const std::string& auth_token,
                 const std::string& client_ip, const std::string& user_agent,
-                const std::string& content_type = "", const std::string& stripe_signature = "") {
+                const std::string& content_type = "", const std::string& stripe_signature = "",
+                const std::string& origin = "", const std::string& referer = "", const std::string& accept = "") {
     // The public abuse report is the one route outside /api/ (openspec: add-compliance-and-abuse, 1.2).
     if (path.rfind("/api/", 0) != 0 && !(path == "/abuse/report" && method == "POST") &&
-        !(path.rfind("/forms/", 0) == 0 && method == "POST")) return false;
+        !(path.rfind("/forms/", 0) == 0 && method == "POST") && !(path.rfind("/crm/", 0) == 0 && method == "POST")) return false;
 
     json payload = json::object();
     // Form posts are not JSON; handle_form_submit reads the body in its own format.
-    if (!body.empty() && path.rfind("/forms/", 0) != 0 && path.rfind("/api/reports/unsubscribe/", 0) != 0) {
+    if (!body.empty() && path.rfind("/forms/", 0) != 0 && path.rfind("/crm/", 0) != 0 && path.rfind("/api/reports/unsubscribe/", 0) != 0) {
         try {
             payload = json::parse(body);
         } catch (...) {
@@ -4740,6 +4750,14 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         handle_form_submit(sock, path.substr(7), body, content_type, client_ip);
         return true;
     }
+    // CRM form submission (openspec: add-crm-module): public, answered per site, always the same 404 for what it cannot serve.
+    if (path.rfind("/crm/", 0) == 0 && method == "POST") {
+        std::string rest = path.substr(5);
+        size_t slash = rest.find('/');
+        if (slash == std::string::npos || rest.find('/', slash + 1) != std::string::npos) { crm_not_found(sock); return true; }
+        handle_crm_submit(sock, rest.substr(0, slash), rest.substr(slash + 1), body, content_type, client_ip, origin, referer, accept, user_agent);
+        return true;
+    }
     // CSP violation reports (openspec: enforce-csp-policy): public, aggregate counts only.
     if (path == "/api/csp-report" && method == "POST") {
         handle_csp_report(sock, payload, client_ip);
@@ -4772,6 +4790,8 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         api::error(sock, 401, "authentication required");
         return true;
     }
+
+    if (handle_crm_api(db, sock, method, path, payload, user, client_ip)) return true;
 
     if (path == "/api/me" && method == "GET") {
         api::ok_json(sock, json{{"user", user_json(user, user_is_admin(db, user))}});

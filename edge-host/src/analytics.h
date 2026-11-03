@@ -111,7 +111,7 @@ inline std::string device_class(const std::string& user_agent) {
 
 // Only HTML page views count: assets, API paths and admin paths do not.
 inline bool countable_path(const std::string& path) {
-    if (path.rfind("/api/", 0) == 0 || path.rfind("/admin", 0) == 0 || path.rfind("/forms/", 0) == 0) return false;
+    if (path.rfind("/api/", 0) == 0 || path.rfind("/admin", 0) == 0 || path.rfind("/forms/", 0) == 0 || path.rfind("/crm/", 0) == 0) return false;
     std::string p = lower(path.substr(0, path.find('?')));
     static const char* assets[] = {".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
                                    ".woff", ".woff2", ".txt", ".xml", ".json", ".gz", ".br", ".map"};

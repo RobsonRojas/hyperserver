@@ -34,6 +34,7 @@ EDGE_PORT="${BROWSER_TEST_EDGE_PORT:-18600}"
 CDP_PORT="${BROWSER_TEST_CDP_PORT:-9500}"
 (cd "$WORK" && EDGE_PORT="$EDGE_PORT" EDGE_DEV_MODE=1 DEPLOY_SECRET=browser-check \
   ADMIN_USERNAME=admin ADMIN_PASSWORD=browser-admin-pass REFERRALS_ENABLED=true AFFILIATES_ENABLED=true BADGE_ENABLED=true \
+  CRM_MASTER_KEY=3333333333333333333333333333333333333333333333333333333333333333 CRM_DATA_DIR="$WORK/crm" \
   "$EDGE_BIN" > "$WORK/edge.log" 2>&1) &
 EDGE_PID=$!
 "$CHROME_BIN" --headless=new --no-sandbox --disable-gpu --remote-debugging-port="$CDP_PORT" \
@@ -54,6 +55,8 @@ EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
   node "$HERE/tracking_check.mjs" || status=1
 EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
   node "$HERE/responsive_check.mjs" || status=1
+EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
+  node "$HERE/crm_check.mjs" || status=1
 EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
   node "$HERE/a11y_check.mjs" || status=1
 exit $status

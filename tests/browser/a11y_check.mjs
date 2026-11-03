@@ -132,7 +132,7 @@ async function main() {
     await panel.send("Page.addScriptToEvaluateOnNewDocument", { source: `try { if (location.origin === ${JSON.stringify(EDGE)}) localStorage.setItem('token', ${JSON.stringify(admin.data.token)}); } catch (e) {}` });
     for (const [label, hash] of [["painel dashboard", "#/dashboard"], ["painel meus sites", "#/sites"], ["painel assinatura", "#/subscription"],
                                  ["painel site", `#/site/${sites["real-estate"]}`], ["painel editor", `#/editor/${sites["real-estate"]}`],
-                                 ["painel assinaturas admin", "#/admin-subscriptions"], ["painel afiliados admin", "#/admin-affiliates"], ["painel revisões", "#/admin-review"]]) {
+                                 ["painel crm", "#/crm"], ["painel assinaturas admin", "#/admin-subscriptions"], ["painel afiliados admin", "#/admin-affiliates"], ["painel revisões", "#/admin-review"]]) {
       await panel.send("Page.navigate", { url: EDGE + "/admin/index.html?a=" + width + Math.random().toString(36).slice(2, 5) + hash });
       await waitFor(panel.evaluate, `document.readyState === 'complete'`);
       await waitFor(panel.evaluate, `!document.body.innerText.includes('Carregando')`, 10000);

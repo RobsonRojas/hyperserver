@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SuperServer — Plataforma</title>
-    <link rel="stylesheet" href="/admin/vendor/panel.315b76ff.css">
+    <link rel="stylesheet" href="/admin/vendor/panel.b6f25a74.css">
     <script src="/admin/vendor/vue-3.5.13.global.prod.js"></script>
 </head>
 <body class="bg-gray-100 font-sans leading-normal tracking-normal">
@@ -102,6 +102,7 @@
                 <a href="#/password" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Alterar senha</a>
                 <a href="#/sites" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Meus sites</a>
                 <a href="#/subscription" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Minha assinatura</a>
+                <a href="#/crm" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]" data-testid="nav-crm">CRM</a>
                 <a href="#/referrals" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Indique e ganhe</a>
                 <a href="#/affiliate" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Afiliados</a>
                 <a v-if="user.is_admin" href="#/admin-affiliates" class="text-gray-700 hover:text-blue-600">Gestão de afiliados</a>
@@ -315,6 +316,9 @@
                         <label class="block text-gray-700 font-bold mb-1">Nome do site</label>
                         <input v-model="siteForm.name" class="shadow border rounded w-full py-2 px-3" type="text" required>
                     </div>
+                    <div class="mb-3">
+                        <label class="flex items-center gap-2"><input type="checkbox" v-model="siteForm.crm" data-testid="create-crm"> Habilitar o CRM neste site (formulários e contatos)</label>
+                    </div>
                     <button :disabled="!selectedTemplate" class="bg-green-700 hover:bg-green-800 disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="submit">
                         Criar site
                     </button>
@@ -392,6 +396,12 @@
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
                     <div class="lg:col-span-2 border rounded overflow-hidden bg-white">
                         <iframe title="Pré-visualização do site" :key="frameKey" :src="'/site/' + currentSite.domain + '/index.html'" class="w-full" style="height: 70vh"></iframe>
+                    </div>
+                    <div class="lg:col-span-2 border rounded p-4 bg-white" data-testid="site-crm">
+                        <h3 class="font-semibold mb-1">CRM do site</h3>
+                        <p class="text-xs text-gray-500 mb-3">Formulários próprios e registro dos contatos, com os dados cifrados. Só você e a administração da plataforma veem os registros.</p>
+                        <label class="flex items-center gap-2 mb-2"><input type="checkbox" :checked="siteCrm.enabled" @change="setSiteCrm($event.target.checked)" data-testid="site-crm-toggle"> CRM habilitado</label>
+                        <a v-if="siteCrm.enabled" :href="'#/crm/' + currentSite.domain" class="text-blue-600 hover:underline text-sm" data-testid="site-crm-open">Abrir o CRM deste site</a>
                     </div>
                     <div class="lg:col-span-2 border rounded p-4 bg-white" data-testid="seo-pages">
                         <h3 class="font-semibold mb-1">SEO das páginas</h3>
@@ -635,6 +645,157 @@
                 </template>
             </section>
 
+            <!-- CRM (openspec: add-crm-module, group 6). One screen for owners and administrators; the extra controls show only to administrators. -->
+            <section v-else-if="view === 'crm'" data-testid="crm-screen">
+                <h2 class="text-2xl font-bold mb-1">CRM</h2>
+                <p class="text-gray-500 text-sm mb-3">{{ user.is_admin ? 'Todos os sites e donos.' : 'Os registros dos seus sites.' }}</p>
+                <div class="overflow-x-auto mb-3" tabindex="0" role="region" aria-label="Sites com CRM"><table class="w-full text-sm border min-w-[30rem]">
+                    <thead class="bg-gray-100 text-left"><tr><th class="p-2">Site</th><th v-if="user.is_admin">Dono</th><th>Formulários</th><th>Registros</th><th>Estado</th><th></th></tr></thead>
+                    <tbody>
+                        <tr v-for="s in crm.sites" :key="s.domain" class="border-t" :data-crm-site="s.domain">
+                            <td class="p-2">{{ s.domain }}</td><td v-if="user.is_admin">{{ s.owner }}</td><td>{{ s.forms }}</td><td>{{ s.records }}</td>
+                            <td>{{ s.enabled ? 'Ligado' : 'Desligado' }}</td>
+                            <td><button @click="crmPick(s.domain)" class="text-blue-600 hover:underline" data-action="pick">Abrir</button></td>
+                        </tr>
+                        <tr v-if="crm.sites.length === 0"><td colspan="6" class="p-3 text-gray-500">Nenhum site com CRM. Habilite o CRM na tela de um site.</td></tr>
+                    </tbody>
+                </table></div>
+                <div class="flex gap-3 mb-3 text-sm" role="tablist" aria-label="Áreas do CRM">
+                    <button v-for="t in [['records','Registros'],['forms','Formulários'],['audit','Auditoria']]" :key="t[0]" role="tab" :aria-selected="crm.tab === t[0]" @click="crmTab(t[0])"
+                            :class="crm.tab === t[0] ? 'font-bold underline' : 'text-blue-600'" :data-tab="t[0]">{{ t[1] }}</button>
+                    <span v-if="crm.site" class="text-gray-500">Site: {{ crm.site }}</span>
+                </div>
+
+                <div v-if="crm.tab === 'records'" data-testid="crm-records">
+                    <form @submit.prevent="crmLoadRecords(1)" class="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-3">
+                        <input v-model="crm.filter.q" placeholder="Buscar no texto" class="border rounded px-2 py-1" aria-label="Buscar no texto">
+                        <input v-model="crm.filter.email" placeholder="E-mail exato" class="border rounded px-2 py-1" aria-label="E-mail exato">
+                        <input v-model="crm.filter.phone" placeholder="Telefone exato" class="border rounded px-2 py-1" aria-label="Telefone exato">
+                        <select v-model="crm.filter.status" class="border rounded px-2 py-1" aria-label="Estado"><option value="">Todos os estados</option><option v-for="st in crmStatuses" :key="st[0]" :value="st[0]">{{ st[1] }}</option></select>
+                        <input v-model="crm.filter.tag" placeholder="Etiqueta" class="border rounded px-2 py-1" aria-label="Etiqueta">
+                        <input v-model="crm.filter.from" type="date" class="border rounded px-2 py-1" aria-label="De">
+                        <input v-model="crm.filter.to" type="date" class="border rounded px-2 py-1" aria-label="Até">
+                        <input v-if="user.is_admin" v-model="crm.filter.owner" placeholder="Dono (usuário)" class="border rounded px-2 py-1" aria-label="Dono">
+                        <button class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded" data-action="search">Buscar</button>
+                    </form>
+                    <p v-if="crm.truncated" class="text-sm text-amber-700 mb-2">A busca de texto olhou só os registros mais recentes. Use e-mail ou telefone exato para buscar em todos.</p>
+                    <div class="flex gap-3 mb-2 text-sm">
+                        <button @click="crmExport" class="text-blue-600 hover:underline" data-action="export">Exportar CSV</button>
+                        <button v-if="crm.selected.length" @click="crmBulkDelete" class="text-red-700 hover:underline" data-action="bulk-delete">Apagar {{ crm.selected.length }} selecionado(s)</button>
+                    </div>
+                    <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Registros"><table class="w-full text-sm border min-w-[34rem]">
+                        <thead class="bg-gray-100 text-left"><tr><th class="p-2"></th><th>Data</th><th v-if="!crm.site">Site</th><th>Resumo</th><th>Estado</th><th></th></tr></thead>
+                        <tbody>
+                            <tr v-for="r in crm.records" :key="r.id" class="border-t" :data-record="r.id">
+                                <td class="p-2"><input type="checkbox" :value="r.id" v-model="crm.selected" :aria-label="'Selecionar registro ' + r.id"></td>
+                                <td>{{ r.created_at }}</td><td v-if="!crm.site">{{ r.site }}</td>
+                                <td>{{ r.corrupt ? 'Registro ilegível' : Object.values(r.preview || {}).join(' · ') }}</td>
+                                <td>{{ (crmStatuses.find(x => x[0] === r.status) || [0, r.status])[1] }}</td>
+                                <td><button @click="crmOpen(r)" class="text-blue-600 hover:underline" data-action="open">Abrir</button></td>
+                            </tr>
+                            <tr v-if="crm.records.length === 0"><td colspan="6" class="p-3 text-gray-500">Nenhum registro.</td></tr>
+                        </tbody>
+                    </table></div>
+                    <div class="flex gap-3 mt-2 text-sm">
+                        <button :disabled="crm.page <= 1" @click="crmLoadRecords(crm.page - 1)" class="text-blue-600 disabled:opacity-50">Anterior</button>
+                        <span>Página {{ crm.page }}</span>
+                        <button :disabled="!crm.hasMore" @click="crmLoadRecords(crm.page + 1)" class="text-blue-600 disabled:opacity-50">Próxima</button>
+                    </div>
+                    <div v-if="crm.detail" class="border rounded p-3 mt-4 bg-white" data-testid="crm-detail">
+                        <h3 class="font-semibold mb-2">Registro {{ crm.detail.id }}</h3>
+                        <dl class="text-sm mb-3">
+                            <template v-for="f in (crm.detail.form.fields || [])" :key="f.key"><dt class="font-semibold">{{ f.label }}</dt><dd class="mb-1">{{ Array.isArray(crm.detail.values[f.key]) ? crm.detail.values[f.key].join(', ') : (crm.detail.values[f.key] || '—') }}</dd></template>
+                        </dl>
+                        <p class="text-xs text-gray-500 mb-2">Consentimento ({{ crm.detail.consent.version }}): {{ crm.detail.consent.text }}</p>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-2">
+                            <label class="text-sm">Estado <select v-model="crm.edit.status" class="border rounded px-2 py-1 w-full"><option v-for="st in crmStatuses" :key="st[0]" :value="st[0]">{{ st[1] }}</option></select></label>
+                            <label class="text-sm">Etiquetas (separadas por vírgula) <input v-model="crm.edit.tags" class="border rounded px-2 py-1 w-full"></label>
+                        </div>
+                        <label class="text-sm block mb-2">Notas internas <textarea v-model="crm.edit.notes" rows="3" class="border rounded px-2 py-1 w-full"></textarea></label>
+                        <div v-if="user.is_admin" class="border rounded p-2 mb-2">
+                            <p class="text-xs text-gray-500 mb-1">Correção de valores (administração)</p>
+                            <label v-for="f in (crm.detail.form.fields || []).filter(x => x.type !== 'multiselect')" :key="f.key" class="text-sm block mb-1">{{ f.label }}
+                                <input v-model="crm.edit.values[f.key]" class="border rounded px-2 py-1 w-full" :data-value-field="f.key"></label>
+                        </div>
+                        <div class="flex gap-3">
+                            <button @click="crmSave" class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded" data-action="save">Salvar</button>
+                            <button @click="crmDelete" class="text-red-700 hover:underline" data-action="delete">Apagar registro</button>
+                            <button @click="crm.detail = null" class="text-gray-600 hover:underline">Fechar</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div v-if="crm.tab === 'forms'" data-testid="crm-forms">
+                    <p v-if="!crm.site" class="text-gray-500">Escolha um site acima.</p>
+                    <template v-else>
+                        <label class="flex items-center gap-2 mb-3"><input type="checkbox" :checked="crm.enabled" @change="crmToggle($event.target.checked)" data-testid="crm-enabled"> CRM habilitado neste site</label>
+                        <div class="border rounded p-3 mb-3 bg-white">
+                            <h3 class="font-semibold mb-2">Novo formulário a partir de um modelo</h3>
+                            <div class="flex flex-wrap gap-2 items-center">
+                                <select v-model="crm.newTemplate" class="border rounded px-2 py-1" aria-label="Modelo"><option v-for="t in crm.templates" :key="t.id" :value="t.id">{{ t.name }}</option></select>
+                                <button @click="crmCreateForm" :disabled="!crm.enabled" class="bg-green-700 hover:bg-green-800 disabled:opacity-50 text-white py-1 px-3 rounded" data-action="create-form">Criar formulário</button>
+                            </div>
+                            <p class="text-xs text-gray-500 mt-1">{{ (crm.templates.find(t => t.id === crm.newTemplate) || {}).description }}</p>
+                        </div>
+                        <div v-for="f in crm.forms" :key="f.id" class="border rounded p-3 mb-3 bg-white" :data-form="f.id">
+                            <div class="flex justify-between items-center mb-2"><h4 class="font-semibold">{{ f.name }} <span class="text-xs text-gray-500">versão {{ f.version }}</span></h4>
+                                <button @click="crmDeleteForm(f)" class="text-red-700 hover:underline text-sm" data-action="delete-form">Remover</button></div>
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-2">
+                                <label class="text-sm">Nome <input v-model="f.name" class="border rounded px-2 py-1 w-full"></label>
+                                <label class="text-sm">Título no site <input v-model="f.title" class="border rounded px-2 py-1 w-full"></label>
+                                <label class="text-sm">Mensagem de sucesso <input v-model="f.success_message" class="border rounded px-2 py-1 w-full"></label>
+                                <label class="text-sm">Página de agradecimento (opcional, ex.: obrigado.html) <input v-model="f.redirect" class="border rounded px-2 py-1 w-full"></label>
+                                <label class="text-sm sm:col-span-2">Texto de consentimento <input v-model="f.consent_text" class="border rounded px-2 py-1 w-full"></label>
+                                <label class="text-sm">Retenção (dias) <input v-model.number="f.retention_days" type="number" min="30" max="3650" class="border rounded px-2 py-1 w-full"></label>
+                                <label class="flex items-center gap-2 text-sm"><input type="checkbox" v-model="f.published"> Publicado no site</label>
+                            </div>
+                            <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Campos do formulário"><table class="w-full text-sm border min-w-[30rem] mb-2">
+                                <thead class="bg-gray-100 text-left"><tr><th class="p-2">Rótulo</th><th>Chave</th><th>Tipo</th><th>Obrigatório</th><th>Opções (vírgula)</th><th></th></tr></thead>
+                                <tbody><tr v-for="(fd, i) in f.fields" :key="i" class="border-t">
+                                    <td class="p-1"><input v-model="fd.label" class="border rounded px-1 py-1 w-full" aria-label="Rótulo"></td>
+                                    <td><input v-model="fd.key" class="border rounded px-1 py-1 w-full" aria-label="Chave"></td>
+                                    <td><select v-model="fd.type" class="border rounded px-1 py-1" aria-label="Tipo"><option v-for="t in crmFieldTypes" :key="t" :value="t">{{ t }}</option></select></td>
+                                    <td><input type="checkbox" v-model="fd.required" aria-label="Obrigatório"></td>
+                                    <td><input v-if="fd.type === 'select' || fd.type === 'multiselect'" :value="(fd.options || []).join(',')" @input="fd.options = $event.target.value.split(',').map(x => x.trim()).filter(Boolean)" class="border rounded px-1 py-1 w-full" aria-label="Opções"></td>
+                                    <td><button @click="f.fields.splice(i, 1)" class="text-red-700 hover:underline" aria-label="Remover campo">Remover</button></td>
+                                </tr></tbody>
+                            </table></div>
+                            <div class="flex gap-3">
+                                <button @click="f.fields.push({ key: 'campo' + (f.fields.length + 1), label: 'Novo campo', type: 'text', required: false })" class="text-blue-600 hover:underline text-sm" data-action="add-field">Adicionar campo</button>
+                                <button @click="crmSaveForm(f)" class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded" data-action="save-form">Salvar e publicar</button>
+                            </div>
+                        </div>
+                        <p v-if="crm.forms.length === 0" class="text-gray-500">Nenhum formulário ainda.</p>
+                        <div class="border rounded p-3 mt-4 bg-white">
+                            <h3 class="font-semibold mb-1">Apagar todos os dados do CRM</h3>
+                            <p class="text-xs text-gray-500 mb-2">Remove os registros e a chave deste site. Não dá para desfazer.</p>
+                            <button @click="crmErase" class="text-red-700 hover:underline text-sm" data-action="erase">Apagar dados do CRM</button>
+                        </div>
+                    </template>
+                </div>
+
+                <div v-if="crm.tab === 'audit'" data-testid="crm-audit">
+                    <form @submit.prevent="crmLoadAudit(1)" class="flex flex-wrap gap-2 mb-3 items-center">
+                        <input v-model="crm.auditFilter.action" placeholder="Ação (ex.: crm_delete)" class="border rounded px-2 py-1" aria-label="Ação">
+                        <select v-model="crm.auditFilter.outcome" class="border rounded px-2 py-1" aria-label="Resultado"><option value="">Todos os resultados</option><option>ok</option><option>denied</option><option>failed</option></select>
+                        <button class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded">Filtrar</button>
+                        <button v-if="user.is_admin" type="button" @click="crmVerifyChain" class="text-blue-600 hover:underline" data-action="verify-chain">Verificar a cadeia</button>
+                        <button v-if="user.is_admin" type="button" @click="crmRotateMaster" class="text-blue-600 hover:underline" data-action="rotate-master">Reembrulhar chaves (nova chave mestra)</button>
+                    </form>
+                    <p v-if="crm.chain" class="text-sm mb-2" data-testid="crm-chain">{{ crm.chain }}</p>
+                    <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Registro de auditoria"><table class="w-full text-sm border min-w-[34rem]">
+                        <thead class="bg-gray-100 text-left"><tr><th class="p-2">Quando</th><th>Quem</th><th>Ação</th><th>Site</th><th>Alvo</th><th>Resultado</th></tr></thead>
+                        <tbody><tr v-for="e in crm.audit" :key="e.id" class="border-t"><td class="p-2">{{ e.ts }}</td><td>{{ e.actor }} ({{ e.role }})</td><td>{{ e.action }}</td><td>{{ e.site }}</td><td>{{ e.target }}</td><td>{{ e.outcome }}</td></tr>
+                        <tr v-if="crm.audit.length === 0"><td colspan="6" class="p-3 text-gray-500">Nada registrado.</td></tr></tbody>
+                    </table></div>
+                    <div class="flex gap-3 mt-2 text-sm">
+                        <button :disabled="crm.auditPage <= 1" @click="crmLoadAudit(crm.auditPage - 1)" class="text-blue-600 disabled:opacity-50">Anterior</button>
+                        <span>Página {{ crm.auditPage }}</span>
+                        <button :disabled="!crm.auditMore" @click="crmLoadAudit(crm.auditPage + 1)" class="text-blue-600 disabled:opacity-50">Próxima</button>
+                    </div>
+                </div>
+            </section>
+
             <!-- Afiliados (openspec: add-affiliate-program, 3.1) -->
             <section v-else-if="view === 'affiliate'" class="max-w-2xl" data-testid="affiliate-screen">
                 <h2 class="text-2xl font-bold mb-4">Programa de afiliados</h2>
@@ -809,7 +970,7 @@ const app = createApp({
         const resetForm = reactive({ token: '', password: '' })
         const profileForm = reactive({ username: '', email: '' })
         const passwordForm = reactive({ current: '', next: '' })
-        const siteForm = reactive({ name: '' })
+        const siteForm = reactive({ name: '', crm: false })
         const agentForm = reactive({ instruction: '' })
         const domainForm = reactive({ value: '' })
 
@@ -999,9 +1160,14 @@ const app = createApp({
                 body: JSON.stringify({ name: siteForm.name, template: selectedTemplate.value })
             })
             if (result.ok) {
+                const wantsCrm = siteForm.crm
                 siteForm.name = ''
+                siteForm.crm = false
                 selectedTemplate.value = ''
-                notify('Site criado! Abrindo o editor…')
+                if (wantsCrm) {
+                    const crm = await api('/api/sites/' + result.data.site.domain + '/crm', { method: 'PUT', body: JSON.stringify({ enabled: true }) })
+                    notify(crm.ok ? 'Site criado com o CRM habilitado! Abrindo o editor…' : 'Site criado, mas o CRM não foi habilitado: ' + ((crm.data && crm.data.error) || 'erro'), crm.ok ? 'info' : 'error')
+                } else notify('Site criado! Abrindo o editor…')
                 openSite(result.data.site)
             } else handleFailure(result)
         }
@@ -1243,6 +1409,7 @@ const app = createApp({
 
         const loadSiteSettings = async (domain) => {
             // One request for everything the site screen shows (the server caches the engine summary).
+            await loadSiteCrm(domain)
             const result = await api('/api/sites/' + domain + '/settings')
             if (result.ok) {
                 const d = result.data
@@ -1464,6 +1631,159 @@ const app = createApp({
             const result = await api('/api/affiliate/apply', { method: 'POST', body: '{}' })
             if (result.ok) { Object.assign(affiliate, result.data); notify('Solicitação enviada.') } else handleFailure(result)
         }
+
+        // ---- CRM (openspec: add-crm-module, group 6) ----
+        const crmStatuses = [['new', 'Novo'], ['contacted', 'Contatado'], ['qualified', 'Qualificado'], ['won', 'Ganho'], ['lost', 'Perdido'], ['archived', 'Arquivado']]
+        const crmFieldTypes = ['text', 'textarea', 'email', 'phone', 'number', 'date', 'select', 'multiselect', 'checkbox']
+        const crm = reactive({ sites: [], site: '', tab: 'records', enabled: false, forms: [], templates: [], newTemplate: 'contact', records: [], page: 1, hasMore: false,
+            truncated: false, selected: [], detail: null, edit: { status: 'new', tags: '', notes: '', values: {} },
+            filter: { q: '', email: '', phone: '', status: '', tag: '', from: '', to: '', owner: '' },
+            audit: [], auditPage: 1, auditMore: false, auditFilter: { action: '', outcome: '' }, chain: '' })
+        const siteCrm = reactive({ enabled: false })
+        const crmQuery = (extra) => {
+            const params = new URLSearchParams()
+            const f = crm.filter
+            for (const k of Object.keys(f)) { if (f[k] && (k !== 'owner' || user.value.is_admin)) params.set(k, f[k]) }
+            if (crm.site) params.set('site', crm.site)
+            for (const k of Object.keys(extra || {})) params.set(k, extra[k])
+            const text = params.toString()
+            return text ? '?' + text : ''
+        }
+        const loadCrmSites = async () => {
+            const result = await api('/api/crm/sites')
+            if (result.ok) crm.sites = result.data.sites; else handleFailure(result)
+        }
+        const loadSiteCrm = async (domain) => {
+            const result = await api('/api/sites/' + domain + '/crm')
+            siteCrm.enabled = !!(result.ok && result.data.enabled)
+        }
+        const setSiteCrm = async (enabled) => {
+            const result = await api('/api/sites/' + currentSite.value.domain + '/crm', { method: 'PUT', body: JSON.stringify({ enabled }) })
+            if (result.ok) { siteCrm.enabled = result.data.enabled; notify(enabled ? 'CRM habilitado.' : 'CRM desligado. Os registros continuam guardados.') } else { siteCrm.enabled = !enabled; handleFailure(result) }
+        }
+        const loadCrmForms = async () => {
+            if (!crm.site) return
+            const result = await api('/api/sites/' + crm.site + '/crm')
+            if (result.ok) { crm.enabled = result.data.enabled; crm.forms = result.data.forms } else handleFailure(result)
+            if (crm.templates.length === 0) {
+                const t = await api('/api/crm/templates')
+                if (t.ok) crm.templates = t.data.templates
+            }
+        }
+        const crmLoadRecords = async (page) => {
+            crm.page = page || 1
+            const base = crm.site ? '/api/sites/' + crm.site + '/crm/records' : '/api/crm/records'
+            const params = crmQuery({ page: crm.page, per_page: 25 }).replace(/([?&])site=[^&]*&?/, '$1')
+            const result = await api(base + (params === '?' ? '' : params))
+            if (result.ok) { crm.records = result.data.records; crm.hasMore = result.data.has_more; crm.truncated = result.data.truncated; crm.selected = []; crm.detail = null } else handleFailure(result)
+        }
+        const crmLoadAudit = async (page) => {
+            crm.auditPage = page || 1
+            const params = new URLSearchParams({ page: crm.auditPage, per_page: 25 })
+            if (crm.auditFilter.action) params.set('action', crm.auditFilter.action)
+            if (crm.auditFilter.outcome) params.set('outcome', crm.auditFilter.outcome)
+            const base = crm.site ? '/api/sites/' + crm.site + '/crm/audit' : '/api/crm/audit'
+            const result = await api(base + '?' + params.toString())
+            if (result.ok) { crm.audit = result.data.entries; crm.auditMore = result.data.has_more } else handleFailure(result)
+        }
+        const crmTab = async (tab) => {
+            crm.tab = tab
+            if (tab === 'records') await crmLoadRecords(1)
+            else if (tab === 'forms') await loadCrmForms()
+            else await crmLoadAudit(1)
+        }
+        const crmPick = async (domain) => { crm.site = domain; window.location.hash = '#/crm/' + domain; await crmTab(crm.tab) }
+        const loadCrm = async (domain) => {
+            await loadCrmSites()
+            crm.site = domain || ''
+            crm.detail = null
+            await crmTab(crm.tab)
+        }
+        const crmOpen = async (r) => {
+            const result = await api('/api/sites/' + r.site + '/crm/records/' + r.id)
+            if (!result.ok) { handleFailure(result); return }
+            const rec = result.data.record
+            crm.detail = rec
+            crm.edit.status = rec.status
+            crm.edit.tags = (rec.tags || []).join(', ')
+            crm.edit.notes = rec.notes || ''
+            crm.edit.values = {}
+            for (const k of Object.keys(rec.values || {})) { if (!Array.isArray(rec.values[k])) crm.edit.values[k] = rec.values[k] }
+        }
+        const crmSave = async () => {
+            const d = crm.detail
+            const body = { revision: d.revision, status: crm.edit.status, notes: crm.edit.notes, tags: crm.edit.tags.split(',').map(x => x.trim()).filter(Boolean) }
+            if (user.value.is_admin) {
+                const changed = {}
+                for (const k of Object.keys(crm.edit.values)) { if (crm.edit.values[k] !== d.values[k]) changed[k] = crm.edit.values[k] }
+                if (Object.keys(changed).length) body.values = Object.assign({}, d.values, changed)
+            }
+            const result = await api('/api/sites/' + d.site + '/crm/records/' + d.id, { method: 'PATCH', body: JSON.stringify(body) })
+            if (result.ok) { notify('Registro salvo.'); await crmLoadRecords(crm.page) } else if (result.status === 409) { notify('Outra pessoa alterou este registro. Abra de novo.', 'error') } else handleFailure(result)
+        }
+        const crmDelete = async () => {
+            if (!window.confirm('Apagar este registro de forma definitiva?')) return
+            const d = crm.detail
+            const result = await api('/api/sites/' + d.site + '/crm/records/' + d.id, { method: 'DELETE' })
+            if (result.ok) { notify('Registro apagado.'); await crmLoadRecords(crm.page) } else handleFailure(result)
+        }
+        const crmBulkDelete = async () => {
+            if (!window.confirm('Apagar ' + crm.selected.length + ' registro(s) de forma definitiva?')) return
+            const bySite = {}
+            for (const r of crm.records) { if (crm.selected.includes(r.id)) (bySite[r.site] = bySite[r.site] || []).push(r.id) }
+            for (const site of Object.keys(bySite)) {
+                const result = await api('/api/sites/' + site + '/crm/records/bulk-delete', { method: 'POST', body: JSON.stringify({ ids: bySite[site] }) })
+                if (!result.ok) { handleFailure(result); return }
+            }
+            notify('Registros apagados.')
+            await crmLoadRecords(crm.page)
+        }
+        const crmExport = async () => {
+            const base = crm.site ? '/api/sites/' + crm.site + '/crm/export.csv' : '/api/crm/records.csv'
+            const params = crmQuery().replace(/([?&])site=[^&]*&?/, '$1')
+            const result = await api(base + (params === '?' ? '' : params))
+            if (!result.ok) { handleFailure(result); return }
+            const blob = new Blob([result.data.raw || ''], { type: 'text/csv;charset=utf-8' })
+            const link = document.createElement('a')
+            link.href = URL.createObjectURL(blob)
+            link.download = 'crm.csv'
+            link.click()
+            URL.revokeObjectURL(link.href)
+        }
+        const crmToggle = async (enabled) => {
+            const result = await api('/api/sites/' + crm.site + '/crm', { method: 'PUT', body: JSON.stringify({ enabled }) })
+            if (result.ok) { crm.enabled = result.data.enabled; await loadCrmSites() } else { crm.enabled = !enabled; handleFailure(result) }
+        }
+        const crmCreateForm = async () => {
+            const result = await api('/api/sites/' + crm.site + '/crm/forms', { method: 'POST', body: JSON.stringify({ template: crm.newTemplate }) })
+            if (result.ok) { notify('Formulário criado. Ajuste os campos e publique.'); await loadCrmForms(); await loadCrmSites() } else handleFailure(result)
+        }
+        const crmSaveForm = async (f) => {
+            const body = { name: f.name, title: f.title, success_message: f.success_message, redirect: f.redirect || '', consent_text: f.consent_text,
+                retention_days: f.retention_days, published: !!f.published, fields: f.fields }
+            const result = await api('/api/sites/' + crm.site + '/crm/forms/' + f.id, { method: 'PUT', body: JSON.stringify(body) })
+            if (result.ok) { notify('Formulário salvo' + (f.published ? ' e publicado no site.' : '.')); await loadCrmForms() } else handleFailure(result)
+        }
+        const crmDeleteForm = async (f) => {
+            if (!window.confirm('Remover o formulário "' + f.name + '" do site? Os registros já recebidos continuam guardados.')) return
+            const result = await api('/api/sites/' + crm.site + '/crm/forms/' + f.id, { method: 'DELETE' })
+            if (result.ok) { notify('Formulário removido.'); await loadCrmForms(); await loadCrmSites() } else handleFailure(result)
+        }
+        const crmErase = async () => {
+            if (window.prompt('Para apagar todos os dados do CRM, digite o domínio do site: ' + crm.site) !== crm.site) return
+            const result = await api('/api/sites/' + crm.site + '/crm/data', { method: 'DELETE', body: JSON.stringify({ confirm: crm.site }) })
+            if (result.ok) { notify('Dados do CRM apagados.'); crm.site = ''; await loadCrm('') } else handleFailure(result)
+        }
+        const crmVerifyChain = async () => {
+            const result = await api('/api/admin/crm/audit/verify')
+            if (result.ok) crm.chain = result.data.ok ? 'Cadeia íntegra (' + result.data.checked + ' entradas).' : 'Cadeia quebrada na entrada ' + result.data.broken_id + '.'; else handleFailure(result)
+        }
+        const crmRotateMaster = async () => {
+            if (!window.confirm('Reembrulhar as chaves de todos os sites com a chave mestra atual?')) return
+            const result = await api('/api/admin/crm/rotate-master', { method: 'POST', body: '{}' })
+            if (result.ok) notify(result.data.rewrapped + ' site(s) reembrulhado(s), ' + result.data.unreadable + ' ilegível(is).'); else handleFailure(result)
+        }
+
         const loadAdminAffiliates = async () => {
             const result = await api('/api/admin/affiliates')
             if (result.ok) { adminAff.affiliates = result.data.affiliates; adminAff.payouts = result.data.payouts } else handleFailure(result)
@@ -1521,6 +1841,7 @@ const app = createApp({
             else if (head === 'sites') { view.value = 'sites'; await loadSites() }
             else if (head === 'editor') { view.value = 'editor'; await loadEditor(param) }
             else if (head === 'site') { await loadSites(); await openSiteByDomain(param) }
+            else if (head === 'crm') { view.value = 'crm'; await loadCrm(param || '') }
             else if (head === 'subscription') { view.value = 'subscription'; await loadBilling() }
             else if (head === 'admin-subscriptions') { if (user.value.is_admin) { view.value = 'admin-subscriptions'; adminSubs.detail = null; await loadAdminSubscriptions(1) } else view.value = 'dashboard' }
             else if (head === 'referrals') { view.value = 'referrals'; await loadReferrals() }
@@ -1553,6 +1874,8 @@ const app = createApp({
             editor, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
             adminReview, resolveReferral,
+            crm, crmStatuses, crmFieldTypes, siteCrm, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
+            crmToggle, crmCreateForm, crmSaveForm, crmDeleteForm, crmErase, crmVerifyChain, crmRotateMaster,
             affiliate, adminAff, applyAffiliate, decideAffiliate, closeAffiliateMonth, payAffiliate,
             trackingForm, trackingEnabled, seoPages, saveTracking, saveSeoPages,
             shareMessage, shareIncludeRef, shareOnSite, whatsappLink, setShareOnSite,

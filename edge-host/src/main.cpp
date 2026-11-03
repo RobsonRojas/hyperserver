@@ -11,6 +11,7 @@
 #include <chrono>
 #include <optional>
 #include <thread>
+#include "locks.h"
 
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -351,6 +352,19 @@ inline void serve_gone(int client_fd) {
     api::send_response(client_fd, error_response(410, "Gone", "Este site não está mais disponível"));
 }
 
+static volatile long g_drain_started = 0;
+static volatile sig_atomic_t g_master_stop = 0;
+inline long drain_grace_seconds() {
+    const char* v = getenv("DRAIN_GRACE_SECONDS");
+    long n = (v && *v) ? atol(v) : 0;
+    return n < 0 ? 0 : n;
+}
+inline long drain_timeout_seconds() {
+    const char* v = getenv("DRAIN_TIMEOUT_SECONDS");
+    long n = (v && *v) ? atol(v) : 30;
+    return n <= 0 ? 30 : n;
+}
+
 void worker_process(int server_fd, int worker_slot) {
 
     api::metrics_set_worker(worker_slot, getpid());
@@ -377,7 +391,22 @@ void worker_process(int server_fd, int worker_slot) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
 
+    // Graceful drain (openspec: plan-scale-out, 4.4): SIGTERM marks the node as draining; the worker finishes the
+    // request in hand, keeps answering during DRAIN_GRACE_SECONDS so the balancer notices the failing /healthz, then exits.
+    g_drain_started = 0;
+    struct sigaction term;
+    term.sa_flags = 0;
+    term.sa_handler = [](int) {
+        if (!api::draining_flag()) { g_drain_started = static_cast<long>(time(nullptr)); api::draining_flag() = 1; }
+    };
+    sigemptyset(&term.sa_mask);
+    sigaction(SIGTERM, &term, NULL);
+    sigaction(SIGINT, &term, NULL);
+
     while (true) {
+        if (api::draining_flag() && time(nullptr) - g_drain_started >= drain_grace_seconds()) _exit(0);
+        struct pollfd waiting = {server_fd, POLLIN, 0};
+        if (poll(&waiting, 1, 200) <= 0) continue;  // wakes up to notice a drain
         struct sockaddr_in address;
         int addrlen = sizeof(address);
         int new_socket = accept(server_fd, (struct sockaddr *)&address, (socklen_t*)&addrlen);
@@ -548,8 +577,11 @@ void worker_process(int server_fd, int worker_slot) {
                 if (allowed) api::record_raw_response(200, 0);
                 api::send_response(new_socket, res);
             } else if (path == "/healthz") {
-                const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nok";
-                api::record_raw_response(200, 2);
+                // A draining node tells the balancer to stop sending requests (openspec: plan-scale-out, 4.4).
+                const char* ok = api::draining_flag()
+                    ? "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 8\r\nContent-Type: text/plain\r\nRetry-After: 5\r\n\r\ndraining"
+                    : "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nok";
+                api::record_raw_response(api::draining_flag() ? 503 : 200, api::draining_flag() ? 8 : 2);
                 api::send_response(new_socket, ok);
             } else if (path == "/metrics") {
                 // Queue depth is read from the shared database (productionize-runtime-p1, 4.6).
@@ -559,6 +591,7 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string content_type = "application/json";
                 if (req.target.find("format=prometheus") != std::string::npos) {
                     body = api::metrics_prometheus(queued);
+                    body += api::saturation_prometheus(queued, jobs::queue_max());
                     if (queue) body += stripe::flow_gauges(queue.db);
                     content_type = "text/plain; version=0.0.4";
                 } else {
@@ -624,7 +657,7 @@ void worker_process(int server_fd, int worker_slot) {
                         }
                     }
                 }
-            } else if (routes::handle_api(db, new_socket, method, path, body, auth_token, client_ip, user_agent, req.header("content-type"), req.header("stripe-signature"))) {
+            } else if (routes::handle_api(db, new_socket, method, path, body, auth_token, client_ip, user_agent, req.header("content-type"), req.header("stripe-signature"), req.header("origin"), req.header("referer"), req.header("accept"))) {
                 // handled by the API router
             } else if (growth::marketing_path(path) && method == "GET" && !growth::host_serves_own_site(db, host_hdr, engine_dir)) {
                 // Public marketing pages (openspec: add-segment-seo-pages): built into output/.marketing, served as files.
@@ -855,6 +888,10 @@ int main() {
         exit(EXIT_FAILURE);
     }
 
+    // Workers wait with poll() and then accept(). The listening socket is shared, so another worker may take the
+    // connection first; a blocking accept() would then hold this worker (and a drain) until the next connection.
+    fcntl(server_fd, F_SETFL, fcntl(server_fd, F_GETFL, 0) | O_NONBLOCK);
+
     std::cout << "Master listening on port " << listen_port << std::endl;
 
     // Shared metrics segment (Task 2.4): allocated before the fork so the
@@ -866,6 +903,33 @@ int main() {
     api::metrics_bind(metrics);
     // Global rate-limit table, shared by all workers (productionize-runtime-p1, 3.1).
     api::rate_limit_bind(api::rate_limit_create());
+    // Backends (openspec: plan-scale-out, 5.1). Only the embedded database is implemented; asking for another one
+    // stops the start instead of silently running on SQLite.
+    {
+        const char* backend = getenv("METADATA_BACKEND");
+        if (backend && *backend && std::string(backend) != "sqlite") {
+            std::cerr << "METADATA_BACKEND=" << backend << " is not implemented: only sqlite is supported (see docs/cluster.md)" << std::endl;
+            return EXIT_FAILURE;
+        }
+        const char* limiter = getenv("RATE_LIMIT_BACKEND");
+        if (limiter && std::string(limiter) == "db") {
+            // Nodes that share this database share the limit. Each process opens its own connection on first use.
+            api::rate_limit_hook() = [](const std::string& key, double capacity, double window) -> int {
+                jobs::Db& conn = jobs::process_connection();
+                return conn ? locks::rate_allow(conn.db, key, capacity, window) : -1;
+            };
+            std::cout << "Rate limit is shared through the database (RATE_LIMIT_BACKEND=db)" << std::endl;
+        } else if (limiter && *limiter && std::string(limiter) != "local") {
+            std::cerr << "RATE_LIMIT_BACKEND must be local or db" << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+    // CRM (openspec: add-crm-module): needs a valid master key; without one only the CRM stays off.
+    if (api::env_flag("CRM_ENABLED", true)) {
+        if (!crm::master().ok) std::cerr << "CRM is off: " << crm::master().error << std::endl;
+        else if (!crm::ensure_data_dir()) std::cerr << "CRM is off: cannot create the data directory " << crm::data_dir() << std::endl;
+        else std::cout << "CRM is on (master key version " << crm::master().cur_ver << ")" << std::endl;
+    }
 
     pid_t worker_pids[NUM_WORKERS];
     // Generation runners (productionize-runtime-p1, 4.3): supervised like the workers, so a
@@ -973,15 +1037,45 @@ int main() {
         }
     }).detach();
 
+    // Drain (openspec: plan-scale-out, 4.4). The handler is installed here, after the first workers and runners were
+    // forked, so they keep their own dispositions.
+    struct sigaction stop;
+    stop.sa_flags = 0;  // no SA_RESTART: waitpid must return so the loop below sees the flag
+    stop.sa_handler = [](int) { g_master_stop = 1; api::draining_flag() = 1; };
+    sigemptyset(&stop.sa_mask);
+    sigaction(SIGTERM, &stop, NULL);
+    sigaction(SIGINT, &stop, NULL);
+
     while (true) {
+        if (g_master_stop) {
+            std::cout << "Draining: " << NUM_WORKERS << " worker(s) finish their requests and exit" << std::endl;
+            for (int i = 0; i < NUM_WORKERS; ++i) if (worker_pids[i] > 0) kill(worker_pids[i], SIGTERM);
+            for (int r = 0; r < runner_count; ++r) if (runner_pids[r] > 0) kill(runner_pids[r], SIGTERM);
+            time_t deadline = time(nullptr) + drain_grace_seconds() + drain_timeout_seconds();
+            int status2;
+            while (time(nullptr) < deadline) {
+                pid_t gone = waitpid(-1, &status2, WNOHANG);
+                if (gone < 0 && errno == ECHILD) break;  // everyone has left
+                if (gone == 0) usleep(100000);
+            }
+            for (int i = 0; i < NUM_WORKERS; ++i) if (worker_pids[i] > 0) kill(worker_pids[i], SIGKILL);
+            for (int r = 0; r < runner_count; ++r) if (runner_pids[r] > 0) kill(runner_pids[r], SIGKILL);
+            return 0;
+        }
         int status;
-        pid_t wpid = waitpid(-1, &status, 0);
+        // Not a blocking wait: a SIGTERM can be delivered to one of the master's other threads, and then waitpid would
+        // not return. Polling lets the loop see the drain flag within a tenth of a second whichever thread got it.
+        pid_t wpid = waitpid(-1, &status, WNOHANG);
+        if (g_master_stop) continue;
+        if (wpid <= 0) { usleep(100000); continue; }
         if (wpid > 0) {
             for (int r = 0; r < runner_count; ++r) {
                 if (runner_pids[r] != wpid) continue;
                 std::cerr << "Runner " << wpid << " exited. Spawning a replacement." << std::endl;
                 pid_t replacement = fork();
                 if (replacement == 0) {
+                    signal(SIGTERM, SIG_DFL);  // the master's drain handler is not the runner's
+                    signal(SIGINT, SIG_DFL);
                     jobs::runner_loop(routes::lead_worker_tick);
                     exit(0);
                 }

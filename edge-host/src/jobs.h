@@ -16,7 +16,9 @@
 #include <string>
 #include <vector>
 
+#include <filesystem>
 #include "api.h"
+#include "locks.h"
 
 namespace jobs {
 
@@ -242,9 +244,28 @@ inline void finish(sqlite3* db, const Claimed& job, bool ok, const std::string& 
 
 // Runs one claimed job: the engine re-renders the site into staging and publishes it only on success.
 inline void run_one(sqlite3* db, const Claimed& job, const std::string& engine_dir, const std::string& domain) {
+    // One publisher per site across processes and nodes (openspec: plan-scale-out, 4.2). The engine checks the fencing
+    // token right before it swaps the release, so a holder that stalled past its lease cannot publish.
+    locks::Lease lease = locks::acquire(db, "site:" + domain, locks::owner_id(), lease_seconds());
+    if (!lease.held && !lease.error) {
+        finish(db, job, false, "site is being published by another node", "");
+        return;
+    }
+    if (lease.held) {
+        std::error_code ec;
+        setenv("SS_FENCE_DB", std::filesystem::absolute("hosting_admin.sqlite", ec).string().c_str(), 1);
+        setenv("SS_FENCE_RESOURCE", lease.resource.c_str(), 1);
+        setenv("SS_FENCE_OWNER", lease.owner.c_str(), 1);
+        setenv("SS_FENCE_TOKEN", std::to_string(lease.token).c_str(), 1);
+    }
     int rc = -1;
     std::string out = api::run_process({"python3", engine_dir + "/site_render.py", "rerender", "--site-dir",
                                         engine_dir + "/output/" + domain}, 120, rc);
+    unsetenv("SS_FENCE_DB");
+    unsetenv("SS_FENCE_RESOURCE");
+    unsetenv("SS_FENCE_OWNER");
+    unsetenv("SS_FENCE_TOKEN");
+    if (lease.held) locks::release(db, lease);
     if (rc == 0) {
         finish(db, job, true, "", "rel-" + std::to_string(job.id));
     } else {

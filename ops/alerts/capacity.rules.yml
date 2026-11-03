@@ -1,0 +1,39 @@
+# Capacity alerts (openspec: plan-scale-out, 1.3). Every ratio is "resource used / its ceiling", exposed by the edge at
+# /metrics?format=prometheus as superserver_saturation_ratio{resource=...}. Load the file in Prometheus (rule_files).
+# The ceilings those ratios are measured against are in docs/capacity.md.
+groups:
+  - name: superserver-capacity
+    rules:
+      - alert: SaturationWarning
+        expr: superserver_saturation_ratio >= 0.70
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.resource }} is above 70% of its ceiling"
+          description: "Plan capacity: see docs/capacity.md. Add headroom before it reaches 85%."
+      - alert: SaturationHigh
+        expr: superserver_saturation_ratio >= 0.85
+        for: 5m
+        labels: {severity: high}
+        annotations:
+          summary: "{{ $labels.resource }} is above 85% of its ceiling"
+          description: "New work will start to be refused soon (generation queue answers 503)."
+      - alert: SaturationCritical
+        expr: superserver_saturation_ratio >= 0.95
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.resource }} is above 95% of its ceiling"
+          description: "The node is about to shed work. Move traffic or add a node now."
+      - alert: GenerationQueueWaiting
+        expr: superserver_jobs_queued > 0 and superserver_saturation_ratio{resource="generation_queue"} >= 0.50
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "generation jobs are waiting longer than usual"
+      - alert: NodeDraining
+        expr: superserver_draining == 1
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "a node has been draining for 15 minutes and did not exit"

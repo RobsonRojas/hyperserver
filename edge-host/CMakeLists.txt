@@ -77,6 +77,12 @@ if(EDGE_BUILD_TESTS)
   target_compile_definitions(test_jobs_queue PRIVATE MIGRATION_PATH="${CMAKE_CURRENT_SOURCE_DIR}/migrations/014_generation_jobs.sql")
   target_link_libraries(test_jobs_queue PRIVATE SQLite3 OpenSSL::Crypto resolv crypt)
   add_test(NAME test_jobs_queue COMMAND test_jobs_queue)
+
+  # Shared leases and the shared rate bucket (openspec: plan-scale-out, group 4).
+  add_executable(test_locks tests/test_locks.cpp)
+  target_include_directories(test_locks PRIVATE src)
+  target_link_libraries(test_locks PRIVATE SQLite3)
+  add_test(NAME test_locks COMMAND test_locks)
 endif()
 
 # Abuse module compiles with the edge (no separate test target yet).

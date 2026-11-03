@@ -14,6 +14,9 @@
 #include <ctime>
 #include <filesystem>
 #include <fcntl.h>
+#include <functional>
+#include <csignal>
+#include <sys/statvfs.h>
 #include <fstream>
 #include <limits.h>
 #include <map>
@@ -898,10 +901,28 @@ inline int64_t monotonic_ms() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Shared limiter for several nodes (openspec: plan-scale-out, 4.3). Returns 1 allowed, 0 refused, -1 unavailable
+// (then the limit falls back to this node's table). Installed by main when RATE_LIMIT_BACKEND=db.
+inline std::function<int(const std::string&, double, double)>& rate_limit_hook() {
+    static std::function<int(const std::string&, double, double)> hook;
+    return hook;
+}
+
+// Set by the SIGTERM handler. A draining node answers /healthz with 503 so a balancer takes it out of rotation,
+// finishes the request in hand and then exits (openspec: plan-scale-out, 4.4).
+inline volatile std::sig_atomic_t& draining_flag() {
+    static volatile std::sig_atomic_t flag = 0;
+    return flag;
+}
+
 inline bool rate_limit_allow(const std::string& key, double scale = 1.0) {
     double capacity = rate_limit_max() * scale;
     double window = rate_limit_window();
     if (capacity <= 0.0 || window <= 0.0) return true; // disabled
+    if (auto& hook = rate_limit_hook()) {
+        int verdict = hook(key, capacity, window);
+        if (verdict >= 0) return verdict == 1;
+    }
     if (!g_rate_shared || !env_flag("RATE_LIMIT_GLOBAL", true)) return rate_limit_local_allow(key, scale);
 
     auto tokens = static_cast<int64_t>(capacity);
@@ -983,6 +1004,37 @@ inline std::string metrics_json() {
 }
 
 // Prometheus text exposition of the same counters (GET /metrics?format=prometheus).
+// Saturation indicators (openspec: plan-scale-out, 1.3): each is a ratio of the resource to its ceiling, so one
+// alert rule (70, 85 and 95 percent) fits all of them. Scraped by Prometheus; see ops/alerts/capacity.rules.yml.
+inline std::string saturation_prometheus(long long jobs_queued, long queue_max) {
+    std::string out;
+    auto gauge = [&](const std::string& resource, double ratio) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "superserver_saturation_ratio{resource=\"%s\"} %.4f\n", resource.c_str(), ratio < 0 ? 0.0 : ratio);
+        out += buf;
+    };
+    out += "# TYPE superserver_saturation_ratio gauge\n";
+    gauge("generation_queue", queue_max > 0 ? static_cast<double>(jobs_queued) / static_cast<double>(queue_max) : 0.0);
+    struct statvfs vfs;
+    if (statvfs(".", &vfs) == 0 && vfs.f_blocks > 0) gauge("disk", 1.0 - static_cast<double>(vfs.f_bavail) / static_cast<double>(vfs.f_blocks));
+    double load = 0;
+    if (FILE* f = std::fopen("/proc/loadavg", "r")) { if (std::fscanf(f, "%lf", &load) != 1) load = 0; std::fclose(f); }
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    gauge("cpu", cores > 0 ? load / static_cast<double>(cores) : 0.0);
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char key[64]; long long kb = 0, total = 0, avail = 0; char unit[16];
+        while (std::fscanf(f, "%63s %lld %15s", key, &kb, unit) >= 2) {
+            if (std::strcmp(key, "MemTotal:") == 0) total = kb;
+            else if (std::strcmp(key, "MemAvailable:") == 0) avail = kb;
+        }
+        std::fclose(f);
+        if (total > 0) gauge("memory", 1.0 - static_cast<double>(avail) / static_cast<double>(total));
+    }
+    out += "# TYPE superserver_draining gauge\n";
+    out += std::string("superserver_draining ") + (draining_flag() ? "1" : "0") + "\n";
+    return out;
+}
+
 inline std::string metrics_prometheus(long long jobs_queued) {
     std::string out;
     auto line = [&](const std::string& text) { out += text + "\n"; };

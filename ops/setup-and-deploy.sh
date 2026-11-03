@@ -366,6 +366,19 @@ do_verify() {
     vwarn "payment checks skipped: no active release or no env file"
   fi
 
+  echo "== crm"
+  if [ -L "$cur" ] && as_root test -f "$ENV_FILE"; then
+    local crmline
+    while IFS= read -r crmline; do
+      case "$crmline" in
+        PASS\ *) ok "${crmline#PASS }" ;;
+        WARN\ *) vwarn "${crmline#WARN }" ;;
+        FAIL\ *) fail "${crmline#FAIL }" ;;
+        SKIP\ *) ok "${crmline#SKIP }" ;;
+      esac
+    done < <(as_root cat "$ENV_FILE" | python3 -B "$APP_ROOT/ops/verify_crm.py" 2>/dev/null || echo "WARN crm checks could not run")
+  fi
+
   echo "== llm compression"
   if [ -L "$cur" ] && as_root test -f "$ENV_FILE"; then
     local cline

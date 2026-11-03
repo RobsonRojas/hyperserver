@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import site_compression
 import lead_form
+import crm_forms
+import release_store
 import seo
 import badge
 import share
@@ -257,6 +259,8 @@ def render_site(name: str, domain: str, data: dict) -> dict[str, str]:
              for rel, content in pages.items()}
     # Lead form when the owner enabled it (add-growth-features, group 1), then SEO artifacts.
     pages = lead_form.inject(domain, data, pages)
+    # CRM forms when the owner enabled the CRM (add-crm-module).
+    pages = crm_forms.inject(domain, data, pages)
     # Platform badge for plans without removal (add-powered-by-badge), before SEO so its link is in the sitemap pass.
     pages = share.apply(domain, data, pages)
     # GTM and Meta Pixel behind a consent notice (add-tracking-integrations-and-seo).
@@ -343,6 +347,15 @@ def publish_rerender(site_dir: str, data: dict | None = None) -> dict:
     staging = os.path.join(scratch, f"{name}-{uuid.uuid4().hex}")
     write_site(staging, pages, only_changed=False)
 
+    # Fencing (plan-scale-out, 4.2): when the edge took a lease for this render, it must still be the current one right
+    # before the swap. A holder that stalled past its lease writes nothing.
+    fence = release_store.fence_from_env()
+    try:
+        if fence:
+            fence.check()
+    except release_store.StaleLease:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     retired = os.path.join(scratch, f"{name}-retired-{uuid.uuid4().hex}")
     os.rename(site_dir, retired)
     try:
@@ -351,7 +364,15 @@ def publish_rerender(site_dir: str, data: dict | None = None) -> dict:
         os.rename(retired, site_dir)  # put the previous release back
         raise
     shutil.rmtree(retired, ignore_errors=True)
-    return {"pages": sorted(pages), "release": os.path.basename(staging)}
+    result = {"pages": sorted(pages), "release": os.path.basename(staging)}
+    if release_store.enabled():
+        # The local site is already live. A storage failure keeps the old active pointer and is reported, not hidden.
+        try:
+            result["release_id"] = release_store.publish_release(release_store.storage_from_env(output_root), name, site_dir, fence)
+        except Exception as exc:
+            print(f"release not published for {name}: {exc}", file=sys.stderr)
+            result["release_error"] = str(exc)
+    return result
 
 
 # Sample images the real-estate template used to reference but never generated (they were .jpg files that did
@@ -398,6 +419,16 @@ def set_form(site_dir: str, form: dict) -> dict:
     data.setdefault("site", {})["form"] = settings
     result = publish_rerender(site_dir, data)
     result["form"] = settings  # the edge stores exactly what the engine validated
+    return result
+
+
+def set_crm(site_dir: str, state: dict) -> dict:
+    """Saves the CRM state (enabled flag and form definitions) in the site data and publishes the site again."""
+    data = read_site_data(site_dir)
+    cleaned = crm_forms.normalize_state(state)
+    data.setdefault("site", {})["crm"] = cleaned
+    result = publish_rerender(site_dir, data)
+    result["crm"] = cleaned  # the edge stores exactly what the engine validated
     return result
 
 
@@ -510,6 +541,13 @@ def _cli(argv: list[str] | None = None) -> int:
     p_form.add_argument("--site-dir", required=True)
     p_form.set_defaults(func=lambda a: _cmd_form_set(a))
 
+    p_crm = sub.add_parser("crm-set", help="save the CRM state (JSON on stdin) and re-render")
+    p_crm.add_argument("--site-dir", required=True)
+    p_crm.set_defaults(func=lambda a: _cmd_crm_set(a))
+
+    p_crm_t = sub.add_parser("crm-templates", help="print the CRM form template catalog as JSON")
+    p_crm_t.set_defaults(func=lambda a: _cmd_crm_templates(a))
+
     p_badge = sub.add_parser("badge-set", help="set the platform badge (JSON on stdin) and re-render")
     p_badge.add_argument("--site-dir", required=True)
     p_badge.set_defaults(func=lambda a: _cmd_badge_set(a))
@@ -587,6 +625,25 @@ def _cmd_form_set(args) -> int:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         return 3
     print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_crm_set(args) -> int:
+    import json
+
+    try:
+        result = set_crm(args.site_dir, json.load(sys.stdin))
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 3
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_crm_templates(args) -> int:
+    import json
+
+    print(json.dumps({"templates": crm_forms.template_catalog()}, ensure_ascii=False))
     return 0
 
 

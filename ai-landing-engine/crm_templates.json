@@ -1,0 +1,76 @@
+{
+  "contact": {
+    "name": "Contato",
+    "description": "Pedido de contato simples: nome, e-mail, telefone e mensagem.",
+    "title": "Fale conosco",
+    "success_message": "Recebemos sua mensagem e vamos responder em breve.",
+    "consent_text": "Concordo em ser contatado sobre este pedido.",
+    "retention_days": 365,
+    "fields": [
+      {"key": "name", "label": "Nome", "type": "text", "required": true, "max": 120},
+      {"key": "email", "label": "E-mail", "type": "email", "required": true},
+      {"key": "phone", "label": "Telefone", "type": "phone", "required": false},
+      {"key": "message", "label": "Mensagem", "type": "textarea", "required": true, "max": 2000}
+    ]
+  },
+  "quote": {
+    "name": "Pedido de orçamento",
+    "description": "Orçamento com tipo de serviço, prazo e detalhes do pedido.",
+    "title": "Peça um orçamento",
+    "success_message": "Recebemos seu pedido de orçamento.",
+    "consent_text": "Concordo em receber o orçamento e ser contatado sobre ele.",
+    "retention_days": 365,
+    "fields": [
+      {"key": "name", "label": "Nome", "type": "text", "required": true, "max": 120},
+      {"key": "email", "label": "E-mail", "type": "email", "required": true},
+      {"key": "phone", "label": "Telefone", "type": "phone", "required": true},
+      {"key": "service", "label": "Serviço desejado", "type": "select", "required": true, "options": ["Serviço A", "Serviço B", "Outro"]},
+      {"key": "deadline", "label": "Prazo desejado", "type": "date", "required": false},
+      {"key": "details", "label": "Detalhes do pedido", "type": "textarea", "required": true, "max": 3000}
+    ]
+  },
+  "appointment": {
+    "name": "Agendamento",
+    "description": "Pedido de agendamento com data e horário preferidos.",
+    "title": "Agende um horário",
+    "success_message": "Recebemos seu pedido de agendamento e vamos confirmar.",
+    "consent_text": "Concordo em ser contatado para confirmar o agendamento.",
+    "retention_days": 180,
+    "fields": [
+      {"key": "name", "label": "Nome", "type": "text", "required": true, "max": 120},
+      {"key": "phone", "label": "Telefone", "type": "phone", "required": true},
+      {"key": "email", "label": "E-mail", "type": "email", "required": false},
+      {"key": "date", "label": "Data preferida", "type": "date", "required": true},
+      {"key": "period", "label": "Período", "type": "select", "required": true, "options": ["Manhã", "Tarde", "Noite"]},
+      {"key": "notes", "label": "Observações", "type": "textarea", "required": false, "max": 1000}
+    ]
+  },
+  "newsletter": {
+    "name": "Newsletter",
+    "description": "Inscrição em lista de novidades.",
+    "title": "Receba novidades",
+    "success_message": "Inscrição recebida. Obrigado!",
+    "consent_text": "Concordo em receber novidades por e-mail e posso cancelar quando quiser.",
+    "retention_days": 730,
+    "fields": [
+      {"key": "name", "label": "Nome", "type": "text", "required": false, "max": 120},
+      {"key": "email", "label": "E-mail", "type": "email", "required": true},
+      {"key": "interests", "label": "Interesses", "type": "multiselect", "required": false, "options": ["Novidades", "Promoções", "Eventos"]}
+    ]
+  },
+  "support": {
+    "name": "Suporte",
+    "description": "Pedido de suporte com assunto e prioridade.",
+    "title": "Pedir suporte",
+    "success_message": "Recebemos seu pedido de suporte.",
+    "consent_text": "Concordo em ser contatado sobre este atendimento.",
+    "retention_days": 365,
+    "fields": [
+      {"key": "name", "label": "Nome", "type": "text", "required": true, "max": 120},
+      {"key": "email", "label": "E-mail", "type": "email", "required": true},
+      {"key": "subject", "label": "Assunto", "type": "text", "required": true, "max": 160},
+      {"key": "priority", "label": "Prioridade", "type": "select", "required": true, "options": ["Baixa", "Normal", "Alta"]},
+      {"key": "description", "label": "Descrição", "type": "textarea", "required": true, "max": 4000}
+    ]
+  }
+}

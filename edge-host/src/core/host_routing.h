@@ -142,7 +142,7 @@ inline bool is_panel_page(const std::string& p) { return p == "/" || p == "/admi
 inline bool is_compliance_route(const std::string& p) {
     return p == "/abuse/report" || p == "/report.js" || p == "/privacy";
 }
-inline bool is_public_site_route(const std::string& p) { return starts(p, "/forms/") || is_compliance_route(p); }
+inline bool is_public_site_route(const std::string& p) { return starts(p, "/forms/") || starts(p, "/crm/") || is_compliance_route(p); }
 
 inline bool route_allowed(Surface s, const std::string& path) {
     switch (s) {

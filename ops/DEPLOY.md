@@ -364,3 +364,36 @@ depois de `python3 tests/run_eval.py --compare-compression` com chave real dizer
 305 MB: `pip install -r ai-landing-engine/requirements-headroom.txt`, fora do `requirements.txt` padrão). O `verify` tem a
 seção "llm compression" e só avisa. Detalhes, medições e privacidade em `ai-landing-engine/LLM_SETUP.md` (3.5).
 Reverter: `LLM_COMPRESSION=off` no `edge.env` e reiniciar.
+
+## CRM por site (change add-crm-module)
+
+O CRM guarda os contatos que os visitantes enviam pelos formulários de cada site, **cifrados** (AES-256-GCM), em um
+arquivo SQLite por site dentro de `CRM_DATA_DIR`.
+
+1. **Gerar a chave mestra** (uma vez) e guardá-la no `/etc/superserver/edge.env`:
+   `openssl rand -hex 32` → `CRM_MASTER_KEY=<64 caracteres>`. Mantenha uma **cópia fora do servidor** (gerenciador de
+   senhas). Sem a chave, os registros não se recuperam: é a garantia do desenho, não um defeito. Não cole a chave em chat
+   nem em commit.
+2. O diretório `CRM_DATA_DIR` (padrão `crm_data`, ao lado do banco) é criado com modo 0700 e cada arquivo com 0600. O
+   backup do diretório só serve com a chave do mesmo momento ou posterior.
+3. `./ops/setup-and-deploy.sh verify` confere a chave (formato, força), o `DEPLOY_SECRET` (assina os formulários) e as
+   permissões do diretório. Ele nunca imprime a chave.
+4. Depois de ligar: `rerender-all`, para os sites com CRM ligado ganharem o formulário.
+5. **Reversão**: `CRM_ENABLED=false` e reinício. Todas as rotas respondem 404 e os dados ficam intactos.
+6. **Rotação da chave mestra**: ponha a chave nova em `CRM_MASTER_KEY` (com `CRM_MASTER_KEY_VERSION` maior) e a antiga em
+   `CRM_MASTER_KEY_PREVIOUS` (+ `_VERSION`), reinicie, rode `POST /api/admin/crm/rotate-master` (painel: CRM → Auditoria →
+   "Reembrulhar chaves") e, com `unreadable: 0`, retire a chave antiga. Os registros não são recifrados.
+   **Rotação da chave de um site**: `POST /api/admin/crm/sites/{domínio}/rotate-key` (recifra em lotes, retomável).
+7. **Auditoria**: `GET /api/admin/crm/audit/verify` confere a cadeia de hash. Uma entrada alterada no banco aparece como
+   quebra. As entradas guardam só identificadores, nunca valores pessoais, e nunca são apagadas pela aplicação.
+8. **Plano**: a função `crm` entra nas funções liberadas por plano. O plano interno `legacy` a recebe sem linha nova
+   (as versões de plano são imutáveis); planos novos precisam listar `"crm": true` em `features`.
+
+Pendente em produção: gerar a chave, ligar, enviar um formulário real e conferir que o arquivo do site está cifrado.
+
+## Escala: drenagem, limite compartilhado, locks e releases (change plan-scale-out)
+
+Veja `docs/cluster.md` (o que existe, o que não existe, operação e reversão) e `docs/capacity.md` (limites medidos).
+Alertas de capacidade: `ops/alerts/capacity.rules.yml`. Na parada do serviço, `SIGTERM` esvazia o nó: `/healthz` passa a
+responder 503, o pedido em curso termina e o processo sai; ajuste `DRAIN_GRACE_SECONDS` ao intervalo de verificação do
+balanceador.

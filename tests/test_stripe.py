@@ -476,7 +476,7 @@ class StripeTests(unittest.TestCase):
                        'superserver_billing_events_total{result="invalid"}', 'superserver_provider_calls_total{result="ok"}'):
             self.assertGreater(self.counter(after, series), self.counter(before, series), series)
         self.assertGreater(self.counter(after, "superserver_last_reconcile_timestamp_seconds"), 0)
-        allowed = {"result", "status", "class", "host", "le"}
+        allowed = {"result", "status", "class", "host", "le", "resource"}  # resource: the four fixed saturation gauges
         for line in after.splitlines():
             if line.startswith("#") or "{" not in line:
                 continue
