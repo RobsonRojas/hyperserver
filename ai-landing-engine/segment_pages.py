@@ -134,7 +134,7 @@ def build_pages(gallery: list[dict]) -> dict[str, str]:
                                                       f'<p>Com um site próprio fica mais fácil ser encontrado.</p>{cta()}')
     if gallery:
         cards = "".join(f'<li><a href="{_e(platform_url())}/site/{_e(s["domain"])}/index.html" rel="noopener">{_e(s.get("title") or s["domain"])}</a>'
-                        f' <small>({_e(s.get("template", ""))})</small></li>' for s in gallery)
+                        f' <small style="font-size:.875rem">({_e(s.get("template", ""))})</small></li>' for s in gallery)
     else:
         cards = "<li>Em breve, sites de clientes que autorizaram a divulgação.</li>"
     pages["galeria/index.html"] = page("galeria", "Galeria de sites publicados",

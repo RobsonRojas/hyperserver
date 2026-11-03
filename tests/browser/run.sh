@@ -43,20 +43,15 @@ CHROME_PID=$!
 sleep 4
 
 status=0
-EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
-  node "$HERE/create_site_check.mjs" || status=1
-EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
-  node "$HERE/content_editor_check.mjs" || status=1
-EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
-  node "$HERE/password_toggle_check.mjs" || status=1
-EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
-  node "$HERE/subscriptions_check.mjs" || status=1
-EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
-  node "$HERE/tracking_check.mjs" || status=1
-EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
-  node "$HERE/responsive_check.mjs" || status=1
-EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
-  node "$HERE/crm_check.mjs" || status=1
-EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" \
-  node "$HERE/a11y_check.mjs" || status=1
+# ONLY=responsive_check runs a single check (the file name without .mjs).
+run() { [ -z "${ONLY:-}" ] || [ "$ONLY" = "$1" ] || return 0
+  EDGE="http://127.0.0.1:$EDGE_PORT" CDP="http://127.0.0.1:$CDP_PORT" node "$HERE/$1.mjs" || status=1; }
+run create_site_check
+run content_editor_check
+run password_toggle_check
+run subscriptions_check
+run tracking_check
+run responsive_check
+run crm_check
+run a11y_check
 exit $status

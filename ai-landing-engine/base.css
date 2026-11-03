@@ -42,7 +42,7 @@ nav.site-menu > ul a { display: flex; align-items: center; min-height: var(--ss-
 .lead-form input:not([type=checkbox]), .lead-form textarea { width: 100%; }
 
 /* Elements the platform injects. */
-.ss-badge { text-align: center; padding: 12px 8px; font: 13px/1.4 system-ui, sans-serif; background: #f5f5f5; color: #444; }
+.ss-badge { text-align: center; padding: 12px 8px; font: 14px/1.4 system-ui, sans-serif; background: #f5f5f5; color: #444; }
 .ss-badge a { color: #444; text-decoration: underline; display: inline-flex; align-items: center; min-height: var(--ss-touch); }
 .ss-share { text-align: center; margin: 16px 0; }
 .ss-share a { display: inline-flex; align-items: center; min-height: var(--ss-touch); padding: 0 16px; border-radius: 6px; background: #25d366; color: #073b1c; font: 600 14px system-ui, sans-serif; text-decoration: none; }

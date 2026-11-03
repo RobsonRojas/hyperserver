@@ -1,0 +1,1 @@
+{ "text": [], "covered": [], "routes": [ { "match": "reset", "reason": "precisa de um token enviado por e-mail" } ] }

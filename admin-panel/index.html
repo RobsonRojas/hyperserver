@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SuperServer — Plataforma</title>
-    <link rel="stylesheet" href="/admin/vendor/panel.b6f25a74.css">
+    <link rel="stylesheet" href="/admin/vendor/panel.b9fab70a.css">
     <script src="/admin/vendor/vue-3.5.13.global.prod.js"></script>
 </head>
 <body class="bg-gray-100 font-sans leading-normal tracking-normal">
@@ -105,8 +105,8 @@
                 <a href="#/crm" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]" data-testid="nav-crm">CRM</a>
                 <a href="#/referrals" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Indique e ganhe</a>
                 <a href="#/affiliate" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Afiliados</a>
-                <a v-if="user.is_admin" href="#/admin-affiliates" class="text-gray-700 hover:text-blue-600">Gestão de afiliados</a>
-                <a v-if="user.is_admin" href="#/admin-subscriptions" class="text-gray-700 hover:text-blue-600">Assinaturas</a>
+                <a v-if="user.is_admin" href="#/admin-affiliates" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Gestão de afiliados</a>
+                <a v-if="user.is_admin" href="#/admin-subscriptions" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Assinaturas</a>
                 <a href="#/lgpd" class="text-gray-700 hover:text-blue-600 flex items-center min-h-[44px]">Privacidade</a>
                 <button @click="logout" class="bg-red-600 hover:bg-red-800 text-white px-3 py-1 rounded min-h-[44px]">Sair</button>
             </nav>
