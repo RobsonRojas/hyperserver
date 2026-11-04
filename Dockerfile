@@ -7,7 +7,7 @@
 FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
- && apt-get install -y --no-install-recommends g++ cmake make libssl-dev libcrypt-dev libbrotli-dev zlib1g-dev \
+ && apt-get install -y --no-install-recommends g++ cmake make libssl-dev libcrypt-dev libbrotli-dev zlib1g-dev libpq-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY edge-host ./edge-host
@@ -20,7 +20,7 @@ FROM ubuntu:24.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      tini curl ca-certificates libssl3t64 libcrypt1 libbrotli1 python3 python3-jsonschema python3-requests \
+      tini curl ca-certificates libssl3t64 libcrypt1 libbrotli1 libpq5 postgresql-client python3 python3-jsonschema python3-requests \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 superserver \
  && useradd --system --uid 10001 --gid superserver --home-dir /data --shell /usr/sbin/nologin superserver
@@ -32,6 +32,8 @@ COPY edge-host/migrations /app/edge-host/migrations
 COPY edge-host/seeds /app/edge-host/seeds
 COPY ai-landing-engine /app/ai-landing-engine
 COPY admin-panel /app/admin-panel
+# Postgres deployment tooling: schema initialisation, verification and rollback (openspec: plan-scale-out).
+COPY ops/pg_migrate.py ops/pg_init.sh /app/ops/
 # Generated sites, locks and previews live in the output volume, not in the image.
 RUN rm -rf /app/ai-landing-engine/output /app/ai-landing-engine/__pycache__ \
  && mkdir -p /app/ai-landing-engine/output /data \

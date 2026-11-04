@@ -28,7 +28,7 @@ import time
 import unittest
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-BINARY = os.path.join(REPO_ROOT, "edge-host", "edge_host")
+BINARY = os.environ.get("EDGE_BINARY") or os.path.join(REPO_ROOT, "edge-host", "edge_host")
 PORT = int(os.environ.get("TEST_EDGE_HARDEN_PORT", "18091"))
 SECRET = "test-harden-secret"
 

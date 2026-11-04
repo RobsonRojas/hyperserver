@@ -21,7 +21,7 @@ import unittest
 import uuid
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-BINARY = os.path.join(REPO, "edge-host", "edge_host")
+BINARY = os.environ.get("EDGE_BINARY") or os.path.join(REPO, "edge-host", "edge_host")
 MIGRATION = os.path.join(REPO, "edge-host", "migrations", "023_billing.sql")
 PORT = int(os.environ.get("TEST_BILLING_PORT", "18180"))
 

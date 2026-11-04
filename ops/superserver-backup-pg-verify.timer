@@ -1,0 +1,10 @@
+[Unit]
+Description=Verify the Postgres backup daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+AccuracySec=15m
+
+[Install]
+WantedBy=timers.target

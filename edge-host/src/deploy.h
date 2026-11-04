@@ -31,6 +31,9 @@
 #include <openssl/hmac.h>
 
 #include "api.h"
+#include "store.h"
+#include "jobs.h"
+#include "locks.h"
 
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE (1 << 1)
@@ -411,6 +414,23 @@ inline void handle_deploy(int sock, const std::string& request, const std::strin
 
     std::lock_guard<std::mutex> lock(domain_mutex(domain));
 
+    // One publisher per site across processes and nodes (openspec: plan-scale-out, 4.2). When the shared
+    // database cannot answer we fall back to the in-process mutex alone, as a single node always did.
+    jobs::Db lock_conn;
+    locks::Lease lease;
+    struct LeaseGuard {
+        jobs::Db& conn;
+        locks::Lease& lease;
+        ~LeaseGuard() { if (lease.held) locks::release(conn.db, lease); }
+    } lease_guard{lock_conn, lease};
+    if (lock_conn) {
+        lease = locks::acquire(lock_conn.db, "site:" + domain, locks::owner_id(), jobs::lease_seconds());
+        if (!lease.held && !lease.error) {
+            api::error(sock, 409, "site is being published by another node");
+            return;
+        }
+    }
+
     fs::create_directories(staging_root, ec);
     fs::remove_all(staging, ec);
     fs::create_directories(staging, ec);
@@ -419,6 +439,12 @@ inline void handle_deploy(int sock, const std::string& request, const std::strin
     if (!extract_tar(body, staging, error)) {
         fs::remove_all(staging, ec); // roll back
         api::error(sock, 400, "deploy rejected: " + error);
+        return;
+    }
+    // Fencing: a holder that stalled past its lease must not swap the release in.
+    if (lease.held && !locks::valid(lock_conn.db, lease)) {
+        fs::remove_all(staging, ec); // roll back
+        api::error(sock, 409, "deploy lease expired before publishing");
         return;
     }
     if (!atomic_replace(staging, target, error)) {

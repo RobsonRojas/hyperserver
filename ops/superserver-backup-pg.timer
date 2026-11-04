@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Superserver Postgres backup every six hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+Persistent=true
+AccuracySec=5m
+
+[Install]
+WantedBy=timers.target

@@ -22,6 +22,8 @@ import time
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# This file tests the SQLite runner inside the edge binary, so it always uses the real binary (never the Postgres
+# wrapper of tests/run_suite_postgres.sh). The Postgres runner is tested in test_pg_migrate.py.
 BINARY = os.path.join(REPO_ROOT, "edge-host", "edge_host")
 DB_NAME = "hosting_admin.sqlite"
 

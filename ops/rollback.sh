@@ -5,6 +5,9 @@
 #   ops/rollback.sh            # back to the release recorded by the last deploy
 #   ops/rollback.sh <sha>      # to a specific release already on the server
 #
+# Rolls the CODE back. With Postgres the schema stays as the newer release left it: migrations are additive, so the
+# previous release runs on it unchanged; a data change is never undone here (use the backups, ops/backup-postgres.sh).
+#
 # Uses the same environment variables as deploy-release.sh (APP_ROOT, SERVICE,
 # SYSTEMCTL, HEALTH_PORT, HEALTH_TIMEOUT).
 set -euo pipefail

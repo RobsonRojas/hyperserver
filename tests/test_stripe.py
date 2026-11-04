@@ -482,8 +482,13 @@ class StripeTests(unittest.TestCase):
                 continue
             labels = set(re.findall(r"([a-z_]+)=\"", line.split("}")[0]))
             self.assertTrue(labels <= allowed, line)
-        for secret in (sid, str(account), "sub_", "evt_"):
+        for secret in (sid, "sub_", "evt_"):
             self.assertNotIn(secret, after)
+        # The account id is a small number that can equal a counter by chance, so look for it only where an
+        # identifier would be: inside a label value.
+        label_values = [v for line in after.splitlines() if "{" in line and not line.startswith("#")
+                        for v in re.findall(r'="([^"]*)"', line.split("}")[0])]
+        self.assertNotIn(str(account), label_values)
 
 if __name__ == "__main__":
     unittest.main()

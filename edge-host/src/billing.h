@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "api.h"
+#include "store.h"
 #include "jobs.h"
 
 using json = nlohmann::json;
@@ -74,24 +75,23 @@ struct Entitlements {
     std::string features_json = "{}";
 };
 
-inline Entitlements load_entitlements(sqlite3* db, long long account_id) {
+inline Entitlements load_entitlements(store::Handle db, long long account_id) {
     Entitlements e;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db,
-        "SELECT s.id, p.code, s.status, v.id, v.limits_json, v.features_json FROM subscriptions s"
+    store::Stmt st;
+    st.prepare(db, "SELECT s.id, p.code, s.status, v.id, v.limits_json, v.features_json FROM subscriptions s"
         " JOIN plan_versions v ON v.id = s.plan_version_id JOIN plans p ON p.id = v.plan_id"
-        " WHERE s.account_id = ? AND s.status <> 'canceled' ORDER BY s.id DESC LIMIT 1", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, account_id);
-    if (sqlite3_step(st) == SQLITE_ROW) {
+        " WHERE s.account_id = ? AND s.status <> 'canceled' ORDER BY s.id DESC LIMIT 1");
+    st.bind(1, account_id);
+    if (st.row()) {
         e.has_subscription = true;
-        e.subscription_id = sqlite3_column_int64(st, 0);
-        e.plan_code = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
-        e.status = reinterpret_cast<const char*>(sqlite3_column_text(st, 2));
-        e.plan_version_id = sqlite3_column_int64(st, 3);
-        e.limits_json = reinterpret_cast<const char*>(sqlite3_column_text(st, 4));
-        e.features_json = reinterpret_cast<const char*>(sqlite3_column_text(st, 5));
+        e.subscription_id = st.i64(0);
+        e.plan_code = st.text(1);
+        e.status = st.text(2);
+        e.plan_version_id = st.i64(3);
+        e.limits_json = st.text(4);
+        e.features_json = st.text(5);
     }
-    sqlite3_finalize(st);
+    st.finalize();
     return e;
 }
 
@@ -128,32 +128,30 @@ inline std::string cycle_start(long long now) {
     return buf;
 }
 
-inline long long counter_value(sqlite3* db, long long account_id, const std::string& metric) {
-    sqlite3_stmt* st = nullptr;
+inline long long counter_value(store::Handle db, long long account_id, const std::string& metric) {
+    store::Stmt st;
     long long value = 0;
-    sqlite3_prepare_v2(db, "SELECT value FROM usage_counters WHERE account_id = ? AND metric = ? AND cycle_start = ?",
-                       -1, &st, nullptr);
+    st.prepare(db, "SELECT value FROM usage_counters WHERE account_id = ? AND metric = ? AND cycle_start = ?");
     std::string cycle = cycle_start(api::now_epoch());
-    sqlite3_bind_int64(st, 1, account_id);
-    sqlite3_bind_text(st, 2, metric.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, cycle.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) == SQLITE_ROW) value = sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
+    st.bind(1, account_id);
+    st.bind(2, metric);
+    st.bind(3, cycle);
+    if (st.row()) value = st.i64(0);
+    st.finalize();
     return value;
 }
 
-inline void counter_add(sqlite3* db, long long account_id, const std::string& metric, long long amount) {
-    sqlite3_stmt* st = nullptr;
+inline void counter_add(store::Handle db, long long account_id, const std::string& metric, long long amount) {
+    store::Stmt st;
     std::string cycle = cycle_start(api::now_epoch());
-    sqlite3_prepare_v2(db,
-        "INSERT INTO usage_counters (account_id, metric, cycle_start, value) VALUES (?, ?, ?, ?)"
-        " ON CONFLICT (account_id, metric, cycle_start) DO UPDATE SET value = value + excluded.value", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, account_id);
-    sqlite3_bind_text(st, 2, metric.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, cycle.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 4, amount);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.prepare(db, "INSERT INTO usage_counters (account_id, metric, cycle_start, value) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT (account_id, metric, cycle_start) DO UPDATE SET value = usage_counters.value + excluded.value");
+    st.bind(1, account_id);
+    st.bind(2, metric);
+    st.bind(3, cycle);
+    st.bind(4, amount);
+    st.run();
+    st.finalize();
 }
 
 // ---- Decision (3.2 and 3.4) ----
@@ -166,7 +164,7 @@ struct Refusal {
 
 // Checks a paid operation before it runs. `current` is the amount in use before the operation, `amount` is what
 // the operation adds. Returns true when it may proceed; otherwise fills `refusal`.
-inline bool allowed(sqlite3* db, long long account_id, const std::string& metric, long long current,
+inline bool allowed(store::Handle db, long long account_id, const std::string& metric, long long current,
                     long long amount, Refusal& refusal) {
     Entitlements e = load_entitlements(db, account_id);
     if (!enforcing()) return true;
@@ -184,7 +182,7 @@ inline bool allowed(sqlite3* db, long long account_id, const std::string& metric
 }
 
 // Usage report for the owner: used, limit and whether the warning threshold (80%) is reached.
-inline json usage_report(sqlite3* db, long long account_id, long long sites_used, long long domains_used) {
+inline json usage_report(store::Handle db, long long account_id, long long sites_used, long long domains_used) {
     Entitlements e = load_entitlements(db, account_id);
     auto metric = [&](const std::string& name, long long used) {
         long long limit = limit_for(e, name);

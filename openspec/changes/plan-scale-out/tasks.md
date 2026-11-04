@@ -1,5 +1,10 @@
 # Tasks: plan-scale-out
 
+> **Nota (change `migrate-sqlite-to-postgres`):** cobertas por aquela change, com testes: 2.1 (camada de acesso `store.h`/`repo.h`), 2.2, 2.3
+> (backend Postgres e migrações), 2.4 e 4.2 (lock global de migração: `ops/pg_migrate.py migrate`), 2.6 (`reverse`). **Substituída por decisão:** 2.5
+> (dupla escrita; ver o design D7 de lá). **Continuam abertas, porque exigem ambiente que não existe aqui:** 5.2 (migração em staging real),
+> 5.3 (vários nós atrás de um balanceador real; só houve dois nós no mesmo Postgres no ensaio de deploy), 1.2 e 3.5. Os checkboxes abaixo não foram alterados.
+
 ## 1. Capacidade e saturação
 
 - [x] 1.1 Criar cenários de benchmark (`k6`/`wrk`) para estático pequeno/grande, API autenticada e fila de render — `tests/bench/capacity_bench.py` (Python asyncio, sem dependência: `k6` e `wrk` não estão instalados aqui); cenários: estático pequeno e de 100 KB, API autenticada, fila de geração, sites por disco
@@ -10,12 +15,12 @@
 
 ## 2. Abstração de metadados
 
-- [ ] 2.1 Extrair a interface `MetadataStore` para users, sessions, sites, domains, jobs, plans e audit, mantendo a implementação SQLite atual — NÃO feito: exige trocar o acesso a dados de todo o edge e um Postgres para testar (veja `docs/cluster.md`)
-- [ ] 2.2 Criar testes de contrato executados contra SQLite e, quando configurado, Postgres
+- [ ] 2.1 Extrair a interface `MetadataStore` para users, sessions, sites, domains, jobs, plans e audit, mantendo a implementação SQLite atual — NÃO feito: exige trocar o acesso a dados de todo o edge e um Postgres para testar (veja `docs/cluster.md`). Plano por etapas, com o tamanho medido (210 `sqlite3_prepare`, 96 `jobs::Db`, 22 `BEGIN IMMEDIATE`) e a recomendação de medir a capacidade antes, em `docs/postgres-migration-plan.md`
+- [ ] 2.2 Criar testes de contrato executados contra SQLite e, quando configurado, Postgres — feito só para a ferramenta de migração: `tests/test_pg_migrate.py` (5 testes, contra um Postgres 17 descartável; pula sem `PG_TEST_PSQL`). Faltam os testes de contrato da camada de acesso do edge, que depende de 2.1
 - [ ] 2.3 Implementar `PostgresMetadataStore` e migrações com guards de dialeto
-- [ ] 2.4 Executar migração sob lock global e registrar aplicação uma única vez no cluster
+- [ ] 2.4 Executar migração sob lock global e registrar aplicação uma única vez no cluster — feito para `ops/pg_migrate.py backfill` (advisory lock + tabela marcadora, segunda execução não faz nada; testado). Falta o `apply_migrations` do próprio edge
 - [ ] 2.5 Implementar dupla escrita e verificação por amostragem com contadores de divergência
-- [ ] 2.6 Implementar backfill reverso e rollback para SQLite documentados e testados
+- [ ] 2.6 Implementar backfill reverso e rollback para SQLite documentados e testados — `ops/pg_migrate.py reverse` reconstrói um SQLite novo (nunca sobrescreve) com o DDL original, testado ida e volta sem perda. Falta o rollback por flag, que depende de 2.3/2.5
 
 ## 3. Output versionado e cache
 
@@ -29,7 +34,7 @@
 ## 4. Coordenação distribuída e nós stateless
 
 - [x] 4.1 Implementar tabela `locks` com lease, fencing token e recuperação de lock expirado — `edge-host/src/locks.h` e `edge-host/tests/test_locks.cpp`
-- [ ] 4.2 Aplicar lock de site em render/deploy e lock global em migração, rejeitando publicação com token vencido — feito para a geração (runner): lease `site:<domínio>` e fencing conferido pelo motor antes da troca. Falta o mesmo no deploy (`deploy.h`) e o lock global de migração
+- [ ] 4.2 Aplicar lock de site em render/deploy e lock global em migração, rejeitando publicação com token vencido — feito para a geração (runner): lease `site:<domínio>` e fencing conferido pelo motor antes da troca. Deploy (`deploy.h`) também feito: lease `site:<domínio>` (409 se outro nó publica), fencing conferido antes da troca, lease liberado por RAII em toda saída; testes do edge passam (11/11), sem teste de integração concorrente do `/deploy` ainda. Falta o lock global de migração
 - [x] 4.3 Implementar rate limit distribuído por contador atômico no banco
 - [x] 4.4 Implementar drenagem em `SIGTERM` e health check para remoção do balanceador
 - [x] 4.5 Testes: dois publishers concorrentes serializados, lock obsoleto recuperado, limite compartilhado entre nós e drenagem sem cortar requisições

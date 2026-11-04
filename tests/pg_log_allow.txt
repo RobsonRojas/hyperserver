@@ -1,0 +1,7 @@
+plan versions are immutable
+invoices are immutable
+invoice amounts and periods are immutable
+duplicate key value violates unique constraint
+no_such_table
+relation "no_such_table" does not exist
+relation "pg_dialect_t" does not exist

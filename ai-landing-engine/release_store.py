@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import uuid
@@ -52,12 +53,21 @@ def keep_count() -> int:
 # --------------------------------------------------------------------------- fencing
 
 class Fence:
-    """The lease the edge took for this render: resource, owner and token, read from the environment it sets."""
+    """The lease the edge took for this render: resource, owner and token, read from the environment it sets.
+    The lease lives in the platform database. With SQLite the engine reads the file (`db`); with Postgres it asks the
+    edge binary (`edge`), which already knows how to reach the database, so the engine needs no database driver."""
 
-    def __init__(self, db: str, resource: str, owner: str, token: int):
-        self.db, self.resource, self.owner, self.token = db, resource, owner, token
+    def __init__(self, db: str, resource: str, owner: str, token: int, edge: str = ""):
+        self.db, self.resource, self.owner, self.token, self.edge = db, resource, owner, token, edge
 
     def check(self) -> None:
+        if self.edge:
+            rc = subprocess.run([self.edge, "--check-lease", self.resource, self.owner, str(self.token)],
+                                capture_output=True, timeout=15).returncode
+            if rc != 0:  # 3: the lease is not current; anything else: the database did not answer, so do not publish
+                raise StaleLease(f"the lease on {self.resource} (token {self.token}) is no longer current" if rc == 3
+                                 else f"could not confirm the lease on {self.resource} (exit {rc})")
+            return
         conn = sqlite3.connect(f"file:{self.db}?mode=ro", uri=True, timeout=5)
         try:
             row = conn.execute("SELECT owner, fencing_token, expires_at FROM locks WHERE resource = ?", (self.resource,)).fetchone()
@@ -69,9 +79,10 @@ class Fence:
 
 def fence_from_env() -> Fence | None:
     db, resource, owner, token = (os.environ.get(k, "") for k in ("SS_FENCE_DB", "SS_FENCE_RESOURCE", "SS_FENCE_OWNER", "SS_FENCE_TOKEN"))
-    if not (db and resource and owner and token.isdigit()):
+    edge = os.environ.get("SS_FENCE_EDGE", "")
+    if not ((db or edge) and resource and owner and token.isdigit()):
         return None
-    return Fence(db, resource, owner, int(token))
+    return Fence(db, resource, owner, int(token), edge)
 
 
 # --------------------------------------------------------------------------- manifest

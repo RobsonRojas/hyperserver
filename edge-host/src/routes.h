@@ -13,9 +13,10 @@
 
 #include <sys/file.h>
 #include <fstream>
-#include <sqlite_orm/sqlite_orm.h>
+#include "repo.h"
 
 #include "api.h"
+#include "store.h"
 #include "auth.h"
 #include "domain_verify.h"
 #include "import_fetch.h"
@@ -40,7 +41,7 @@ namespace routes {
 
 // Defined in crm_routes.h (included before handle_api); used earlier by the site delete handler and the runner tick.
 inline void crm_erase_site_data(const std::string& domain, const std::string& actor, const std::string& role);
-inline void crm_tick(sqlite3* db);
+inline void crm_tick(store::Handle db);
 
 using api::json;
 
@@ -64,7 +65,7 @@ bool auth_user(Storage& db, const std::string& token, User& out) {
     // Sessions are stored hashed, so look up by the hash of the presented token.
     std::string hashed = hash_session_token(token);
     auto sessions = db.template get_all<Session>(
-        sqlite_orm::where(sqlite_orm::c(&Session::token_hash) == hashed));
+        orm::where(orm::c(&Session::token_hash) == hashed));
     if (sessions.empty()) return false;
     // Expired sessions (and legacy rows with no expires_at) are rejected.
     if (sessions.front().expires_at <= api::now_epoch()) return false;
@@ -101,7 +102,7 @@ bool user_is_admin(Storage& db, const User& user) {
 template <class Storage>
 bool ensure_role(Storage& db, const std::string& name, int& role_id) {
     auto roles = db.template get_all<Role>(
-        sqlite_orm::where(sqlite_orm::c(&Role::name) == name));
+        orm::where(orm::c(&Role::name) == name));
     if (!roles.empty()) {
         role_id = roles.front().id;
         return true;
@@ -117,14 +118,14 @@ bool ensure_role(Storage& db, const std::string& name, int& role_id) {
 template <class Storage>
 bool find_user_by_login(Storage& db, const std::string& login, User& out) {
     auto by_name = db.template get_all<User>(
-        sqlite_orm::where(sqlite_orm::c(&User::username) == login));
+        orm::where(orm::c(&User::username) == login));
     if (!by_name.empty()) {
         out = by_name.front();
         return true;
     }
     if (login.find('@') != std::string::npos) {
         auto by_email = db.template get_all<User>(
-            sqlite_orm::where(sqlite_orm::c(&User::email) == login));
+            orm::where(orm::c(&User::email) == login));
         if (!by_email.empty()) {
             out = by_email.front();
             return true;
@@ -154,7 +155,7 @@ inline json site_json(const UserSite& s) {
 template <class Storage>
 bool find_site(Storage& db, const std::string& domain, UserSite& out) {
     auto sites = db.template get_all<UserSite>(
-        sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+        orm::where(orm::c(&UserSite::domain) == domain));
     if (sites.empty()) return false;
     out = sites.front();
     return true;
@@ -199,16 +200,15 @@ inline json custom_domain_json(const CustomDomain& d, const std::string& site_do
 inline void assign_legacy_subscription(long long account_id) {
     jobs::Db queue;
     if (!queue) return;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO subscriptions (account_id, plan_version_id, status, period_start, period_end, provider, created_at, updated_at)"
-        " SELECT ?, v.id, 'active', datetime('now'), '9999-12-31 23:59:59', 'none', datetime('now'), datetime('now')"
+    store::Stmt st;
+    st.prepare(queue.db, "INSERT INTO subscriptions (account_id, plan_version_id, status, period_start, period_end, provider, created_at, updated_at)"
+        " SELECT ?, v.id, 'active', " + store::sql::now() + ", '9999-12-31 23:59:59', 'none', " + store::sql::now() + ", " + store::sql::now() + ""
         " FROM plans p JOIN plan_versions v ON v.plan_id = p.id AND v.version = 1"
-        " WHERE p.code = 'legacy' AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE account_id = ?)", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, account_id);
-    sqlite3_bind_int64(st, 2, account_id);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+        " WHERE p.code = 'legacy' AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE account_id = ?)");
+    st.bind(1, account_id);
+    st.bind(2, account_id);
+    st.run();
+    st.finalize();
 }
 
 template <class Storage>
@@ -236,14 +236,14 @@ void handle_register(Storage& db, int sock, const json& payload,
     }
 
     auto existing = db.template get_all<User>(
-        sqlite_orm::where(sqlite_orm::c(&User::username) == username));
+        orm::where(orm::c(&User::username) == username));
     if (!existing.empty()) {
         api::error(sock, 409, "username already taken");
         return;
     }
     if (!email.empty()) {
         auto by_email = db.template get_all<User>(
-            sqlite_orm::where(sqlite_orm::c(&User::email) == email));
+            orm::where(orm::c(&User::email) == email));
         if (!by_email.empty()) {
             api::error(sock, 409, "email already registered");
             return;
@@ -258,7 +258,14 @@ void handle_register(Storage& db, int sock, const json& payload,
 
     std::string salt = api::random_salt();
     User user{-1, username, hash_password(password, salt), salt, role_id, email, api::now_string()};
-    int user_id = db.insert(user);
+    int user_id = 0;
+    try {
+        user_id = db.insert(user);
+    } catch (const orm::Conflict&) {
+        // A concurrent request registered the same username or email between the check above and this insert.
+        api::error(sock, 409, "username or email already registered");
+        return;
+    }
     assign_legacy_subscription(user_id);
     {
         jobs::Db growth_db;
@@ -321,7 +328,7 @@ template <class Storage>
 void handle_logout(Storage& db, int sock, const std::string& token) {
     if (!token.empty()) {
         db.template remove_all<Session>(
-            sqlite_orm::where(sqlite_orm::c(&Session::token_hash) == hash_session_token(token)));
+            orm::where(orm::c(&Session::token_hash) == hash_session_token(token)));
     }
     api::ok_json(sock, json{{"message", "logged out"}});
 }
@@ -343,8 +350,8 @@ void handle_password_recovery(Storage& db, int sock, const json& payload) {
     // Issuing a new token invalidates every earlier unused token for the account,
     // so only the most recent link works (task 2.3).
     auto outstanding = db.template get_all<PasswordReset>(
-        sqlite_orm::where(sqlite_orm::c(&PasswordReset::user_id) == user.id &&
-                          sqlite_orm::c(&PasswordReset::used) == 0));
+        orm::where(orm::c(&PasswordReset::user_id) == user.id &&
+                          orm::c(&PasswordReset::used) == 0));
     for (auto& old : outstanding) {
         old.used = 1;
         old.used_at = api::now_string();
@@ -402,7 +409,7 @@ void handle_password_reset(Storage& db, int sock, const json& payload) {
     // does not reveal which case applied (task 2.5).
     const char* rejected = "invalid or expired recovery token";
     auto resets = db.template get_all<PasswordReset>(
-        sqlite_orm::where(sqlite_orm::c(&PasswordReset::token_hash) == hash_reset_token(token)));
+        orm::where(orm::c(&PasswordReset::token_hash) == hash_reset_token(token)));
     if (resets.empty()) {
         api::error(sock, 400, rejected);
         return;
@@ -426,10 +433,10 @@ void handle_password_reset(Storage& db, int sock, const json& payload) {
     // request whose claim is in the row proceeds.
     const std::string claim = api::now_string() + " " + api::random_salt();
     db.template update_all(
-        sqlite_orm::set(sqlite_orm::c(&PasswordReset::used) = 1,
-                        sqlite_orm::c(&PasswordReset::used_at) = claim),
-        sqlite_orm::where(sqlite_orm::c(&PasswordReset::id) == reset.id &&
-                          sqlite_orm::c(&PasswordReset::used) == 0));
+        orm::set(orm::c(&PasswordReset::used) = 1,
+                        orm::c(&PasswordReset::used_at) = claim),
+        orm::where(orm::c(&PasswordReset::id) == reset.id &&
+                          orm::c(&PasswordReset::used) == 0));
     PasswordReset claimed = db.template get<PasswordReset>(reset.id);
     if (claimed.used_at != claim) {
         api::error(sock, 400, rejected);
@@ -442,7 +449,7 @@ void handle_password_reset(Storage& db, int sock, const json& payload) {
     db.update(user);
 
     // Invalidate every existing session for that account.
-    db.template remove_all<Session>(sqlite_orm::where(sqlite_orm::c(&Session::user_id) == reset.user_id));
+    db.template remove_all<Session>(orm::where(orm::c(&Session::user_id) == reset.user_id));
 
     api::ok_json(sock, json{{"message", "password updated"}});
 }
@@ -482,7 +489,7 @@ void handle_profile_update(Storage& db, int sock, User& user, const json& payloa
     }
     if (username != user.username) {
         auto clash = db.template get_all<User>(
-            sqlite_orm::where(sqlite_orm::c(&User::username) == username));
+            orm::where(orm::c(&User::username) == username));
         if (!clash.empty()) {
             api::error(sock, 409, "username already taken");
             return;
@@ -490,7 +497,7 @@ void handle_profile_update(Storage& db, int sock, User& user, const json& payloa
     }
     if (!email.empty() && email != user.email) {
         auto clash = db.template get_all<User>(
-            sqlite_orm::where(sqlite_orm::c(&User::email) == email));
+            orm::where(orm::c(&User::email) == email));
         if (!clash.empty()) {
             api::error(sock, 409, "email already registered");
             return;
@@ -525,7 +532,7 @@ inline void send_refusal(int sock, const billing::Refusal& r) {
 }
 
 // Runs one limit check against the account's plan. Writes the refusal and returns false when blocked.
-inline bool billing_gate(sqlite3* db, int sock, long long account, const std::string& metric, long long current,
+inline bool billing_gate(store::Handle db, int sock, long long account, const std::string& metric, long long current,
                          long long amount = 1) {
     billing::Refusal refusal;
     if (billing::allowed(db, account, metric, current, amount, refusal)) return true;
@@ -535,15 +542,37 @@ inline bool billing_gate(sqlite3* db, int sock, long long account, const std::st
 
 template <class Storage>
 long long owned_sites(Storage& db, const User& user) {
-    return static_cast<long long>(db.template count<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::user_id) == user.id)));
+    return static_cast<long long>(db.template count<UserSite>(orm::where(orm::c(&UserSite::user_id) == user.id)));
 }
 
 template <class Storage>
 long long owned_domains(Storage& db, const User& user) {
     // Free platform subdomains do not count against the custom-domain limit.
-    return static_cast<long long>(db.template count<CustomDomain>(sqlite_orm::where(
-        sqlite_orm::c(&CustomDomain::user_id) == user.id &&
-        sqlite_orm::c(&CustomDomain::verification_method) != "platform")));
+    return static_cast<long long>(db.template count<CustomDomain>(orm::where(
+        orm::c(&CustomDomain::user_id) == user.id &&
+        orm::c(&CustomDomain::verification_method) != "platform")));
+}
+
+// Picks a free domain for `site` and inserts its row in one step: the unique index on user_sites.domain settles a
+// race between concurrent requests, so two sites never share a domain. A name already used (in the table or as a
+// leftover directory of a deleted site) moves on to "-2", "-3", ... On success site.domain and site.id are set.
+template <class Storage>
+bool reserve_site(Storage& db, UserSite& site, const std::string& base, const std::string& engine) {
+    std::string domain = base;
+    for (int i = 2; i < 200; ++i) {
+        std::error_code ec;
+        if (!std::filesystem::exists(engine + "/output/" + domain, ec)) {
+            site.domain = domain;
+            try {
+                site.id = db.insert(site);
+                return true;
+            } catch (const orm::Conflict&) {
+                // taken by a concurrent request (or already in use): try the next name
+            }
+        }
+        domain = base + "-" + std::to_string(i);
+    }
+    return false;
 }
 
 template <class Storage>
@@ -588,17 +617,15 @@ void handle_create_site(Storage& db, int sock, const User& user, const json& pay
         if (!billing_gate(queue.db, sock, user.id, "sites", owned_sites(db, user))) return;
     }
 
-    // Derive a unique, DNS-safe domain owned by this user.
+    // Derive a unique, DNS-safe domain owned by this user. The row is inserted first: the unique index, not a
+    // check followed by an insert, decides between concurrent requests for the same name.
     std::string base = api::slugify(name) + "-u" + std::to_string(user.id);
-    std::string domain = base;
-    for (int i = 2; i < 200; ++i) {
-        auto clash = db.template get_all<UserSite>(
-            sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
-        std::error_code ec;
-        bool dir_exists = std::filesystem::exists(engine + "/output/" + domain, ec);
-        if (clash.empty() && !dir_exists) break;
-        domain = base + "-" + std::to_string(i);
+    UserSite site{-1, user.id, name, base, tpl, api::now_string(), 1};
+    if (!reserve_site(db, site, base, engine)) {
+        api::error(sock, 409, "could not reserve a domain for this site, try again");
+        return;
     }
+    const std::string domain = site.domain;
 
     int rc = -1;
     std::string out = api::run_process({"python3", engine + "/site_render.py", "instantiate",
@@ -606,14 +633,12 @@ void handle_create_site(Storage& db, int sock, const User& user, const json& pay
                                         "--output", engine + "/output"},
                                        60, rc);
     if (rc != 0 || !std::filesystem::exists(engine + "/output/" + domain + "/index.html")) {
+        db.template remove<UserSite>(site.id);   // release the reserved domain
         api::error(sock, 500, "failed to instantiate template: " + out);
         return;
     }
 
-    UserSite site{-1, user.id, name, domain, tpl, api::now_string(), 1};
-    int site_id = db.insert(site);
     { jobs::Db badge_db; if (badge_db) growth::queue_badge_refresh(badge_db.db, user.id); }
-    site.id = site_id;
 
     api::send_json(sock, "201 Created", json{{"site", site_json(site)}});
 }
@@ -635,7 +660,7 @@ void handle_delete_site(Storage& db, int sock, const User& user, const std::stri
         std::filesystem::remove_all(engine + "/output/" + site.domain, ec);
     }
     db.template remove_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::site_id) == site.id));
+        orm::where(orm::c(&CustomDomain::site_id) == site.id));
     db.template remove<UserSite>(site.id);
     crm_erase_site_data(site.domain, std::to_string(user.id), user_is_admin(db, user) ? "admin" : "owner");
     api::ok_json(sock, json{{"message", "site deleted"}});
@@ -646,7 +671,7 @@ void handle_delete_site(Storage& db, int sock, const User& user, const std::stri
 template <class Storage>
 void handle_domains_list(Storage& db, int sock, const User& user) {
     auto bindings = db.template get_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::user_id) == user.id));
+        orm::where(orm::c(&CustomDomain::user_id) == user.id));
     json arr = json::array();
     for (auto& d : bindings) {
         std::string site_domain;
@@ -683,15 +708,15 @@ void handle_platform_subdomain_claim(Storage& db, int sock, const User& user, co
         return;
     }
     auto clash = db.template get_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+        orm::where(orm::c(&CustomDomain::domain) == domain));
     if (!clash.empty()) {
         api::error(sock, 409, "subdomain already in use");
         return;
     }
     // One free subdomain per site: release the current one before claiming another.
-    auto existing = db.template get_all<CustomDomain>(sqlite_orm::where(
-        sqlite_orm::c(&CustomDomain::site_id) == site.id &&
-        sqlite_orm::c(&CustomDomain::verification_method) == "platform"));
+    auto existing = db.template get_all<CustomDomain>(orm::where(
+        orm::c(&CustomDomain::site_id) == site.id &&
+        orm::c(&CustomDomain::verification_method) == "platform"));
     if (!existing.empty()) {
         api::error(sock, 409, "this site already has a platform subdomain");
         return;
@@ -767,7 +792,7 @@ void handle_domain_create(Storage& db, int sock, const User& user, const json& p
     }
 
     auto clash = db.template get_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+        orm::where(orm::c(&CustomDomain::domain) == domain));
     if (!clash.empty()) {
         api::error(sock, 409, "domain already bound");
         return;
@@ -797,7 +822,7 @@ template <class Storage>
 void handle_domain_delete(Storage& db, int sock, const User& user, const std::string& raw_domain) {
     std::string domain = lowercase(raw_domain);
     auto bindings = db.template get_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+        orm::where(orm::c(&CustomDomain::domain) == domain));
     if (bindings.empty()) {
         api::error(sock, 404, "domain not found");
         return;
@@ -832,16 +857,15 @@ void queue_site_refresh(Storage& db, const CustomDomain& d, const std::string& a
     }
     jobs::Db queue;
     if (!queue) return;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO site_refresh (site_domain, custom_domain, action, created_at) VALUES (?,?,?,?)", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "INSERT INTO site_refresh (site_domain, custom_domain, action, created_at) VALUES (?,?,?,?)");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, site_domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, d.domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, action.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, site_domain);
+    st.bind(2, d.domain);
+    st.bind(3, action);
+    st.bind(4, now);
+    st.run();
+    st.finalize();
 }
 
 // Runs one TXT check and applies the outcome to the binding. A verified domain
@@ -892,7 +916,7 @@ template <class Storage>
 void handle_domain_verify(Storage& db, int sock, const User& user, const std::string& raw_domain) {
     std::string domain = lowercase(raw_domain);
     auto bindings = db.template get_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+        orm::where(orm::c(&CustomDomain::domain) == domain));
     if (bindings.empty()) {
         api::error(sock, 404, "domain not found");
         return;
@@ -933,7 +957,7 @@ void handle_domain_override(Storage& db, int sock, const User& user, const std::
     }
     std::string domain = lowercase(raw_domain);
     auto bindings = db.template get_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == domain));
+        orm::where(orm::c(&CustomDomain::domain) == domain));
     if (bindings.empty()) {
         api::error(sock, 404, "domain not found");
         return;
@@ -967,7 +991,7 @@ void handle_domain_override(Storage& db, int sock, const User& user, const std::
 template <class Storage>
 int recheck_verified_domains(Storage& db) {
     auto verified = db.template get_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::verification_status) == domain_verify::kStatusVerified));
+        orm::where(orm::c(&CustomDomain::verification_status) == domain_verify::kStatusVerified));
     int checked = 0;
     for (auto& d : verified) {
         apply_dns_check(db, d);
@@ -981,7 +1005,7 @@ int recheck_verified_domains(Storage& db) {
 template <class Storage>
 void start_legacy_grace(Storage& db) {
     auto legacy = db.template get_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::grace_until) == 1));
+        orm::where(orm::c(&CustomDomain::grace_until) == 1));
     long deadline = api::now_epoch() + domain_verify::grace_seconds();
     for (auto& d : legacy) {
         d.grace_until = deadline;
@@ -997,7 +1021,7 @@ bool tls_ask_allowed(Storage& db, const std::string& raw_host) {
     if (host.empty() || !api::valid_domain(host)) return false;
     if (host == host_routing::admin_host() || host == host_routing::user_host()) return true;
     auto bindings = db.template get_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == host));
+        orm::where(orm::c(&CustomDomain::domain) == host));
     if (bindings.empty()) return false;
     const CustomDomain& b = bindings.front();
     return domain_verify::servable(b.verification_status, b.grace_until, api::now_epoch());
@@ -1414,26 +1438,23 @@ void handle_job_status(Storage& db, int sock, const User& user, const std::strin
         api::error(sock, 500, "job queue is not available");
         return;
     }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT j.status, j.attempts, j.max_attempts, j.error, j.release, j.created_at, j.updated_at, "
-        "s.user_id, s.domain FROM generation_jobs j JOIN user_sites s ON s.id = j.site_id WHERE j.id = ?",
-        -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, id);
-    if (sqlite3_step(st) != SQLITE_ROW) {
-        sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT j.status, j.attempts, j.max_attempts, j.error, j.release, j.created_at, j.updated_at, "
+        "s.user_id, s.domain FROM generation_jobs j JOIN user_sites s ON s.id = j.site_id WHERE j.id = ?");
+    st.bind(1, id);
+    if (!st.row()) {
+        st.finalize();
         api::error(sock, 404, "job not found");
         return;
     }
     auto text = [&](int col) {
-        const unsigned char* t = sqlite3_column_text(st, col);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        return st.text(col);
     };
-    long long owner = sqlite3_column_int64(st, 7);
-    json result{{"id", id}, {"status", text(0)}, {"attempts", sqlite3_column_int64(st, 1)},
-                {"max_attempts", sqlite3_column_int64(st, 2)}, {"error", text(3)}, {"release", text(4)},
+    long long owner = st.i64(7);
+    json result{{"id", id}, {"status", text(0)}, {"attempts", st.i64(1)},
+                {"max_attempts", st.i64(2)}, {"error", text(3)}, {"release", text(4)},
                 {"domain", text(8)}, {"created_at", text(5)}, {"updated_at", text(6)}};
-    sqlite3_finalize(st);
+    st.finalize();
     if (owner != user.id && !user_is_admin(db, user)) {
         api::error(sock, 403, "you do not own this job");
         return;
@@ -1458,7 +1479,7 @@ bool user_can_moderate(Storage& db, const User& user) {
 // Sends one e-mail through the mailer and records the attempt. Best effort: a failure is logged
 // and recorded, never returned to the caller, so a moderation action is not undone by mail trouble.
 // NOTIFY_MAILER overrides the mailer script (tests use a stub).
-inline void notify_by_email(sqlite3* db, const std::string& kind, const std::string& recipient,
+inline void notify_by_email(store::Handle db, const std::string& kind, const std::string& recipient,
                             const std::string& ref, const std::string& subject, const std::string& body) {
     std::string status = "skipped";
     if (recipient.find('@') != std::string::npos && recipient.size() <= 254) {
@@ -1470,30 +1491,28 @@ inline void notify_by_email(sqlite3* db, const std::string& kind, const std::str
         status = rc == 0 ? "sent" : "failed";
         if (rc != 0) std::cerr << "notification " << kind << " not delivered (code " << rc << ")" << std::endl;
     }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "INSERT INTO notifications (kind, recipient, subject_ref, status, created_at) VALUES (?,?,?,?,?)",
-                       -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(db, "INSERT INTO notifications (kind, recipient, subject_ref, status, created_at) VALUES (?,?,?,?,?)");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, kind.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, recipient.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, ref.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, status.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 5, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, kind);
+    st.bind(2, recipient);
+    st.bind(3, ref);
+    st.bind(4, status);
+    st.bind(5, now);
+    st.run();
+    st.finalize();
 }
 
 // The e-mail of the account that owns a site, or "" when the site has none.
-inline std::string owner_email(sqlite3* db, const std::string& domain) {
-    sqlite3_stmt* st = nullptr;
+inline std::string owner_email(store::Handle db, const std::string& domain) {
+    store::Stmt st;
     std::string email;
-    sqlite3_prepare_v2(db, "SELECT u.email FROM users u JOIN user_sites s ON s.user_id = u.id WHERE s.domain = ? LIMIT 1",
-                       -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
-        email = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    st.prepare(db, "SELECT u.email FROM users u JOIN user_sites s ON s.user_id = u.id WHERE s.domain = ? LIMIT 1");
+    st.bind(1, domain);
+    if (st.row() && !st.is_null(0)) {
+        email = st.text(0);
     }
-    sqlite3_finalize(st);
+    st.finalize();
     return email;
 }
 
@@ -1531,22 +1550,21 @@ inline void handle_abuse_report(int sock, const std::string& client_ip, const js
     long long now = jobs::now_seconds();
     std::string code = abuse::new_case_code();
     std::string now_text = api::now_string();
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO abuse_cases (code, category, target, description, contact, priority, due_at, created_at, updated_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?)", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, category.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, target.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, description.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 5, contact.c_str(), -1, SQLITE_TRANSIENT);
+    store::Stmt st;
+    st.prepare(queue.db, "INSERT INTO abuse_cases (code, category, target, description, contact, priority, due_at, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?)");
+    st.bind(1, code);
+    st.bind(2, category);
+    st.bind(3, target);
+    st.bind(4, description);
+    st.bind(5, contact);
     std::string priority = abuse::is_urgent(category) ? "urgent" : "normal";
-    sqlite3_bind_text(st, 6, priority.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 7, abuse::due_seconds(category, now));
-    sqlite3_bind_text(st, 8, now_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 9, now_text.c_str(), -1, SQLITE_TRANSIENT);
-    bool stored = sqlite3_step(st) == SQLITE_DONE;
-    sqlite3_finalize(st);
+    st.bind(6, priority);
+    st.bind(7, abuse::due_seconds(category, now));
+    st.bind(8, now_text);
+    st.bind(9, now_text);
+    bool stored = st.run();
+    st.finalize();
     if (!stored) {
         api::error(sock, 500, "report could not be stored");
         return;
@@ -1573,23 +1591,20 @@ void handle_moderation_cases(Storage& db, int sock, const User& user) {
         api::error(sock, 500, "reports are not available");
         return;
     }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT code, category, target, description, contact, status, priority, due_at, created_at, assignee_id"
-        " FROM abuse_cases WHERE status IN ('open','in_review') ORDER BY (priority = 'urgent') DESC, due_at ASC LIMIT 200",
-        -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT code, category, target, description, contact, status, priority, due_at, created_at, assignee_id"
+        " FROM abuse_cases WHERE status IN ('open','in_review') ORDER BY (priority = 'urgent') DESC, due_at ASC LIMIT 200");
     json cases = json::array();
     auto text = [&](int c) {
-        const unsigned char* t = sqlite3_column_text(st, c);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        return st.text(c);
     };
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    while (st.row()) {
         cases.push_back(json{{"code", text(0)}, {"category", text(1)}, {"target", text(2)},
                              {"description", text(3)}, {"contact", text(4)}, {"status", text(5)},
-                             {"priority", text(6)}, {"due_at", sqlite3_column_int64(st, 7)},
-                             {"created_at", text(8)}, {"assignee_id", sqlite3_column_int64(st, 9)}});
+                             {"priority", text(6)}, {"due_at", st.i64(7)},
+                             {"created_at", text(8)}, {"assignee_id", st.i64(9)}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, json{{"cases", cases}});
 }
 
@@ -1616,37 +1631,35 @@ void handle_moderation_suspend(Storage& db, int sock, const User& user, const st
         api::error(sock, 500, "moderation is not available");
         return;
     }
-    sqlite3_stmt* find = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT id FROM abuse_cases WHERE code = ? AND status = 'open'", -1, &find, nullptr);
-    sqlite3_bind_text(find, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-    long long case_id = sqlite3_step(find) == SQLITE_ROW ? sqlite3_column_int64(find, 0) : 0;
-    sqlite3_finalize(find);
+    store::Stmt find;
+    find.prepare(queue.db, "SELECT id FROM abuse_cases WHERE code = ? AND status = 'open'");
+    find.bind(1, code);
+    long long case_id = find.row() ? find.i64(0) : 0;
+    find.finalize();
     if (case_id == 0) {
         api::error(sock, 404, "open case not found");
         return;
     }
     std::string now_text = api::now_string();
-    sqlite3_stmt* ins = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO site_suspensions (domain, reason, case_id, actor_id, active, created_at) VALUES (?,?,?,?,1,?)",
-        -1, &ins, nullptr);
-    sqlite3_bind_text(ins, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(ins, 2, reason.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(ins, 3, case_id);
-    sqlite3_bind_int64(ins, 4, user.id);
-    sqlite3_bind_text(ins, 5, now_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(ins);
-    sqlite3_finalize(ins);
-    jobs::exec(queue.db, "BEGIN IMMEDIATE");
-    sqlite3_stmt* upd = nullptr;
-    sqlite3_prepare_v2(queue.db, "UPDATE abuse_cases SET status = 'actioned', updated_at = ?, closed_at = ? WHERE id = ?", -1, &upd, nullptr);
-    sqlite3_bind_text(upd, 1, now_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(upd, 2, now_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(upd, 3, case_id);
-    sqlite3_step(upd);
-    sqlite3_finalize(upd);
+    store::Stmt ins;
+    ins.prepare(queue.db, "INSERT INTO site_suspensions (domain, reason, case_id, actor_id, active, created_at) VALUES (?,?,?,?,1,?)");
+    ins.bind(1, domain);
+    ins.bind(2, reason);
+    ins.bind(3, case_id);
+    ins.bind(4, user.id);
+    ins.bind(5, now_text);
+    ins.run();
+    ins.finalize();
+    store::begin_write(queue.db);
+    store::Stmt upd;
+    upd.prepare(queue.db, "UPDATE abuse_cases SET status = 'actioned', updated_at = ?, closed_at = ? WHERE id = ?");
+    upd.bind(1, now_text);
+    upd.bind(2, now_text);
+    upd.bind(3, case_id);
+    upd.run();
+    upd.finalize();
     abuse::append_audit(queue.db, user.id, "suspend", domain, code + ": " + reason);
-    jobs::exec(queue.db, "COMMIT");
+    store::commit(queue.db);
     notify_by_email(queue.db, "site_suspended", owner_email(queue.db, domain), domain,
                     "Seu site foi suspenso",
                     "O site " + domain + " foi suspenso. Motivo: " + reason + ". Você pode enviar uma apelação "
@@ -1666,10 +1679,10 @@ void handle_moderation_audit(Storage& db, int sock, const User& user) {
         api::error(sock, 500, "audit is not available");
         return;
     }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT COUNT(*) FROM admin_audit", -1, &st, nullptr);
-    long long rows = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT COUNT(*) FROM admin_audit");
+    long long rows = st.row() ? st.i64(0) : 0;
+    st.finalize();
     api::ok_json(sock, json{{"rows", rows}, {"intact", abuse::verify_chain(queue.db)}});
 }
 
@@ -1681,18 +1694,17 @@ inline const char* kDpaUpcomingVersion = "";
 inline const char* kDpaUpcomingEffective = "";
 
 // The active suspension of a domain, if any: its id and the moderator who applied it.
-inline bool active_suspension(sqlite3* db, const std::string& domain, long long& id, long long& actor) {
-    sqlite3_stmt* st = nullptr;
+inline bool active_suspension(store::Handle db, const std::string& domain, long long& id, long long& actor) {
+    store::Stmt st;
     bool found = false;
-    sqlite3_prepare_v2(db, "SELECT id, actor_id FROM site_suspensions WHERE domain = ? AND active = 1 ORDER BY id DESC LIMIT 1",
-                       -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) == SQLITE_ROW) {
-        id = sqlite3_column_int64(st, 0);
-        actor = sqlite3_column_int64(st, 1);
+    st.prepare(db, "SELECT id, actor_id FROM site_suspensions WHERE domain = ? AND active = 1 ORDER BY id DESC LIMIT 1");
+    st.bind(1, domain);
+    if (st.row()) {
+        id = st.i64(0);
+        actor = st.i64(1);
         found = true;
     }
-    sqlite3_finalize(st);
+    st.finalize();
     return found;
 }
 
@@ -1715,16 +1727,16 @@ void handle_suspension_lift(Storage& db, int sock, const User& user, const std::
         api::error(sock, 404, "no active suspension for this domain");
         return;
     }
-    jobs::exec(queue.db, "BEGIN IMMEDIATE");
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "UPDATE site_suspensions SET active = 0, lifted_at = ? WHERE id = ?", -1, &st, nullptr);
+    store::begin_write(queue.db);
+    store::Stmt st;
+    st.prepare(queue.db, "UPDATE site_suspensions SET active = 0, lifted_at = ? WHERE id = ?");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, suspension);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, now);
+    st.bind(2, suspension);
+    st.run();
+    st.finalize();
     abuse::append_audit(queue.db, user.id, "lift", domain, reason);
-    jobs::exec(queue.db, "COMMIT");
+    store::commit(queue.db);
     api::ok_json(sock, json{{"domain", domain}, {"status", "restored"}});
 }
 
@@ -1744,26 +1756,25 @@ void handle_appeal_create(Storage& db, int sock, const User& user, const std::st
         api::error(sock, 409, "this site is not suspended");
         return;
     }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT COUNT(*) FROM appeals WHERE suspension_id = ? AND status = 'pending'", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, suspension);
-    bool pending = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) > 0;
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT COUNT(*) FROM appeals WHERE suspension_id = ? AND status = 'pending'");
+    st.bind(1, suspension);
+    bool pending = st.row() && st.i64(0) > 0;
+    st.finalize();
     if (pending) {
         api::error(sock, 409, "an appeal is already pending for this suspension");
         return;
     }
     std::string now = api::now_string();
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO appeals (suspension_id, domain, owner_id, text, created_at) VALUES (?,?,?,?,?)", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, suspension);
-    sqlite3_bind_text(st, 2, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 3, user.id);
-    sqlite3_bind_text(st, 4, text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 5, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    long long id = sqlite3_last_insert_rowid(queue.db);
-    sqlite3_finalize(st);
+    st.prepare(queue.db, "INSERT INTO appeals (suspension_id, domain, owner_id, text, created_at) VALUES (?,?,?,?,?)");
+    st.bind(1, suspension);
+    st.bind(2, domain);
+    st.bind(3, user.id);
+    st.bind(4, text);
+    st.bind(5, now);
+    st.run();
+    long long id = store::last_insert_id(queue.db);
+    st.finalize();
     api::send_json(sock, "201 Created", json{{"id", id}, {"status", "pending"}});
 }
 
@@ -1785,43 +1796,40 @@ void handle_appeal_decide(Storage& db, int sock, const User& user, const std::st
     }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "appeals are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT a.domain, a.status, a.suspension_id, s.actor_id FROM appeals a JOIN site_suspensions s ON s.id = a.suspension_id WHERE a.id = ?",
-        -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, id);
-    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "appeal not found"); return; }
-    std::string domain = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
-    std::string status = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
-    long long suspension = sqlite3_column_int64(st, 2);
-    long long suspended_by = sqlite3_column_int64(st, 3);
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT a.domain, a.status, a.suspension_id, s.actor_id FROM appeals a JOIN site_suspensions s ON s.id = a.suspension_id WHERE a.id = ?");
+    st.bind(1, id);
+    if (!st.row()) { st.finalize(); api::error(sock, 404, "appeal not found"); return; }
+    std::string domain = st.text(0);
+    std::string status = st.text(1);
+    long long suspension = st.i64(2);
+    long long suspended_by = st.i64(3);
+    st.finalize();
     if (status != "pending") { api::error(sock, 409, "appeal already decided"); return; }
     if (suspended_by == user.id) {
         api::error(sock, 403, "an independent reviewer is required: the moderator who suspended cannot decide");
         return;
     }
-    jobs::exec(queue.db, "BEGIN IMMEDIATE");
+    store::begin_write(queue.db);
     std::string now = api::now_string();
     std::string new_status = decision == "restore" ? "restored" : "upheld";
-    sqlite3_prepare_v2(queue.db,
-        "UPDATE appeals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, new_status.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, user.id);
-    sqlite3_bind_text(st, 3, note.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 5, id);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.prepare(queue.db, "UPDATE appeals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ?");
+    st.bind(1, new_status);
+    st.bind(2, user.id);
+    st.bind(3, note);
+    st.bind(4, now);
+    st.bind(5, id);
+    st.run();
+    st.finalize();
     if (decision == "restore") {
-        sqlite3_prepare_v2(queue.db, "UPDATE site_suspensions SET active = 0, lifted_at = ? WHERE id = ?", -1, &st, nullptr);
-        sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 2, suspension);
-        sqlite3_step(st);
-        sqlite3_finalize(st);
+        st.prepare(queue.db, "UPDATE site_suspensions SET active = 0, lifted_at = ? WHERE id = ?");
+        st.bind(1, now);
+        st.bind(2, suspension);
+        st.run();
+        st.finalize();
     }
     abuse::append_audit(queue.db, user.id, "appeal_" + new_status, domain, note);
-    jobs::exec(queue.db, "COMMIT");
+    store::commit(queue.db);
     notify_by_email(queue.db, "appeal_decided", owner_email(queue.db, domain), domain,
                     "Resultado da sua apelação",
                     "Sua apelação sobre " + domain + " foi decidida: " +
@@ -1840,14 +1848,14 @@ void handle_dpa_accept(Storage& db, int sock, const User& user, const json& payl
     }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "DPA is not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "INSERT INTO dpa_acceptances (user_id, dpa_version, accepted_at) VALUES (?,?,?)", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, user.id);
-    sqlite3_bind_text(st, 2, kDpaVersion, -1, SQLITE_STATIC);
+    store::Stmt st;
+    st.prepare(queue.db, "INSERT INTO dpa_acceptances (user_id, dpa_version, accepted_at) VALUES (?,?,?)");
+    st.bind(1, user.id);
+    st.bind(2, kDpaVersion);
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 3, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(3, now);
+    st.run();
+    st.finalize();
     api::send_json(sock, "201 Created", json{{"version", kDpaVersion}, {"accepted_at", now}});
 }
 
@@ -1856,22 +1864,21 @@ void handle_dpa_status(Storage& db, int sock, const User& user) {
     (void)db;
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "DPA is not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT dpa_version, accepted_at FROM dpa_acceptances WHERE user_id = ? ORDER BY id DESC LIMIT 1", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, user.id);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT dpa_version, accepted_at FROM dpa_acceptances WHERE user_id = ? ORDER BY id DESC LIMIT 1");
+    st.bind(1, user.id);
     json result{{"current_version", kDpaVersion}, {"accepted", false}, {"required", true}};
     if (kDpaUpcomingVersion[0] != '\0') {
         // Prior notice (task 3.3): customers see the upcoming version and its date before it applies.
         result["upcoming"] = json{{"version", kDpaUpcomingVersion}, {"effective_at", kDpaUpcomingEffective}};
     }
-    if (sqlite3_step(st) == SQLITE_ROW) {
-        result["accepted"] = std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == kDpaVersion;
-        result["accepted_version"] = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
-        result["accepted_at"] = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+    if (st.row()) {
+        result["accepted"] = std::string(st.text(0)) == kDpaVersion;
+        result["accepted_version"] = st.text(0);
+        result["accepted_at"] = st.text(1);
         result["required"] = !result["accepted"].get<bool>();
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, result);
 }
 
@@ -1895,18 +1902,17 @@ void handle_incident_create(Storage& db, int sock, const User& user, const json&
     }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "incidents are not available"); return; }
-    sqlite3_stmt* st = nullptr;
+    store::Stmt st;
     std::string now = api::now_string();
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO incidents (severity, scope, summary, opened_by, opened_at) VALUES (?,?,?,?,?)", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, severity.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, scope.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, summary.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 4, user.id);
-    sqlite3_bind_text(st, 5, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    long long id = sqlite3_last_insert_rowid(queue.db);
-    sqlite3_finalize(st);
+    st.prepare(queue.db, "INSERT INTO incidents (severity, scope, summary, opened_by, opened_at) VALUES (?,?,?,?,?)");
+    st.bind(1, severity);
+    st.bind(2, scope);
+    st.bind(3, summary);
+    st.bind(4, user.id);
+    st.bind(5, now);
+    st.run();
+    long long id = store::last_insert_id(queue.db);
+    st.finalize();
     abuse::append_audit(queue.db, user.id, "incident_open", "incident-" + std::to_string(id), severity + ": " + scope);
     api::send_json(sock, "201 Created", json{{"id", id}, {"severity", severity}});
 }
@@ -1963,7 +1969,7 @@ void handle_agent(Storage& db, int sock, const User& user, const json& payload) 
 template <class Storage>
 void handle_consents_list(Storage& db, int sock, const User& user) {
     auto consents = db.template get_all<Consent>(
-        sqlite_orm::where(sqlite_orm::c(&Consent::user_id) == user.id));
+        orm::where(orm::c(&Consent::user_id) == user.id));
     json arr = json::array();
     for (auto& c : consents) {
         arr.push_back({{"id", c.id},
@@ -1988,9 +1994,9 @@ void handle_consent_create(Storage& db, int sock, const User& user, const json& 
 template <class Storage>
 void handle_gdpr_export(Storage& db, int sock, const User& user) {
     auto sites = db.template get_all<UserSite>(
-        sqlite_orm::where(sqlite_orm::c(&UserSite::user_id) == user.id));
+        orm::where(orm::c(&UserSite::user_id) == user.id));
     auto consents = db.template get_all<Consent>(
-        sqlite_orm::where(sqlite_orm::c(&Consent::user_id) == user.id));
+        orm::where(orm::c(&Consent::user_id) == user.id));
 
     json j_sites = json::array();
     for (auto& s : sites) j_sites.push_back(site_json(s));
@@ -2015,7 +2021,7 @@ void handle_gdpr_delete(Storage& db, int sock, const User& user, const json& pay
         return;
     }
     auto sites = db.template get_all<UserSite>(
-        sqlite_orm::where(sqlite_orm::c(&UserSite::user_id) == user.id));
+        orm::where(orm::c(&UserSite::user_id) == user.id));
     std::string engine = api::engine_dir();
     for (auto& s : sites) {
         if (!engine.empty() && api::valid_domain(s.domain)) {
@@ -2024,11 +2030,11 @@ void handle_gdpr_delete(Storage& db, int sock, const User& user, const json& pay
         }
         db.template remove<UserSite>(s.id);
     }
-    db.template remove_all<Consent>(sqlite_orm::where(sqlite_orm::c(&Consent::user_id) == user.id));
+    db.template remove_all<Consent>(orm::where(orm::c(&Consent::user_id) == user.id));
     db.template remove_all<CustomDomain>(
-        sqlite_orm::where(sqlite_orm::c(&CustomDomain::user_id) == user.id));
-    db.template remove_all<PasswordReset>(sqlite_orm::where(sqlite_orm::c(&PasswordReset::user_id) == user.id));
-    db.template remove_all<Session>(sqlite_orm::where(sqlite_orm::c(&Session::user_id) == user.id));
+        orm::where(orm::c(&CustomDomain::user_id) == user.id));
+    db.template remove_all<PasswordReset>(orm::where(orm::c(&PasswordReset::user_id) == user.id));
+    db.template remove_all<Session>(orm::where(orm::c(&Session::user_id) == user.id));
     db.template remove<User>(user.id);
     api::ok_json(sock, json{{"message", "account and personal data deleted"}});
 }
@@ -2040,56 +2046,55 @@ void handle_gdpr_delete(Storage& db, int sock, const User& user, const json& pay
 // Every read of a case and every change to it is recorded: moderation_events for the case
 // timeline, admin_audit for the operator trail. Case states: open -> in_review -> actioned | dismissed.
 
-inline bool case_state(sqlite3* db, const std::string& code, std::string& status, long long& id) {
-    sqlite3_stmt* st = nullptr;
+inline bool case_state(store::Handle db, const std::string& code, std::string& status, long long& id) {
+    store::Stmt st;
     bool found = false;
-    sqlite3_prepare_v2(db, "SELECT id, status FROM abuse_cases WHERE code = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) == SQLITE_ROW) {
+    st.prepare(db, "SELECT id, status FROM abuse_cases WHERE code = ?");
+    st.bind(1, code);
+    if (st.row()) {
         found = true;
-        id = sqlite3_column_int64(st, 0);
-        status = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+        id = st.i64(0);
+        status = st.text(1);
     }
-    sqlite3_finalize(st);
+    st.finalize();
     return found;
 }
 
-inline void record_case_event(sqlite3* db, const std::string& code, long long actor, const std::string& event,
+inline void record_case_event(store::Handle db, const std::string& code, long long actor, const std::string& event,
                               const std::string& detail) {
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "INSERT INTO moderation_events (case_code, actor_id, event, detail, created_at) VALUES (?,?,?,?,?)",
-                       -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(db, "INSERT INTO moderation_events (case_code, actor_id, event, detail, created_at) VALUES (?,?,?,?,?)");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, actor);
-    sqlite3_bind_text(st, 3, event.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, detail.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 5, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, code);
+    st.bind(2, actor);
+    st.bind(3, event);
+    st.bind(4, detail);
+    st.bind(5, now);
+    st.run();
+    st.finalize();
 }
 
-inline bool case_on_hold(sqlite3* db, const std::string& code) {
-    sqlite3_stmt* st = nullptr;
+inline bool case_on_hold(store::Handle db, const std::string& code) {
+    store::Stmt st;
     bool held = false;
-    sqlite3_prepare_v2(db, "SELECT 1 FROM legal_holds WHERE case_code = ? AND active = 1 LIMIT 1", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-    held = sqlite3_step(st) == SQLITE_ROW;
-    sqlite3_finalize(st);
+    st.prepare(db, "SELECT 1 FROM legal_holds WHERE case_code = ? AND active = 1 LIMIT 1");
+    st.bind(1, code);
+    held = st.row();
+    st.finalize();
     return held;
 }
 
 // Closes a case with a terminal state and sets closed_at (the retention clock starts here).
-inline void close_case(sqlite3* db, const std::string& code, const std::string& status) {
-    sqlite3_stmt* st = nullptr;
+inline void close_case(store::Handle db, const std::string& code, const std::string& status) {
+    store::Stmt st;
     std::string now = api::now_string();
-    sqlite3_prepare_v2(db, "UPDATE abuse_cases SET status = ?, updated_at = ?, closed_at = ? WHERE code = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, status.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, code.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.prepare(db, "UPDATE abuse_cases SET status = ?, updated_at = ?, closed_at = ? WHERE code = ?");
+    st.bind(1, status);
+    st.bind(2, now);
+    st.bind(3, now);
+    st.bind(4, code);
+    st.run();
+    st.finalize();
 }
 
 // GET /api/moderation/cases/{code} — one case with its timeline. The read itself is audited.
@@ -2098,33 +2103,30 @@ void handle_case_detail(Storage& db, int sock, const User& user, const std::stri
     if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "reports are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT code, category, target, description, contact, status, priority, due_at, created_at, assignee_id, notes, closed_at"
-        " FROM abuse_cases WHERE code = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "case not found"); return; }
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT code, category, target, description, contact, status, priority, due_at, created_at, assignee_id, notes, closed_at"
+        " FROM abuse_cases WHERE code = ?");
+    st.bind(1, code);
+    if (!st.row()) { st.finalize(); api::error(sock, 404, "case not found"); return; }
     auto text = [&](int c) {
-        const unsigned char* t = sqlite3_column_text(st, c);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        return st.text(c);
     };
     json result{{"code", text(0)}, {"category", text(1)}, {"target", text(2)}, {"description", text(3)},
                 {"contact", text(4)}, {"status", text(5)}, {"priority", text(6)},
-                {"due_at", sqlite3_column_int64(st, 7)}, {"created_at", text(8)},
-                {"assignee_id", sqlite3_column_int64(st, 9)}, {"notes", text(10)}, {"closed_at", text(11)}};
-    sqlite3_finalize(st);
+                {"due_at", st.i64(7)}, {"created_at", text(8)},
+                {"assignee_id", st.i64(9)}, {"notes", text(10)}, {"closed_at", text(11)}};
+    st.finalize();
     result["on_hold"] = case_on_hold(queue.db, code);
     json events = json::array();
-    sqlite3_prepare_v2(queue.db,
-        "SELECT actor_id, event, detail, created_at FROM moderation_events WHERE case_code = ? ORDER BY id", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        events.push_back(json{{"actor_id", sqlite3_column_int64(st, 0)},
-                              {"event", reinterpret_cast<const char*>(sqlite3_column_text(st, 1))},
-                              {"detail", reinterpret_cast<const char*>(sqlite3_column_text(st, 2))},
-                              {"created_at", reinterpret_cast<const char*>(sqlite3_column_text(st, 3))}});
+    st.prepare(queue.db, "SELECT actor_id, event, detail, created_at FROM moderation_events WHERE case_code = ? ORDER BY id");
+    st.bind(1, code);
+    while (st.row()) {
+        events.push_back(json{{"actor_id", st.i64(0)},
+                              {"event", st.text(1)},
+                              {"detail", st.text(2)},
+                              {"created_at", st.text(3)}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     result["events"] = events;
     abuse::append_audit(queue.db, user.id, "view_case", code, "");
     api::ok_json(sock, result);
@@ -2142,18 +2144,18 @@ void handle_case_assign(Storage& db, int sock, const User& user, const std::stri
     std::string status;
     long long id = 0;
     if (!case_state(queue.db, code, status, id)) { api::error(sock, 404, "case not found"); return; }
-    if (assignee > 0 && db.template count<User>(sqlite_orm::where(sqlite_orm::c(&User::id) == assignee)) == 0) {
+    if (assignee > 0 && db.template count<User>(orm::where(orm::c(&User::id) == assignee)) == 0) {
         api::error(sock, 400, "assignee does not exist");
         return;
     }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "UPDATE abuse_cases SET assignee_id = ?, updated_at = ? WHERE code = ?", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "UPDATE abuse_cases SET assignee_id = ?, updated_at = ? WHERE code = ?");
     std::string now = api::now_string();
-    sqlite3_bind_int64(st, 1, assignee);
-    sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, code.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, assignee);
+    st.bind(2, now);
+    st.bind(3, code);
+    st.run();
+    st.finalize();
     record_case_event(queue.db, code, user.id, "assigned", std::to_string(assignee));
     api::ok_json(sock, json{{"code", code}, {"assignee_id", assignee}});
 }
@@ -2169,17 +2171,15 @@ void handle_case_note(Storage& db, int sock, const User& user, const std::string
     std::string status;
     long long id = 0;
     if (!case_state(queue.db, code, status, id)) { api::error(sock, 404, "case not found"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "UPDATE abuse_cases SET notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END, updated_at = ? WHERE code = ?",
-        -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "UPDATE abuse_cases SET notes = CASE WHEN notes = '' THEN ? ELSE notes || " + store::sql::newline() + " || ? END, updated_at = ? WHERE code = ?");
     std::string line = api::now_string() + " " + user.username + ": " + text;
-    sqlite3_bind_text(st, 1, line.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, line.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, api::now_string().c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, code.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, line);
+    st.bind(2, line);
+    st.bind(3, api::now_string());
+    st.bind(4, code);
+    st.run();
+    st.finalize();
     record_case_event(queue.db, code, user.id, "note", "");
     api::ok_json(sock, json{{"code", code}, {"added", true}});
 }
@@ -2197,20 +2197,20 @@ void handle_case_state(Storage& db, int sock, const User& user, const std::strin
     long long id = 0;
     if (!case_state(queue.db, code, status, id)) { api::error(sock, 404, "case not found"); return; }
     if (status == "actioned" || status == "dismissed") { api::error(sock, 409, "case is already closed"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "UPDATE abuse_cases SET status = ?, updated_at = ? WHERE code = ?", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "UPDATE abuse_cases SET status = ?, updated_at = ? WHERE code = ?");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, next.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, code.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, next);
+    st.bind(2, now);
+    st.bind(3, code);
+    st.run();
+    st.finalize();
     record_case_event(queue.db, code, user.id, "state", next);
     api::ok_json(sock, json{{"code", code}, {"status", next}});
 }
 
 // Shared shape of the closing actions: an open case, a reason, then the state change.
-inline bool open_case_for_action(sqlite3* db, int sock, const std::string& code, std::string& status, long long& id) {
+inline bool open_case_for_action(store::Handle db, int sock, const std::string& code, std::string& status, long long& id) {
     if (!case_state(db, code, status, id)) { api::error(sock, 404, "case not found"); return false; }
     if (status == "actioned" || status == "dismissed") { api::error(sock, 409, "case is already closed"); return false; }
     return true;
@@ -2250,15 +2250,15 @@ void handle_case_dismiss(Storage& db, int sock, const User& user, const std::str
     std::string status;
     long long id = 0;
     if (!open_case_for_action(queue.db, sock, code, status, id)) return;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT target, contact FROM abuse_cases WHERE code = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT target, contact FROM abuse_cases WHERE code = ?");
+    st.bind(1, code);
     std::string target, contact;
-    if (sqlite3_step(st) == SQLITE_ROW) {
-        target = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
-        contact = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+    if (st.row()) {
+        target = st.text(0);
+        contact = st.text(1);
     }
-    sqlite3_finalize(st);
+    st.finalize();
     record_case_event(queue.db, code, user.id, "dismissed", reason);
     abuse::append_audit(queue.db, user.id, "dismiss", code, reason);
     close_case(queue.db, code, "dismissed");
@@ -2283,19 +2283,18 @@ void handle_case_path_block(Storage& db, int sock, const User& user, const std::
     std::string status;
     long long case_id = 0;
     if (!open_case_for_action(queue.db, sock, code, status, case_id)) return;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO path_blocks (domain, path, case_id, actor_id, reason, created_at) VALUES (?,?,?,?,?,?)", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "INSERT INTO path_blocks (domain, path, case_id, actor_id, reason, created_at) VALUES (?,?,?,?,?,?)");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, path.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 3, case_id);
-    sqlite3_bind_int64(st, 4, user.id);
-    sqlite3_bind_text(st, 5, reason.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 6, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    long long block_id = sqlite3_last_insert_rowid(queue.db);
-    sqlite3_finalize(st);
+    st.bind(1, domain);
+    st.bind(2, path);
+    st.bind(3, case_id);
+    st.bind(4, user.id);
+    st.bind(5, reason);
+    st.bind(6, now);
+    st.run();
+    long long block_id = store::last_insert_id(queue.db);
+    st.finalize();
     record_case_event(queue.db, code, user.id, "path_blocked", domain + path);
     abuse::append_audit(queue.db, user.id, "path_block", domain + path, code + ": " + reason);
     close_case(queue.db, code, "actioned");
@@ -2316,19 +2315,19 @@ void handle_path_block_lift(Storage& db, int sock, const User& user, const std::
     try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "path block not found"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "moderation is not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT domain, path FROM path_blocks WHERE id = ? AND active = 1", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, id);
-    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "no active path block with that id"); return; }
-    std::string subject = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
-    subject += reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(queue.db, "UPDATE path_blocks SET active = 0, lifted_at = ? WHERE id = ?", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT domain, path FROM path_blocks WHERE id = ? AND active = 1");
+    st.bind(1, id);
+    if (!st.row()) { st.finalize(); api::error(sock, 404, "no active path block with that id"); return; }
+    std::string subject = st.text(0);
+    subject += st.text(1);
+    st.finalize();
+    st.prepare(queue.db, "UPDATE path_blocks SET active = 0, lifted_at = ? WHERE id = ?");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, id);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, now);
+    st.bind(2, id);
+    st.run();
+    st.finalize();
     abuse::append_audit(queue.db, user.id, "path_unblock", subject, reason);
     api::ok_json(sock, json{{"id", id}, {"status", "lifted"}});
 }
@@ -2345,23 +2344,23 @@ void handle_case_hold(Storage& db, int sock, const User& user, const std::string
     std::string status;
     long long id = 0;
     if (!case_state(queue.db, code, status, id)) { api::error(sock, 404, "case not found"); return; }
-    sqlite3_stmt* st = nullptr;
+    store::Stmt st;
     if (release) {
         if (!case_on_hold(queue.db, code)) { api::error(sock, 404, "no active hold on this case"); return; }
-        sqlite3_prepare_v2(queue.db, "UPDATE legal_holds SET active = 0, released_at = ? WHERE case_code = ? AND active = 1", -1, &st, nullptr);
+        st.prepare(queue.db, "UPDATE legal_holds SET active = 0, released_at = ? WHERE case_code = ? AND active = 1");
         std::string now = api::now_string();
-        sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, code.c_str(), -1, SQLITE_TRANSIENT);
+        st.bind(1, now);
+        st.bind(2, code);
     } else {
-        sqlite3_prepare_v2(queue.db, "INSERT INTO legal_holds (case_code, reason, actor_id, created_at) VALUES (?,?,?,?)", -1, &st, nullptr);
+        st.prepare(queue.db, "INSERT INTO legal_holds (case_code, reason, actor_id, created_at) VALUES (?,?,?,?)");
         std::string now = api::now_string();
-        sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, reason.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 3, user.id);
-        sqlite3_bind_text(st, 4, now.c_str(), -1, SQLITE_TRANSIENT);
+        st.bind(1, code);
+        st.bind(2, reason);
+        st.bind(3, user.id);
+        st.bind(4, now);
     }
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.run();
+    st.finalize();
     record_case_event(queue.db, code, user.id, release ? "hold_released" : "hold", reason);
     abuse::append_audit(queue.db, user.id, release ? "hold_release" : "hold", code, reason);
     api::ok_json(sock, json{{"code", code}, {"on_hold", !release}});
@@ -2405,24 +2404,21 @@ void handle_incident_list(Storage& db, int sock, const User& user) {
     if (!user_can_moderate(db, user)) { api::error(sock, 403, "moderator access required"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "incidents are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT id, severity, scope, summary, timeline, actions, opened_at, closed_at FROM incidents ORDER BY id DESC LIMIT 200",
-        -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT id, severity, scope, summary, timeline, actions, opened_at, closed_at FROM incidents ORDER BY id DESC LIMIT 200");
     json incidents = json::array();
     auto text = [&](int c) {
-        const unsigned char* t = sqlite3_column_text(st, c);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        return st.text(c);
     };
     auto list = [](const std::string& raw) {
         try { return raw.empty() ? json::array() : json::parse(raw); } catch (...) { return json::array(); }
     };
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        incidents.push_back(json{{"id", sqlite3_column_int64(st, 0)}, {"severity", text(1)}, {"scope", text(2)},
+    while (st.row()) {
+        incidents.push_back(json{{"id", st.i64(0)}, {"severity", text(1)}, {"scope", text(2)},
                                  {"summary", text(3)}, {"timeline", list(text(4))}, {"actions", list(text(5))},
                                  {"opened_at", text(6)}, {"closed_at", text(7)}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, json{{"incidents", incidents}});
 }
 
@@ -2438,25 +2434,25 @@ void handle_incident_entry(Storage& db, int sock, const User& user, const std::s
     try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "incident not found"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "incidents are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT timeline, actions, closed_at FROM incidents WHERE id = ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, id);
-    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "incident not found"); return; }
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT timeline, actions, closed_at FROM incidents WHERE id = ?");
+    st.bind(1, id);
+    if (!st.row()) { st.finalize(); api::error(sock, 404, "incident not found"); return; }
     std::string column = kind == "timeline" ? "timeline" : "actions";
-    std::string raw = reinterpret_cast<const char*>(sqlite3_column_text(st, kind == "timeline" ? 0 : 1));
-    bool closed = std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 2))) != "";
-    sqlite3_finalize(st);
+    std::string raw = st.text(kind == "timeline" ? 0 : 1);
+    bool closed = std::string(st.text(2)) != "";
+    st.finalize();
     if (closed) { api::error(sock, 409, "incident is closed"); return; }
     json entries = json::array();
     try { if (!raw.empty()) entries = json::parse(raw); } catch (...) { entries = json::array(); }
     std::string now = api::now_string();
     entries.push_back(json{{"at", now}, {"by", user.id}, {"text", text}});
-    sqlite3_prepare_v2(queue.db, ("UPDATE incidents SET " + column + " = ? WHERE id = ?").c_str(), -1, &st, nullptr);
+    st.prepare(queue.db, ("UPDATE incidents SET " + column + " = ? WHERE id = ?").c_str());
     std::string dumped = entries.dump();
-    sqlite3_bind_text(st, 1, dumped.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, id);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, dumped);
+    st.bind(2, id);
+    st.run();
+    st.finalize();
     abuse::append_audit(queue.db, user.id, "incident_" + kind, "incident-" + std::to_string(id), text);
     api::ok_json(sock, json{{"id", id}, {"kind", kind}, {"count", entries.size()}});
 }
@@ -2469,14 +2465,14 @@ void handle_incident_close(Storage& db, int sock, const User& user, const std::s
     try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "incident not found"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "incidents are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "UPDATE incidents SET closed_at = ? WHERE id = ? AND closed_at = ''", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "UPDATE incidents SET closed_at = ? WHERE id = ? AND closed_at = ''");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, id);
-    sqlite3_step(st);
-    bool changed = sqlite3_changes(queue.db) > 0;
-    sqlite3_finalize(st);
+    st.bind(1, now);
+    st.bind(2, id);
+    st.run();
+    bool changed = store::changes(queue.db) > 0;
+    st.finalize();
     if (!changed) { api::error(sock, 404, "no open incident with that id"); return; }
     abuse::append_audit(queue.db, user.id, "incident_close", "incident-" + std::to_string(id), "");
     api::ok_json(sock, json{{"id", id}, {"closed_at", now}});
@@ -2489,32 +2485,28 @@ void handle_suspension_list(Storage& db, int sock, const User& user) {
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "moderation is not available"); return; }
     json suspensions = json::array();
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT id, domain, reason, case_id, actor_id, created_at FROM site_suspensions WHERE active = 1 ORDER BY id DESC LIMIT 200",
-        -1, &st, nullptr);
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        suspensions.push_back(json{{"id", sqlite3_column_int64(st, 0)},
-                                   {"domain", reinterpret_cast<const char*>(sqlite3_column_text(st, 1))},
-                                   {"reason", reinterpret_cast<const char*>(sqlite3_column_text(st, 2))},
-                                   {"case_id", sqlite3_column_int64(st, 3)},
-                                   {"actor_id", sqlite3_column_int64(st, 4)},
-                                   {"created_at", reinterpret_cast<const char*>(sqlite3_column_text(st, 5))}});
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT id, domain, reason, case_id, actor_id, created_at FROM site_suspensions WHERE active = 1 ORDER BY id DESC LIMIT 200");
+    while (st.row()) {
+        suspensions.push_back(json{{"id", st.i64(0)},
+                                   {"domain", st.text(1)},
+                                   {"reason", st.text(2)},
+                                   {"case_id", st.i64(3)},
+                                   {"actor_id", st.i64(4)},
+                                   {"created_at", st.text(5)}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     json paths = json::array();
-    sqlite3_prepare_v2(queue.db,
-        "SELECT id, domain, path, reason, actor_id, created_at FROM path_blocks WHERE active = 1 ORDER BY id DESC LIMIT 200",
-        -1, &st, nullptr);
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        paths.push_back(json{{"id", sqlite3_column_int64(st, 0)},
-                             {"domain", reinterpret_cast<const char*>(sqlite3_column_text(st, 1))},
-                             {"path", reinterpret_cast<const char*>(sqlite3_column_text(st, 2))},
-                             {"reason", reinterpret_cast<const char*>(sqlite3_column_text(st, 3))},
-                             {"actor_id", sqlite3_column_int64(st, 4)},
-                             {"created_at", reinterpret_cast<const char*>(sqlite3_column_text(st, 5))}});
+    st.prepare(queue.db, "SELECT id, domain, path, reason, actor_id, created_at FROM path_blocks WHERE active = 1 ORDER BY id DESC LIMIT 200");
+    while (st.row()) {
+        paths.push_back(json{{"id", st.i64(0)},
+                             {"domain", st.text(1)},
+                             {"path", st.text(2)},
+                             {"reason", st.text(3)},
+                             {"actor_id", st.i64(4)},
+                             {"created_at", st.text(5)}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, json{{"suspensions", suspensions}, {"path_blocks", paths}});
 }
 
@@ -2535,35 +2527,34 @@ void purge_import_previews(Storage& db) {
     (void)db;
     jobs::Db queue;
     if (!queue) return;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "DELETE FROM import_previews WHERE expires_at < ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, api::now_epoch());
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "DELETE FROM import_previews WHERE expires_at < ?");
+    st.bind(1, api::now_epoch());
+    st.run();
+    st.finalize();
 }
 
 // Loads a preview owned by this user. Returns 0 when found, otherwise the HTTP status to answer with.
-inline int load_import_preview(sqlite3* db, const User& user, const std::string& token, std::string& facts_text,
+inline int load_import_preview(store::Handle db, const User& user, const std::string& token, std::string& facts_text,
                                std::string& source_host, std::string& error) {
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "SELECT user_id, facts_json, source_host, expires_at FROM import_previews WHERE token = ?",
-                       -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, token.c_str(), -1, SQLITE_TRANSIENT);
+    store::Stmt st;
+    st.prepare(db, "SELECT user_id, facts_json, source_host, expires_at FROM import_previews WHERE token = ?");
+    st.bind(1, token);
     int status = 0;
-    if (sqlite3_step(st) != SQLITE_ROW) {
+    if (!st.row()) {
         status = 404;
         error = "a prévia não existe ou já foi usada";
-    } else if (sqlite3_column_int64(st, 0) != user.id) {
+    } else if (st.i64(0) != user.id) {
         status = 403;
         error = "esta prévia pertence a outra conta";
-    } else if (sqlite3_column_int64(st, 3) < api::now_epoch()) {
+    } else if (st.i64(3) < api::now_epoch()) {
         status = 410;
         error = "a prévia expirou; envie o endereço de novo";
     } else {
-        facts_text = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
-        source_host = reinterpret_cast<const char*>(sqlite3_column_text(st, 2));
+        facts_text = st.text(1);
+        source_host = st.text(2);
     }
-    sqlite3_finalize(st);
+    st.finalize();
     return status;
 }
 
@@ -2603,21 +2594,19 @@ void handle_import_preview(Storage& db, int sock, const User& user, const json& 
     std::string host = facts.value("source_host", "");
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "site import is not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO import_previews (token, user_id, source_url, source_host, facts_json, expires_at, created_at) VALUES (?,?,?,?,?,?,?)",
-        -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "INSERT INTO import_previews (token, user_id, source_url, source_host, facts_json, expires_at, created_at) VALUES (?,?,?,?,?,?,?)");
     std::string now = api::now_string();
     std::string facts_text = facts.dump();
-    sqlite3_bind_text(st, 1, token.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, user.id);
-    sqlite3_bind_text(st, 3, fetched.final_url.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, host.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 5, facts_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 6, api::now_epoch() + kImportPreviewSeconds);
-    sqlite3_bind_text(st, 7, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, token);
+    st.bind(2, user.id);
+    st.bind(3, fetched.final_url);
+    st.bind(4, host);
+    st.bind(5, facts_text);
+    st.bind(6, api::now_epoch() + kImportPreviewSeconds);
+    st.bind(7, now);
+    st.run();
+    st.finalize();
 
     api::send_json(sock, "201 Created", json{
         {"token", token}, {"expires_in", kImportPreviewSeconds}, {"source_host", host},
@@ -2664,13 +2653,13 @@ void handle_import_create(Storage& db, int sock, const User& user, const json& p
     if (status) { api::error(sock, status, why); return; }
 
     // Single use: the row goes before the site is written, so a repeated confirm cannot create twice.
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "DELETE FROM import_previews WHERE token = ? AND user_id = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, token.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, user.id);
-    sqlite3_step(st);
-    bool consumed = sqlite3_changes(queue.db) > 0;
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "DELETE FROM import_previews WHERE token = ? AND user_id = ?");
+    st.bind(1, token);
+    st.bind(2, user.id);
+    st.run();
+    bool consumed = store::changes(queue.db) > 0;
+    st.finalize();
     if (!consumed) { api::error(sock, 409, "a prévia já foi usada"); return; }
 
     std::string engine = api::engine_dir();
@@ -2691,23 +2680,20 @@ void handle_import_create(Storage& db, int sock, const User& user, const json& p
     std::string name = report["data"]["site"]["title"].get<std::string>();
     if (name.size() > 64) name = name.substr(0, 64);
     std::string base = api::slugify(name.empty() ? host : name) + "-u" + std::to_string(user.id);
-    std::string domain = base;
-    for (int i = 2; i < 200; ++i) {
-        auto clash = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
-        std::error_code ec;
-        bool dir_exists = std::filesystem::exists(engine + "/output/" + domain, ec);
-        if (clash.empty() && !dir_exists) break;
-        domain = base + "-" + std::to_string(i);
+    UserSite site{-1, user.id, name.empty() ? host : name, base, tpl, api::now_string(), 1};
+    if (!reserve_site(db, site, base, engine)) {
+        api::error(sock, 409, "could not reserve a domain for this site, try again");
+        return;
     }
+    const std::string domain = site.domain;
 
     out = engine_stdin("create", json{{"template", tpl}, {"domain", domain}, {"data", report["data"]}}, 60, rc, engine);
     if (rc != 0 || !std::filesystem::exists(engine + "/output/" + domain + "/index.html")) {
+        db.template remove<UserSite>(site.id);   // release the reserved domain
         api::error(sock, 500, "não foi possível criar o site importado");
         return;
     }
 
-    UserSite site{-1, user.id, name.empty() ? host : name, domain, tpl, api::now_string(), 1};
-    site.id = db.insert(site);
     abuse::append_audit(queue.db, user.id, "site_import", domain,
                         std::string("statement=") + kImportStatementVersion + " source=" + host);
     api::send_json(sock, "201 Created", json{{"site", site_json(site)}, {"unmapped", report["unmapped"]}});
@@ -2823,26 +2809,25 @@ inline json form_settings_json(const FormSettings& f) {
                 {"notify_email", f.notify_email}, {"retention_days", f.retention_days}};
 }
 
-inline bool load_form_settings(sqlite3* db, const std::string& domain, FormSettings& out) {
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "SELECT enabled, fields_json, required_json, consent_text, consent_version, notify_email, retention_days"
-                           " FROM form_settings WHERE site_domain = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    bool found = sqlite3_step(st) == SQLITE_ROW;
+inline bool load_form_settings(store::Handle db, const std::string& domain, FormSettings& out) {
+    store::Stmt st;
+    st.prepare(db, "SELECT enabled, fields_json, required_json, consent_text, consent_version, notify_email, retention_days"
+                           " FROM form_settings WHERE site_domain = ?");
+    st.bind(1, domain);
+    bool found = st.row();
     if (found) {
         auto text = [&](int c) {
-            const unsigned char* t = sqlite3_column_text(st, c);
-            return std::string(t ? reinterpret_cast<const char*>(t) : "");
+            return st.text(c);
         };
-        out.enabled = sqlite3_column_int(st, 0) != 0;
+        out.enabled = st.i32(0) != 0;
         out.fields = json::parse(text(1)).get<std::vector<std::string>>();
         out.required = json::parse(text(2)).get<std::vector<std::string>>();
         out.consent_text = text(3);
         out.consent_version = text(4);
         out.notify_email = text(5);
-        out.retention_days = sqlite3_column_int(st, 6);
+        out.retention_days = st.i32(6);
     }
-    sqlite3_finalize(st);
+    st.finalize();
     return found;
 }
 
@@ -2990,47 +2975,45 @@ inline void handle_form_submit(int sock, const std::string& raw_domain, const st
     long long now = api::now_epoch();
     std::string timestamp = api::now_string();
     bool quarantined = spam_score(name, message) >= kSpamThreshold;
-    sqlite3_stmt* st = nullptr;
-    jobs::exec(queue.db, "BEGIN IMMEDIATE");
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO leads (site_domain, name, email, phone, message, consent_text, consent_version, source_page, status, created_at, expires_at)"
-        " VALUES (?,?,?,?,?,?,?,'/',?,?,?)", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, email.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, phone.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 5, message.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 6, settings.consent_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 7, settings.consent_version.c_str(), -1, SQLITE_TRANSIENT);
+    store::Stmt st;
+    store::begin_write(queue.db);
+    st.prepare(queue.db, "INSERT INTO leads (site_domain, name, email, phone, message, consent_text, consent_version, source_page, status, created_at, expires_at)"
+        " VALUES (?,?,?,?,?,?,?,'/',?,?,?)");
+    st.bind(1, domain);
+    st.bind(2, name);
+    st.bind(3, email);
+    st.bind(4, phone);
+    st.bind(5, message);
+    st.bind(6, settings.consent_text);
+    st.bind(7, settings.consent_version);
     std::string state = quarantined ? "quarantine" : "new";
-    sqlite3_bind_text(st, 8, state.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 9, timestamp.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 10, now + static_cast<long long>(settings.retention_days) * 86400);
-    sqlite3_step(st);
-    long long lead_id = sqlite3_last_insert_rowid(queue.db);
-    sqlite3_finalize(st);
+    st.bind(8, state);
+    st.bind(9, timestamp);
+    st.bind(10, now + static_cast<long long>(settings.retention_days) * 86400);
+    st.run();
+    long long lead_id = store::last_insert_id(queue.db);
+    st.finalize();
 
     // The notice carries no lead data: it says a lead arrived and where to read it. Quarantined leads get none.
     if (quarantined) {
-        jobs::exec(queue.db, "COMMIT");
+        store::commit(queue.db);
         api::send_json(sock, "202 Accepted", json{{"status", "received"}});
         return;
     }
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO email_outbox (lead_id, recipient, subject, body, status, attempts, next_attempt_at, created_at)"
-        " VALUES (?,?,?,?,'pending',0,?,?)", -1, &st, nullptr);
+    st.prepare(queue.db, "INSERT INTO email_outbox (lead_id, recipient, subject, body, status, attempts, next_attempt_at, created_at)"
+        " VALUES (?,?,?,?,'pending',0,?,?)");
     std::string subject = "Novo contato pelo seu site " + domain;
     std::string notice = "Você recebeu um novo contato pelo formulário de " + domain +
                          ". Entre no painel para ver os detalhes.";
-    sqlite3_bind_int64(st, 1, lead_id);
-    sqlite3_bind_text(st, 2, settings.notify_email.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, subject.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, notice.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 5, now);
-    sqlite3_bind_text(st, 6, timestamp.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
-    jobs::exec(queue.db, "COMMIT");
+    st.bind(1, lead_id);
+    st.bind(2, settings.notify_email);
+    st.bind(3, subject);
+    st.bind(4, notice);
+    st.bind(5, now);
+    st.bind(6, timestamp);
+    st.run();
+    st.finalize();
+    store::commit(queue.db);
 
     api::send_json(sock, "202 Accepted", json{{"status", "received"}});
 }
@@ -3039,7 +3022,7 @@ inline void handle_form_submit(int sock, const std::string& raw_domain, const st
 template <class Storage>
 bool owns_site(Storage& db, const User& user, const std::string& domain) {
     if (user_is_admin(db, user)) return true;
-    auto sites = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+    auto sites = db.template get_all<UserSite>(orm::where(orm::c(&UserSite::domain) == domain));
     return !sites.empty() && sites.front().user_id == user.id;
 }
 
@@ -3085,24 +3068,23 @@ void handle_form_put(Storage& db, int sock, const User& user, const std::string&
     const json& f = result["form"];
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "forms are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "INSERT OR REPLACE INTO form_settings (site_domain, enabled, fields_json, required_json, consent_text, consent_version,"
-        " notify_email, retention_days, updated_at) VALUES (?,?,?,?,?,?,?,?,?)", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, store::sql::upsert("form_settings (site_domain, enabled, fields_json, required_json, consent_text, consent_version,"
+        " notify_email, retention_days, updated_at) VALUES (?,?,?,?,?,?,?,?,?)", "site_domain", "enabled, fields_json, required_json, consent_text, consent_version, notify_email, retention_days, updated_at"));
     std::string fields = f["fields"].dump(), required = f["required"].dump(), consent = f["consent_text"].get<std::string>(),
                 version = f["consent_version"].get<std::string>(), notify = f["notify_email"].get<std::string>(),
                 now = api::now_string();
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(st, 2, f["enabled"].get<bool>() ? 1 : 0);
-    sqlite3_bind_text(st, 3, fields.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, required.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 5, consent.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 6, version.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 7, notify.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(st, 8, f["retention_days"].get<int>());
-    sqlite3_bind_text(st, 9, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, domain);
+    st.bind(2, f["enabled"].get<bool>() ? 1 : 0);
+    st.bind(3, fields);
+    st.bind(4, required);
+    st.bind(5, consent);
+    st.bind(6, version);
+    st.bind(7, notify);
+    st.bind(8, f["retention_days"].get<int>());
+    st.bind(9, now);
+    st.run();
+    st.finalize();
     abuse::append_audit(queue.db, user.id, "form_settings", domain, f["enabled"].get<bool>() ? "enabled" : "disabled");
     api::ok_json(sock, json{{"form", f}});
 }
@@ -3121,23 +3103,21 @@ void handle_leads_list(Storage& db, int sock, const User& user, const std::strin
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "leads are not available"); return; }
     json leads = json::array();
-    sqlite3_stmt* st = nullptr;
+    store::Stmt st;
     std::string where = filter == "all" ? "status <> 'quarantine'" : "status = ?";
-    sqlite3_prepare_v2(queue.db,
-        ("SELECT id, name, email, phone, message, consent_version, status, created_at FROM leads"
-         " WHERE site_domain = ? AND " + where + " ORDER BY id DESC LIMIT 500").c_str(), -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    if (filter != "all") sqlite3_bind_text(st, 2, filter.c_str(), -1, SQLITE_TRANSIENT);
+    st.prepare(queue.db, ("SELECT id, name, email, phone, message, consent_version, status, created_at FROM leads"
+         " WHERE site_domain = ? AND " + where + " ORDER BY id DESC LIMIT 500").c_str());
+    st.bind(1, domain);
+    if (filter != "all") st.bind(2, filter);
     auto text = [&](int c) {
-        const unsigned char* t = sqlite3_column_text(st, c);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        return st.text(c);
     };
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        leads.push_back(json{{"id", sqlite3_column_int64(st, 0)}, {"name", text(1)}, {"email", text(2)},
+    while (st.row()) {
+        leads.push_back(json{{"id", st.i64(0)}, {"name", text(1)}, {"email", text(2)},
                              {"phone", text(3)}, {"message", text(4)}, {"consent_version", text(5)},
                              {"status", text(6)}, {"created_at", text(7)}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, json{{"leads", leads}});
 }
 
@@ -3159,21 +3139,19 @@ void handle_leads_export(Storage& db, int sock, const User& user, const std::str
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "leads are not available"); return; }
     std::string csv = "id,created_at,status,name,email,phone,message,consent_version\n";
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT id, created_at, status, name, email, phone, message, consent_version FROM leads"
-        " WHERE site_domain = ? ORDER BY id", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT id, created_at, status, name, email, phone, message, consent_version FROM leads"
+        " WHERE site_domain = ? ORDER BY id");
+    st.bind(1, domain);
     auto text = [&](int c) {
-        const unsigned char* t = sqlite3_column_text(st, c);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        return st.text(c);
     };
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        csv += std::to_string(sqlite3_column_int64(st, 0)) + "," + csv_cell(text(1)) + "," + csv_cell(text(2)) + "," +
+    while (st.row()) {
+        csv += std::to_string(st.i64(0)) + "," + csv_cell(text(1)) + "," + csv_cell(text(2)) + "," +
                csv_cell(text(3)) + "," + csv_cell(text(4)) + "," + csv_cell(text(5)) + "," + csv_cell(text(6)) + "," +
                csv_cell(text(7)) + "\n";
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::send_raw(sock, "200 OK", csv, "text/csv; charset=utf-8");
 }
 
@@ -3184,24 +3162,24 @@ void handle_lead_delete(Storage& db, int sock, const User& user, const std::stri
     try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "lead not found"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "leads are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT site_domain FROM leads WHERE id = ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, id);
-    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "lead not found"); return; }
-    std::string domain = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT site_domain FROM leads WHERE id = ?");
+    st.bind(1, id);
+    if (!st.row()) { st.finalize(); api::error(sock, 404, "lead not found"); return; }
+    std::string domain = st.text(0);
+    st.finalize();
     if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
-    jobs::exec(queue.db, "BEGIN IMMEDIATE");
-    sqlite3_prepare_v2(queue.db, "DELETE FROM email_outbox WHERE lead_id = ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, id);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(queue.db, "DELETE FROM leads WHERE id = ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, id);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    store::begin_write(queue.db);
+    st.prepare(queue.db, "DELETE FROM email_outbox WHERE lead_id = ?");
+    st.bind(1, id);
+    st.run();
+    st.finalize();
+    st.prepare(queue.db, "DELETE FROM leads WHERE id = ?");
+    st.bind(1, id);
+    st.run();
+    st.finalize();
     abuse::append_audit(queue.db, user.id, "lead_delete", domain, "lead " + std::to_string(id));
-    jobs::exec(queue.db, "COMMIT");
+    store::commit(queue.db);
     api::ok_json(sock, json{{"id", id}, {"deleted", true}});
 }
 
@@ -3210,26 +3188,25 @@ void handle_lead_delete(Storage& db, int sock, const User& user, const std::stri
 // the lead itself is never touched by mail trouble.
 constexpr int kOutboxMaxAttempts = 6;
 
-inline void run_outbox_once(sqlite3* db) {
+inline void run_outbox_once(store::Handle db) {
     const char* override_path = std::getenv("NOTIFY_MAILER");
     std::string engine = api::engine_dir();
     std::string mailer = override_path && *override_path ? std::string(override_path) : engine + "/mailer.py";
     long long now = api::now_epoch();
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db,
-        "SELECT id, recipient, subject, body, attempts FROM email_outbox WHERE status = 'pending' AND next_attempt_at <= ?"
-        " ORDER BY id LIMIT 20", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, now);
+    store::Stmt st;
+    st.prepare(db, "SELECT id, recipient, subject, body, attempts FROM email_outbox WHERE status = 'pending' AND next_attempt_at <= ?"
+        " ORDER BY id LIMIT 20");
+    st.bind(1, now);
     struct Due { long long id; std::string recipient, subject, body; long long attempts; };
     std::vector<Due> due;
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        due.push_back(Due{sqlite3_column_int64(st, 0),
-                          reinterpret_cast<const char*>(sqlite3_column_text(st, 1)),
-                          reinterpret_cast<const char*>(sqlite3_column_text(st, 2)),
-                          reinterpret_cast<const char*>(sqlite3_column_text(st, 3)),
-                          sqlite3_column_int64(st, 4)});
+    while (st.row()) {
+        due.push_back(Due{st.i64(0),
+                          st.text(1),
+                          st.text(2),
+                          st.text(3),
+                          st.i64(4)});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     for (const auto& item : due) {
         int rc = -1;
         api::run_process({"python3", mailer, "--to", item.recipient, "--subject", item.subject, "--body", item.body}, 10, rc);
@@ -3237,65 +3214,63 @@ inline void run_outbox_once(sqlite3* db) {
         bool sent = rc == 0;
         bool give_up = !sent && attempts >= kOutboxMaxAttempts;
         long long next = now + std::min<long long>(3600, 30LL << std::min<long long>(attempts, 10));
-        sqlite3_prepare_v2(db,
-            "UPDATE email_outbox SET status = ?, attempts = ?, next_attempt_at = ?, sent_at = ? WHERE id = ?",
-            -1, &st, nullptr);
+        st.prepare(db, "UPDATE email_outbox SET status = ?, attempts = ?, next_attempt_at = ?, sent_at = ? WHERE id = ?");
         std::string status = sent ? "sent" : (give_up ? "failed" : "pending");
         std::string sent_at = sent ? api::now_string() : "";
-        sqlite3_bind_text(st, 1, status.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 2, attempts);
-        sqlite3_bind_int64(st, 3, next);
-        sqlite3_bind_text(st, 4, sent_at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 5, item.id);
-        sqlite3_step(st);
-        sqlite3_finalize(st);
+        st.bind(1, status);
+        st.bind(2, attempts);
+        st.bind(3, next);
+        st.bind(4, sent_at);
+        st.bind(5, item.id);
+        st.run();
+        st.finalize();
         if (!sent) std::cerr << "lead notice " << item.id << " not delivered (code " << rc << ")" << std::endl;
     }
 }
 
 // Lead retention (openspec: add-growth-features, 1.7): leads past their retention time are deleted with
 // their pending notices. Sent notices older than 30 days are removed as well.
-inline long long run_lead_retention(sqlite3* db) {
+inline long long run_lead_retention(store::Handle db) {
     long long now = api::now_epoch();
-    jobs::exec(db, "BEGIN IMMEDIATE");
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "DELETE FROM email_outbox WHERE lead_id IN (SELECT id FROM leads WHERE expires_at < ?)", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, now);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(db, "DELETE FROM leads WHERE expires_at < ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, now);
-    sqlite3_step(st);
-    long long removed = sqlite3_changes(db);
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(db, "DELETE FROM email_outbox WHERE status = 'sent' AND sent_at < datetime('now', '-30 days')", -1, &st, nullptr);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
-    jobs::exec(db, "COMMIT");
+    store::begin_write(db);
+    store::Stmt st;
+    st.prepare(db, "DELETE FROM email_outbox WHERE lead_id IN (SELECT id FROM leads WHERE expires_at < ?)");
+    st.bind(1, now);
+    st.run();
+    st.finalize();
+    st.prepare(db, "DELETE FROM leads WHERE expires_at < ?");
+    st.bind(1, now);
+    st.run();
+    long long removed = store::changes(db);
+    st.finalize();
+    st.prepare(db, "DELETE FROM email_outbox WHERE status = 'sent' AND sent_at < " + store::sql::ago("30 days") + "");
+    st.run();
+    st.finalize();
+    store::commit(db);
     return removed;
 }
 
-inline void write_entitlements_snapshot(sqlite3* db, long long account);
+inline void write_entitlements_snapshot(store::Handle db, long long account);
 
 // Ends grace periods (openspec: add-billing-and-reseller, 1.4): a past_due subscription whose grace ended is
 // suspended. Returns the accounts it suspended.
-inline std::vector<long long> run_grace_once(sqlite3* db) {
+inline std::vector<long long> run_grace_once(store::Handle db) {
     std::string now = api::now_string();
     std::vector<long long> accounts;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "SELECT id, account_id FROM subscriptions WHERE status = 'past_due' AND grace_until <> ''"
-                           " AND grace_until < ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
+    store::Stmt st;
+    st.prepare(db, "SELECT id, account_id FROM subscriptions WHERE status = 'past_due' AND grace_until <> ''"
+                           " AND grace_until < ?");
+    st.bind(1, now);
     std::vector<std::pair<long long, long long>> due;
-    while (sqlite3_step(st) == SQLITE_ROW) due.emplace_back(sqlite3_column_int64(st, 0), sqlite3_column_int64(st, 1));
-    sqlite3_finalize(st);
+    while (st.row()) due.emplace_back(st.i64(0), st.i64(1));
+    st.finalize();
     for (const auto& [sub, account] : due) {
-        sqlite3_prepare_v2(db, "UPDATE subscriptions SET status = 'suspended', updated_at = ?, grace_until = ''"
-                               " WHERE id = ? AND status = 'past_due'", -1, &st, nullptr);
-        sqlite3_bind_text(st, 1, now.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 2, sub);
-        sqlite3_step(st);
-        sqlite3_finalize(st);
+        st.prepare(db, "UPDATE subscriptions SET status = 'suspended', updated_at = ?, grace_until = ''"
+                               " WHERE id = ? AND status = 'past_due'");
+        st.bind(1, now);
+        st.bind(2, sub);
+        st.run();
+        st.finalize();
         abuse::append_audit(db, 0, "subscription_suspended", "account-" + std::to_string(account), "grace period ended");
         accounts.push_back(account);
     }
@@ -3304,23 +3279,22 @@ inline std::vector<long long> run_grace_once(sqlite3* db) {
 
 // Processes queued re-renders. Sets the canonical to the verified custom domain when the owner has none, and
 // clears it again when that domain is revoked. The engine publishes the site, which refreshes the sitemap too.
-inline void run_site_refresh_once(sqlite3* db) {
+inline void run_site_refresh_once(store::Handle db) {
     std::string engine = api::engine_dir();
     if (engine.empty()) return;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db,
-        "SELECT id, site_domain, custom_domain, action, attempts FROM site_refresh"
-        " WHERE status = 'pending' AND attempts < 5 ORDER BY id LIMIT 10", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(db, "SELECT id, site_domain, custom_domain, action, attempts FROM site_refresh"
+        " WHERE status = 'pending' AND attempts < 5 ORDER BY id LIMIT 10");
     struct Item { long long id; std::string site, custom, action; long long attempts; };
     std::vector<Item> items;
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        items.push_back(Item{sqlite3_column_int64(st, 0),
-                             reinterpret_cast<const char*>(sqlite3_column_text(st, 1)),
-                             reinterpret_cast<const char*>(sqlite3_column_text(st, 2)),
-                             reinterpret_cast<const char*>(sqlite3_column_text(st, 3)),
-                             sqlite3_column_int64(st, 4)});
+    while (st.row()) {
+        items.push_back(Item{st.i64(0),
+                             st.text(1),
+                             st.text(2),
+                             st.text(3),
+                             st.i64(4)});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     for (const auto& item : items) {
         bool ok = false;
         std::string dir = engine + "/output/" + item.site;
@@ -3350,20 +3324,20 @@ inline void run_site_refresh_once(sqlite3* db) {
                 ok = rc == 0;
             }
         }
-        sqlite3_stmt* up = nullptr;
+        store::Stmt up;
         std::string status = ok ? "done" : (item.attempts + 1 >= 5 ? "failed" : "pending");
-        sqlite3_prepare_v2(db, "UPDATE site_refresh SET status = ?, attempts = attempts + 1 WHERE id = ?", -1, &up, nullptr);
-        sqlite3_bind_text(up, 1, status.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(up, 2, item.id);
-        sqlite3_step(up);
-        sqlite3_finalize(up);
+        up.prepare(db, "UPDATE site_refresh SET status = ?, attempts = attempts + 1 WHERE id = ?");
+        up.bind(1, status);
+        up.bind(2, item.id);
+        up.run();
+        up.finalize();
     }
 }
 
 // Called by an idle runner (jobs::runner_loop). Sends due lead notices every few seconds and runs lead
 // retention hourly. Runs in a runner, not in the master, so its child processes are never reaped by the
 // master's waitpid loop.
-inline void lead_worker_tick(sqlite3* db) {
+inline void lead_worker_tick(store::Handle db) {
     static long long last_outbox = 0;
     static long long last_retention = 0;
     long long now = api::now_epoch();
@@ -3411,50 +3385,46 @@ void handle_analytics_report(Storage& db, int sock, const User& user, const std:
     long long from = today - 29;
     json per_day = json::array(), pages = json::array(), referrers = json::array(), devices = json::array();
     long long views = 0, visitors = 0;
-    sqlite3_stmt* st = nullptr;
+    store::Stmt st;
     // Completed days come from the rollup; today comes from the raw events.
-    sqlite3_prepare_v2(queue.db,
-        "SELECT day, SUM(views), SUM(visitors) FROM analytics_daily WHERE site_domain = ? AND day >= ? AND day < ?"
-        " GROUP BY day ORDER BY day", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, from);
-    sqlite3_bind_int64(st, 3, today);
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        long long d_views = sqlite3_column_int64(st, 1), d_visitors = sqlite3_column_int64(st, 2);
-        per_day.push_back(json{{"day", sqlite3_column_int64(st, 0)}, {"views", d_views}, {"visitors", d_visitors}});
+    st.prepare(queue.db, "SELECT day, SUM(views), SUM(visitors) FROM analytics_daily WHERE site_domain = ? AND day >= ? AND day < ?"
+        " GROUP BY day ORDER BY day");
+    st.bind(1, domain);
+    st.bind(2, from);
+    st.bind(3, today);
+    while (st.row()) {
+        long long d_views = st.i64(1), d_visitors = st.i64(2);
+        per_day.push_back(json{{"day", st.i64(0)}, {"views", d_views}, {"visitors", d_visitors}});
         views += d_views;
         visitors += d_visitors;
     }
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(queue.db,
-        "SELECT COUNT(*), COUNT(DISTINCT visitor_hash) FROM analytics_events WHERE site_domain = ? AND day = ?",
-        -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, today);
-    if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) > 0) {
-        long long t_views = sqlite3_column_int64(st, 0), t_visitors = sqlite3_column_int64(st, 1);
+    st.finalize();
+    st.prepare(queue.db, "SELECT COUNT(*), COUNT(DISTINCT visitor_hash) FROM analytics_events WHERE site_domain = ? AND day = ?");
+    st.bind(1, domain);
+    st.bind(2, today);
+    if (st.row() && st.i64(0) > 0) {
+        long long t_views = st.i64(0), t_visitors = st.i64(1);
         per_day.push_back(json{{"day", today}, {"views", t_views}, {"visitors", t_visitors}});
         views += t_views;
         visitors += t_visitors;
     }
-    sqlite3_finalize(st);
+    st.finalize();
 
     auto grouped = [&](const char* column, json& out) {
         std::string sql = std::string("SELECT ") + column + ", SUM(views) AS v FROM (SELECT " + column +
                           ", views FROM analytics_daily WHERE site_domain = ? AND day >= ? UNION ALL SELECT " + column +
-                          ", 1 FROM analytics_events WHERE site_domain = ? AND day >= ?) GROUP BY " + column +
+                          ", 1 FROM analytics_events WHERE site_domain = ? AND day >= ?) AS u GROUP BY " + column +
                           " ORDER BY v DESC LIMIT 10";
-        sqlite3_stmt* g = nullptr;
-        sqlite3_prepare_v2(queue.db, sql.c_str(), -1, &g, nullptr);
-        sqlite3_bind_text(g, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(g, 2, from);
-        sqlite3_bind_text(g, 3, domain.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(g, 4, from);
-        while (sqlite3_step(g) == SQLITE_ROW) {
-            const unsigned char* t = sqlite3_column_text(g, 0);
-            out.push_back(json{{"name", t ? reinterpret_cast<const char*>(t) : ""}, {"views", sqlite3_column_int64(g, 1)}});
+        store::Stmt g;
+        g.prepare(queue.db, sql.c_str());
+        g.bind(1, domain);
+        g.bind(2, from);
+        g.bind(3, domain);
+        g.bind(4, from);
+        while (g.row()) {
+            out.push_back(json{{"name", g.text(0)}, {"views", g.i64(1)}});
         }
-        sqlite3_finalize(g);
+        g.finalize();
     };
     grouped("path", pages);
     grouped("referrer_class", referrers);
@@ -3526,23 +3496,21 @@ void handle_lead_detail(Storage& db, int sock, const User& user, const std::stri
     try { id = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "lead not found"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "leads are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT site_domain, name, email, phone, message, consent_text, consent_version, source_page, status, created_at, expires_at"
-        " FROM leads WHERE id = ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, id);
-    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "lead not found"); return; }
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT site_domain, name, email, phone, message, consent_text, consent_version, source_page, status, created_at, expires_at"
+        " FROM leads WHERE id = ?");
+    st.bind(1, id);
+    if (!st.row()) { st.finalize(); api::error(sock, 404, "lead not found"); return; }
     auto text = [&](int c) {
-        const unsigned char* t = sqlite3_column_text(st, c);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        return st.text(c);
     };
     std::string domain = text(0);
-    if (!owns_site(db, user, domain)) { sqlite3_finalize(st); api::error(sock, 403, "you do not own this site"); return; }
+    if (!owns_site(db, user, domain)) { st.finalize(); api::error(sock, 403, "you do not own this site"); return; }
     json lead{{"id", id}, {"site_domain", domain}, {"name", text(1)}, {"email", text(2)}, {"phone", text(3)},
               {"message", text(4)}, {"consent_text", text(5)}, {"consent_version", text(6)},
               {"source_page", text(7)}, {"status", text(8)}, {"created_at", text(9)},
-              {"expires_at", sqlite3_column_int64(st, 10)}};
-    sqlite3_finalize(st);
+              {"expires_at", st.i64(10)}};
+    st.finalize();
     api::ok_json(sock, lead);
 }
 
@@ -3559,18 +3527,18 @@ void handle_lead_status(Storage& db, int sock, const User& user, const std::stri
     }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "leads are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT site_domain FROM leads WHERE id = ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, id);
-    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "lead not found"); return; }
-    std::string domain = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT site_domain FROM leads WHERE id = ?");
+    st.bind(1, id);
+    if (!st.row()) { st.finalize(); api::error(sock, 404, "lead not found"); return; }
+    std::string domain = st.text(0);
+    st.finalize();
     if (!owns_site(db, user, domain)) { api::error(sock, 403, "you do not own this site"); return; }
-    sqlite3_prepare_v2(queue.db, "UPDATE leads SET status = ? WHERE id = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, next.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, id);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.prepare(queue.db, "UPDATE leads SET status = ? WHERE id = ?");
+    st.bind(1, next);
+    st.bind(2, id);
+    st.run();
+    st.finalize();
     api::ok_json(sock, json{{"id", id}, {"status", next}});
 }
 
@@ -3583,50 +3551,48 @@ void handle_analytics_export(Storage& db, int sock, const User& user, const std:
     if (!queue) { api::error(sock, 500, "analytics are not available"); return; }
     long long today = analytics::utc_day(api::now_epoch());
     std::string csv = "day,path,referrer,device,views,visitors\n";
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT day, path, referrer_class, device_class, views, visitors FROM analytics_daily"
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT day, path, referrer_class, device_class, views, visitors FROM analytics_daily"
         " WHERE site_domain = ? AND day >= ? AND day < ?"
         " UNION ALL"
         " SELECT day, path, referrer_class, device_class, COUNT(*), COUNT(DISTINCT visitor_hash) FROM analytics_events"
         " WHERE site_domain = ? AND day >= ? AND day = ? GROUP BY day, path, referrer_class, device_class"
-        " ORDER BY 1, 2, 3, 4", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, today - 29);
-    sqlite3_bind_int64(st, 3, today);
-    sqlite3_bind_text(st, 4, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 5, today - 29);
-    sqlite3_bind_int64(st, 6, today);
+        " ORDER BY 1, 2, 3, 4");
+    st.bind(1, domain);
+    st.bind(2, today - 29);
+    st.bind(3, today);
+    st.bind(4, domain);
+    st.bind(5, today - 29);
+    st.bind(6, today);
     auto text = [&](int c) {
-        const unsigned char* t = sqlite3_column_text(st, c);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        return st.text(c);
     };
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        csv += std::to_string(sqlite3_column_int64(st, 0)) + "," + csv_cell(text(1)) + "," + csv_cell(text(2)) + "," +
-               csv_cell(text(3)) + "," + std::to_string(sqlite3_column_int64(st, 4)) + "," +
-               std::to_string(sqlite3_column_int64(st, 5)) + "\n";
+    while (st.row()) {
+        csv += std::to_string(st.i64(0)) + "," + csv_cell(text(1)) + "," + csv_cell(text(2)) + "," +
+               csv_cell(text(3)) + "," + std::to_string(st.i64(4)) + "," +
+               std::to_string(st.i64(5)) + "\n";
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::send_raw(sock, "200 OK", csv, "text/csv; charset=utf-8");
 }
 
 // ---- Plans, limits and subscriptions (openspec: add-billing-and-reseller, groups 1.3-1.4 and 3) ----
 // Writes what the engine computes for the account's plan. Read on demand; this row is for operators.
-inline void write_entitlements_snapshot(sqlite3* db, long long account) {
+inline void write_entitlements_snapshot(store::Handle db, long long account) {
     billing::Entitlements e = billing::load_entitlements(db, account);
     json snapshot{{"plan", e.plan_code}, {"status", e.status}, {"limits", json::parse(e.limits_json)},
                   {"features", json::parse(e.features_json)}};
     std::string source = "sub:" + std::to_string(e.subscription_id) + "/pv:" + std::to_string(e.plan_version_id);
     std::string dumped = snapshot.dump(), now = api::now_string();
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO entitlements_snapshot (account_id, snapshot_json, source_version, computed_at)"
-                           " VALUES (?, ?, ?, ?)", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, account);
-    sqlite3_bind_text(st, 2, dumped.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, source.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(db, store::sql::upsert("entitlements_snapshot (account_id, snapshot_json, source_version, computed_at)"
+                           " VALUES (?, ?, ?, ?)", "account_id", "snapshot_json, source_version, computed_at"));
+    st.bind(1, account);
+    st.bind(2, dumped);
+    st.bind(3, source);
+    st.bind(4, now);
+    st.run();
+    st.finalize();
 }
 
 inline bool plan_code_ok(const std::string& c) {
@@ -3655,15 +3621,15 @@ void handle_plan_create(Storage& db, int sock, const User& user, const json& pay
     if (name.empty() || name.size() > 120) { api::error(sock, 400, "name: 1 to 120 characters"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "billing is not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "INSERT INTO plans (code, name, created_at) VALUES (?, ?, ?)", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "INSERT INTO plans (code, name, created_at) VALUES (?, ?, ?)");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, now.c_str(), -1, SQLITE_TRANSIENT);
-    int rc = sqlite3_step(st);
-    sqlite3_finalize(st);
-    if (rc != SQLITE_DONE) { api::error(sock, 409, "a plan with this code already exists"); return; }
+    st.bind(1, code);
+    st.bind(2, name);
+    st.bind(3, now);
+    bool created = st.run();
+    st.finalize();
+    if (!created) { api::error(sock, 409, "a plan with this code already exists"); return; }
     abuse::append_audit(queue.db, user.id, "plan_create", code, name);
     api::send_json(sock, "201 Created", json{{"code", code}, {"name", name}});
 }
@@ -3698,32 +3664,31 @@ void handle_plan_publish(Storage& db, int sock, const User& user, const std::str
     }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "billing is not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT id FROM plans WHERE code = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, code.c_str(), -1, SQLITE_TRANSIENT);
-    bool found = sqlite3_step(st) == SQLITE_ROW;
-    long long plan_id = found ? sqlite3_column_int64(st, 0) : 0;
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT id FROM plans WHERE code = ?");
+    st.bind(1, code);
+    bool found = st.row();
+    long long plan_id = found ? st.i64(0) : 0;
+    st.finalize();
     if (!found) { api::error(sock, 404, "plan not found"); return; }
-    sqlite3_prepare_v2(queue.db, "SELECT COALESCE(MAX(version), 0) + 1 FROM plan_versions WHERE plan_id = ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, plan_id);
-    sqlite3_step(st);
-    long long version = sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
+    st.prepare(queue.db, "SELECT COALESCE(MAX(version), 0) + 1 FROM plan_versions WHERE plan_id = ?");
+    st.bind(1, plan_id);
+    st.run();
+    long long version = st.i64(0);
+    st.finalize();
     std::string limits_text = limits.dump(), features_text = features.dump(), now = api::now_string();
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO plan_versions (plan_id, version, price_cents, currency, period_days, limits_json, features_json, published_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, plan_id);
-    sqlite3_bind_int64(st, 2, version);
-    sqlite3_bind_int64(st, 3, payload["price_cents"].get<long long>());
-    sqlite3_bind_text(st, 4, currency.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 5, period_days);
-    sqlite3_bind_text(st, 6, limits_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 7, features_text.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 8, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.prepare(queue.db, "INSERT INTO plan_versions (plan_id, version, price_cents, currency, period_days, limits_json, features_json, published_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    st.bind(1, plan_id);
+    st.bind(2, version);
+    st.bind(3, payload["price_cents"].get<long long>());
+    st.bind(4, currency);
+    st.bind(5, period_days);
+    st.bind(6, limits_text);
+    st.bind(7, features_text);
+    st.bind(8, now);
+    st.run();
+    st.finalize();
     abuse::append_audit(queue.db, user.id, "plan_publish", code, "version " + std::to_string(version));
     api::send_json(sock, "201 Created", json{{"code", code}, {"version", version}});
 }
@@ -3735,23 +3700,21 @@ void handle_plans_list(Storage& db, int sock) {
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "billing is not available"); return; }
     json plans = json::array();
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT p.code, p.name, v.version, v.price_cents, v.currency, v.period_days, v.limits_json, v.features_json"
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT p.code, p.name, v.version, v.price_cents, v.currency, v.period_days, v.limits_json, v.features_json"
         " FROM plans p JOIN plan_versions v ON v.plan_id = p.id"
         " WHERE v.version = (SELECT MAX(version) FROM plan_versions WHERE plan_id = p.id) AND p.code <> 'legacy'"
-        " ORDER BY v.price_cents", -1, &st, nullptr);
+        " ORDER BY v.price_cents");
     auto text = [&](int c) {
-        const unsigned char* t = sqlite3_column_text(st, c);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        return st.text(c);
     };
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        plans.push_back(json{{"code", text(0)}, {"name", text(1)}, {"version", sqlite3_column_int64(st, 2)},
-                             {"price_cents", sqlite3_column_int64(st, 3)}, {"currency", text(4)},
-                             {"period_days", sqlite3_column_int64(st, 5)}, {"limits", json::parse(text(6))},
+    while (st.row()) {
+        plans.push_back(json{{"code", text(0)}, {"name", text(1)}, {"version", st.i64(2)},
+                             {"price_cents", st.i64(3)}, {"currency", text(4)},
+                             {"period_days", st.i64(5)}, {"limits", json::parse(text(6))},
                              {"features", json::parse(text(7))}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, json{{"plans", plans}});
 }
 
@@ -3762,7 +3725,7 @@ void handle_subscribe(Storage& db, int sock, const User& user, const std::string
     if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
     long long account = 0;
     try { account = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "account not found"); return; }
-    if (db.template count<User>(sqlite_orm::where(sqlite_orm::c(&User::id) == static_cast<int>(account))) == 0) {
+    if (db.template count<User>(orm::where(orm::c(&User::id) == static_cast<int>(account))) == 0) {
         api::error(sock, 404, "account not found");
         return;
     }
@@ -3777,45 +3740,41 @@ void handle_subscribe(Storage& db, int sock, const User& user, const std::string
             return;
         }
     }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT v.id, v.period_days FROM plans p JOIN plan_versions v ON v.plan_id = p.id"
-        " WHERE p.code = ? AND v.version = (SELECT MAX(version) FROM plan_versions WHERE plan_id = p.id)", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, plan.c_str(), -1, SQLITE_TRANSIENT);
-    bool found = sqlite3_step(st) == SQLITE_ROW && plan != "legacy";
-    long long version_id = found ? sqlite3_column_int64(st, 0) : 0;
-    long long period_days = found ? sqlite3_column_int64(st, 1) : 0;
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT v.id, v.period_days FROM plans p JOIN plan_versions v ON v.plan_id = p.id"
+        " WHERE p.code = ? AND v.version = (SELECT MAX(version) FROM plan_versions WHERE plan_id = p.id)");
+    st.bind(1, plan);
+    bool found = st.row() && plan != "legacy";
+    long long version_id = found ? st.i64(0) : 0;
+    long long period_days = found ? st.i64(1) : 0;
+    st.finalize();
     if (!found) { api::error(sock, 404, "plan not found"); return; }
 
     long long now = api::now_epoch();
     std::string start = api::now_string();
     std::string end = period_days == 0 ? "9999-12-31 23:59:59" : api::format_epoch(now + period_days * 86400);
     std::string status = trial ? "trialing" : "active";
-    jobs::exec(queue.db, "BEGIN IMMEDIATE");
-    sqlite3_prepare_v2(queue.db,
-        "UPDATE subscriptions SET status = 'canceled', updated_at = ? WHERE account_id = ? AND status <> 'canceled'",
-        -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, start.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, account);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(queue.db,
-        "INSERT INTO subscriptions (account_id, plan_version_id, status, period_start, period_end, provider, created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, 'none', ?, ?)", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, account);
-    sqlite3_bind_int64(st, 2, version_id);
-    sqlite3_bind_text(st, 3, status.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, start.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 5, end.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 6, start.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 7, start.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    store::begin_write(queue.db);
+    st.prepare(queue.db, "UPDATE subscriptions SET status = 'canceled', updated_at = ? WHERE account_id = ? AND status <> 'canceled'");
+    st.bind(1, start);
+    st.bind(2, account);
+    st.run();
+    st.finalize();
+    st.prepare(queue.db, "INSERT INTO subscriptions (account_id, plan_version_id, status, period_start, period_end, provider, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, 'none', ?, ?)");
+    st.bind(1, account);
+    st.bind(2, version_id);
+    st.bind(3, status);
+    st.bind(4, start);
+    st.bind(5, end);
+    st.bind(6, start);
+    st.bind(7, start);
+    st.run();
+    st.finalize();
     write_entitlements_snapshot(queue.db, account);
     growth::queue_badge_refresh(queue.db, account);
     abuse::append_audit(queue.db, user.id, "subscription_start", "account-" + std::to_string(account), plan + " " + status);
-    jobs::exec(queue.db, "COMMIT");
+    store::commit(queue.db);
     api::ok_json(sock, json{{"account", account}, {"plan", plan}, {"status", status}});
 }
 
@@ -3832,11 +3791,11 @@ void handle_subscription_state(Storage& db, int sock, const User& user, const st
     billing::Entitlements e = billing::load_entitlements(queue.db, account);
     if (!e.has_subscription) {
         // A canceled subscription is terminal: say so, rather than claiming the account has none.
-        sqlite3_stmt* st = nullptr;
-        sqlite3_prepare_v2(queue.db, "SELECT 1 FROM subscriptions WHERE account_id = ? LIMIT 1", -1, &st, nullptr);
-        sqlite3_bind_int64(st, 1, account);
-        bool ever = sqlite3_step(st) == SQLITE_ROW;
-        sqlite3_finalize(st);
+        store::Stmt st;
+        st.prepare(queue.db, "SELECT 1 FROM subscriptions WHERE account_id = ? LIMIT 1");
+        st.bind(1, account);
+        bool ever = st.row();
+        st.finalize();
         if (ever) api::error(sock, 409, "the subscription is canceled and cannot change");
         else api::error(sock, 404, "account has no subscription");
         return;
@@ -3845,17 +3804,17 @@ void handle_subscription_state(Storage& db, int sock, const User& user, const st
         api::error(sock, 409, "transition from " + e.status + " to " + to + " is not allowed");
         return;
     }
-    sqlite3_stmt* st = nullptr;
+    store::Stmt st;
     std::string now = api::now_string();
     // Entering past_due starts the grace period; regularising clears it.
     std::string grace = to == "past_due" ? api::format_epoch(api::now_epoch() + billing::grace_seconds()) : "";
-    sqlite3_prepare_v2(queue.db, "UPDATE subscriptions SET status = ?, updated_at = ?, grace_until = ? WHERE id = ?", -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, to.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, grace.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 4, e.subscription_id);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.prepare(queue.db, "UPDATE subscriptions SET status = ?, updated_at = ?, grace_until = ? WHERE id = ?");
+    st.bind(1, to);
+    st.bind(2, now);
+    st.bind(3, grace);
+    st.bind(4, e.subscription_id);
+    st.run();
+    st.finalize();
     write_entitlements_snapshot(queue.db, account);
     abuse::append_audit(queue.db, user.id, "subscription_state", "account-" + std::to_string(account), e.status + " -> " + to);
     api::ok_json(sock, json{{"account", account}, {"from", e.status}, {"to", to}});
@@ -3872,13 +3831,13 @@ void handle_billing_usage(Storage& db, int sock, const User& user) {
 // ---- Stripe subscriptions (openspec: add-stripe-subscriptions) ----
 inline std::string panel_url() { return stripe::env_or("PANEL_URL", "https://usuario.ideiasemacao.com.br/admin/"); }
 
-inline std::string stripe_customer_of(sqlite3* db, long long account) {
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "SELECT provider_customer_id FROM subscriptions WHERE account_id = ? AND provider_customer_id <> ''"
-                           " ORDER BY id DESC LIMIT 1", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, account);
-    std::string c = sqlite3_step(st) == SQLITE_ROW ? stripe::text(st, 0) : "";
-    sqlite3_finalize(st);
+inline std::string stripe_customer_of(store::Handle db, long long account) {
+    store::Stmt st;
+    st.prepare(db, "SELECT provider_customer_id FROM subscriptions WHERE account_id = ? AND provider_customer_id <> ''"
+                           " ORDER BY id DESC LIMIT 1");
+    st.bind(1, account);
+    std::string c = st.row() ? stripe::text(st, 0) : "";
+    st.finalize();
     return c;
 }
 
@@ -3924,11 +3883,11 @@ void handle_billing_checkout(Storage& db, int sock, const User& user, const json
     std::string price = plan == "legacy" ? "" : stripe::price_for_plan(plan);
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "billing is not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT 1 FROM plans WHERE code = ?", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT 1 FROM plans WHERE code = ?");
     stripe::bind_text(st, 1, plan);
-    bool exists = sqlite3_step(st) == SQLITE_ROW;
-    sqlite3_finalize(st);
+    bool exists = st.row();
+    st.finalize();
     if (!exists) { api::error(sock, 404, "plan not found"); return; }
     if (price.empty()) { api::send_json(sock, "400 Bad Request", json{{"error", "this plan cannot be purchased online"}, {"code", "plan_not_purchasable"}}); return; }
     std::string provider;
@@ -3957,36 +3916,35 @@ void handle_billing_portal(Storage& db, int sock, const User& user) {
     api::ok_json(sock, json{{"url", out["url"]}});
 }
 
-inline json subscription_json(sqlite3* db, long long account) {
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db,
-        "SELECT p.code, p.name, s.status, s.period_end, s.grace_until, s.provider, s.cancel_at_period_end, v.price_cents, v.currency"
+inline json subscription_json(store::Handle db, long long account) {
+    store::Stmt st;
+    st.prepare(db, "SELECT p.code, p.name, s.status, s.period_end, s.grace_until, s.provider, s.cancel_at_period_end, v.price_cents, v.currency"
         " FROM subscriptions s JOIN plan_versions v ON v.id = s.plan_version_id JOIN plans p ON p.id = v.plan_id"
-        " WHERE s.account_id = ? AND s.status <> 'canceled' ORDER BY s.id DESC LIMIT 1", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, account);
+        " WHERE s.account_id = ? AND s.status <> 'canceled' ORDER BY s.id DESC LIMIT 1");
+    st.bind(1, account);
     json out = {{"plan", nullptr}, {"status", "none"}};
-    if (sqlite3_step(st) == SQLITE_ROW) {
+    if (st.row()) {
         std::string end = stripe::text(st, 3);
         out = {{"plan", stripe::text(st, 0)}, {"plan_name", stripe::text(st, 1)}, {"status", stripe::text(st, 2)},
                {"period_end", end.rfind("9999", 0) == 0 ? json(nullptr) : json(end)}, {"grace_until", stripe::text(st, 4)},
-               {"provider", stripe::text(st, 5)}, {"cancel_at_period_end", sqlite3_column_int(st, 6) != 0},
-               {"price_cents", sqlite3_column_int64(st, 7)}, {"currency", stripe::text(st, 8)}};
+               {"provider", stripe::text(st, 5)}, {"cancel_at_period_end", st.i32(6) != 0},
+               {"price_cents", st.i64(7)}, {"currency", stripe::text(st, 8)}};
     }
-    sqlite3_finalize(st);
+    st.finalize();
     return out;
 }
 
-inline json invoices_json(sqlite3* db, long long account) {
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "SELECT amount_cents, currency, status, period_start, period_end, issued_at, receipt_url FROM invoices"
-                           " WHERE account_id = ? ORDER BY id DESC LIMIT 50", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, account);
+inline json invoices_json(store::Handle db, long long account) {
+    store::Stmt st;
+    st.prepare(db, "SELECT amount_cents, currency, status, period_start, period_end, issued_at, receipt_url FROM invoices"
+                           " WHERE account_id = ? ORDER BY id DESC LIMIT 50");
+    st.bind(1, account);
     json list = json::array();
-    while (sqlite3_step(st) == SQLITE_ROW)
-        list.push_back({{"amount_cents", sqlite3_column_int64(st, 0)}, {"currency", stripe::text(st, 1)}, {"status", stripe::text(st, 2)},
+    while (st.row())
+        list.push_back({{"amount_cents", st.i64(0)}, {"currency", stripe::text(st, 1)}, {"status", stripe::text(st, 2)},
                         {"period_start", stripe::text(st, 3)}, {"period_end", stripe::text(st, 4)}, {"issued_at", stripe::text(st, 5)},
                         {"receipt_url", stripe::text(st, 6)}});
-    sqlite3_finalize(st);
+    st.finalize();
     return list;
 }
 
@@ -4001,18 +3959,17 @@ void handle_billing_subscription(Storage& db, int sock, const User& user) {
     out["usage"] = billing::usage_report(queue.db, user.id, owned_sites(db, user), owned_domains(db, user));
     out["invoices"] = invoices_json(queue.db, user.id);
     json plans = json::array();
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT p.code, p.name, v.price_cents, v.currency, v.limits_json, v.features_json FROM plans p JOIN plan_versions v ON v.plan_id = p.id"
-        " WHERE p.code <> 'legacy' AND v.version = (SELECT MAX(version) FROM plan_versions WHERE plan_id = p.id) ORDER BY v.price_cents", -1, &st, nullptr);
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT p.code, p.name, v.price_cents, v.currency, v.limits_json, v.features_json FROM plans p JOIN plan_versions v ON v.plan_id = p.id"
+        " WHERE p.code <> 'legacy' AND v.version = (SELECT MAX(version) FROM plan_versions WHERE plan_id = p.id) ORDER BY v.price_cents");
+    while (st.row()) {
         std::string code = stripe::text(st, 0);
-        plans.push_back({{"code", code}, {"name", stripe::text(st, 1)}, {"price_cents", sqlite3_column_int64(st, 2)},
+        plans.push_back({{"code", code}, {"name", stripe::text(st, 1)}, {"price_cents", st.i64(2)},
                          {"currency", stripe::text(st, 3)}, {"limits", json::parse(stripe::text(st, 4), nullptr, false)},
                          {"features", json::parse(stripe::text(st, 5), nullptr, false)},
                          {"purchasable", stripe::enabled() && !stripe::price_for_plan(code).empty()}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     out["plans"] = plans;
     api::ok_json(sock, out);
 }
@@ -4061,37 +4018,37 @@ void handle_admin_subscriptions(Storage& db, int sock, const User& user) {
     int page = 1;
     try { page = std::max(1, std::stoi(api::query_param("page"))); } catch (...) {}
     std::string like = "%" + q + "%";
-    const char* from =
+    const std::string from =
         " FROM users u LEFT JOIN subscriptions s ON s.id = (SELECT MAX(id) FROM subscriptions WHERE account_id = u.id AND status <> 'canceled')"
         " LEFT JOIN plan_versions v ON v.id = s.plan_version_id LEFT JOIN plans p ON p.id = v.plan_id"
-        " WHERE (? = '' OR u.username LIKE ? OR COALESCE(u.email, '') LIKE ?) AND (? = '' OR COALESCE(s.status, 'none') = ?)";
-    auto bind_filters = [&](sqlite3_stmt* st) {
+        " WHERE (? = '' OR u.username " + store::sql::like() + " ? OR COALESCE(u.email, '') " + store::sql::like() + " ?) AND (? = '' OR COALESCE(s.status, 'none') = ?)";
+    auto bind_filters = [&](store::Stmt& st) {
         stripe::bind_text(st, 1, q); stripe::bind_text(st, 2, like); stripe::bind_text(st, 3, like);
         stripe::bind_text(st, 4, status); stripe::bind_text(st, 5, status);
     };
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, (std::string("SELECT COUNT(*)") + from).c_str(), -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, (std::string("SELECT COUNT(*)") + from).c_str());
     bind_filters(st);
-    long long total = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
-    sqlite3_finalize(st);
+    long long total = st.row() ? st.i64(0) : 0;
+    st.finalize();
     const int per_page = 25;
     std::string sql = std::string("SELECT u.id, u.username, COALESCE(u.email, ''), COALESCE(p.code, ''), COALESCE(s.status, 'none'),"
         " COALESCE(s.period_end, ''), COALESCE(s.provider, ''), COALESCE(s.cancel_at_period_end, 0), COALESCE(s.grace_until, ''),"
         " COALESCE((SELECT status FROM invoices WHERE account_id = u.id ORDER BY id DESC LIMIT 1), '')") + from +
         " ORDER BY u.id LIMIT 25 OFFSET ?";
-    sqlite3_prepare_v2(queue.db, sql.c_str(), -1, &st, nullptr);
+    st.prepare(queue.db, sql.c_str());
     bind_filters(st);
-    sqlite3_bind_int(st, 6, (page - 1) * per_page);
+    st.bind(6, (page - 1) * per_page);
     json rows = json::array();
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    while (st.row()) {
         std::string end = stripe::text(st, 5);
-        rows.push_back({{"account", sqlite3_column_int64(st, 0)}, {"username", stripe::text(st, 1)}, {"email", stripe::text(st, 2)},
+        rows.push_back({{"account", st.i64(0)}, {"username", stripe::text(st, 1)}, {"email", stripe::text(st, 2)},
                         {"plan", stripe::text(st, 3)}, {"status", stripe::text(st, 4)},
                         {"period_end", end.rfind("9999", 0) == 0 ? json("") : json(end)}, {"provider", stripe::text(st, 6)},
-                        {"cancel_at_period_end", sqlite3_column_int(st, 7) != 0}, {"grace_until", stripe::text(st, 8)},
+                        {"cancel_at_period_end", st.i32(7) != 0}, {"grace_until", stripe::text(st, 8)},
                         {"last_invoice", stripe::text(st, 9)}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, json{{"subscriptions", rows}, {"total", total}, {"page", page}, {"per_page", per_page}});
 }
 
@@ -4103,24 +4060,24 @@ void handle_admin_subscription_detail(Storage& db, int sock, const User& user, c
     try { account = std::stoll(raw_id); } catch (...) { api::error(sock, 404, "account not found"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "billing is not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT username, COALESCE(email, ''), COALESCE(created_at, '') FROM users WHERE id = ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, account);
-    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); api::error(sock, 404, "account not found"); return; }
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT username, COALESCE(email, ''), COALESCE(created_at, '') FROM users WHERE id = ?");
+    st.bind(1, account);
+    if (!st.row()) { st.finalize(); api::error(sock, 404, "account not found"); return; }
     json out = {{"account", account}, {"username", stripe::text(st, 0)}, {"email", stripe::text(st, 1)}, {"created_at", stripe::text(st, 2)}};
-    sqlite3_finalize(st);
+    st.finalize();
     out["subscription"] = subscription_json(queue.db, account);
     out["invoices"] = invoices_json(queue.db, account);
     std::string stripe_id;
     stripe::local_subscription(queue.db, account, &stripe_id);
     json events = json::array();
     if (!stripe_id.empty()) {
-        sqlite3_prepare_v2(queue.db, "SELECT event_type, received_at, applied_at FROM billing_events WHERE payload_json LIKE ?"
-                                     " ORDER BY id DESC LIMIT 20", -1, &st, nullptr);
+        st.prepare(queue.db, "SELECT event_type, received_at, applied_at FROM billing_events WHERE payload_json " + store::sql::like() + " ?"
+                                     " ORDER BY id DESC LIMIT 20");
         stripe::bind_text(st, 1, "%\"" + stripe_id + "\"%");
-        while (sqlite3_step(st) == SQLITE_ROW)
+        while (st.row())
             events.push_back({{"type", stripe::text(st, 0)}, {"received_at", stripe::text(st, 1)}, {"applied_at", stripe::text(st, 2)}});
-        sqlite3_finalize(st);
+        st.finalize();
     }
     out["events"] = events;
     api::ok_json(sock, out);
@@ -4136,7 +4093,7 @@ void handle_admin_subscription_action(Storage& db, int sock, const User& user, c
     if (!queue) { api::error(sock, 500, "billing is not available"); return; }
     std::string stripe_id;
     long long current = stripe::local_subscription(queue.db, account, &stripe_id);
-    if (db.template count<User>(sqlite_orm::where(sqlite_orm::c(&User::id) == static_cast<int>(account))) == 0) { api::error(sock, 404, "account not found"); return; }
+    if (db.template count<User>(orm::where(orm::c(&User::id) == static_cast<int>(account))) == 0) { api::error(sock, 404, "account not found"); return; }
     std::string error;
     if (action == "sync") {
         if (!stripe_available(sock)) return;
@@ -4155,10 +4112,10 @@ void handle_admin_subscription_action(Storage& db, int sock, const User& user, c
         remote["status"] = "canceled";
         stripe::sync_subscription(queue.db, account, remote);
     } else {
-        sqlite3_stmt* st = nullptr;
-        sqlite3_prepare_v2(queue.db, "UPDATE subscriptions SET status = 'canceled', updated_at = ? WHERE id = ?", -1, &st, nullptr);
-        stripe::bind_text(st, 1, api::now_string()); sqlite3_bind_int64(st, 2, current);
-        sqlite3_step(st); sqlite3_finalize(st);
+        store::Stmt st;
+        st.prepare(queue.db, "UPDATE subscriptions SET status = 'canceled', updated_at = ? WHERE id = ?");
+        stripe::bind_text(st, 1, api::now_string()); st.bind(2, current);
+        st.run(); st.finalize();
         stripe::assign_fallback(queue.db, account);
         write_entitlements_snapshot(queue.db, account);
         growth::queue_badge_refresh(queue.db, account);
@@ -4176,15 +4133,15 @@ void handle_referrals(Storage& db, int sock, const User& user) {
     if (!growth::referrals_enabled()) { api::ok_json(sock, json{{"enabled", false}}); return; }
     std::string code = growth::code_for(queue.db, user.id);
     json invitations = json::array();
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT u.username, r.status, r.created_at FROM referrals r JOIN users u ON u.id = r.referred_id"
-                                 " WHERE r.referrer_id = ? ORDER BY r.id DESC LIMIT 100", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, user.id);
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT u.username, r.status, r.created_at FROM referrals r JOIN users u ON u.id = r.referred_id"
+                                 " WHERE r.referrer_id = ? ORDER BY r.id DESC LIMIT 100");
+    st.bind(1, user.id);
+    while (st.row()) {
         std::string name = stripe::text(st, 0);
         invitations.push_back({{"name", name.substr(0, 2) + "***"}, {"status", stripe::text(st, 1)}, {"created_at", stripe::text(st, 2)}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, json{{"enabled", true}, {"code", code}, {"link", panel_url() + "?ref=" + code},
                             {"invitations", invitations}, {"balance_cents", growth::balance_cents(queue.db, user.id)},
                             {"reward_cents", growth::reward_cents()}, {"monthly_cap", growth::monthly_cap()},
@@ -4198,17 +4155,17 @@ void handle_admin_referrals(Storage& db, int sock, const User& user) {
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "referrals are not available"); return; }
     std::string status = api::query_param("status");
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT r.id, a.username, b.username, r.status, r.reason, r.created_at, r.rewarded_at FROM referrals r"
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT r.id, a.username, b.username, r.status, r.reason, r.created_at, r.rewarded_at FROM referrals r"
                                  " JOIN users a ON a.id = r.referrer_id JOIN users b ON b.id = r.referred_id"
-                                 " WHERE (? = '' OR r.status = ?) ORDER BY r.id DESC LIMIT 200", -1, &st, nullptr);
+                                 " WHERE (? = '' OR r.status = ?) ORDER BY r.id DESC LIMIT 200");
     stripe::bind_text(st, 1, status); stripe::bind_text(st, 2, status);
     json rows = json::array();
-    while (sqlite3_step(st) == SQLITE_ROW)
-        rows.push_back({{"id", sqlite3_column_int64(st, 0)}, {"referrer", stripe::text(st, 1)}, {"referred", stripe::text(st, 2)},
+    while (st.row())
+        rows.push_back({{"id", st.i64(0)}, {"referrer", stripe::text(st, 1)}, {"referred", stripe::text(st, 2)},
                         {"status", stripe::text(st, 3)}, {"reason", stripe::text(st, 4)}, {"created_at", stripe::text(st, 5)},
                         {"rewarded_at", stripe::text(st, 6)}});
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, json{{"referrals", rows}});
 }
 
@@ -4219,11 +4176,11 @@ void handle_admin_badge_refresh(Storage& db, int sock, const User& user) {
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "badge refresh is not available"); return; }
     if (!growth::badge_enabled()) { api::error(sock, 409, "BADGE_ENABLED is off"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT DISTINCT user_id FROM user_sites", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT DISTINCT user_id FROM user_sites");
     std::vector<long long> owners;
-    while (sqlite3_step(st) == SQLITE_ROW) owners.push_back(sqlite3_column_int64(st, 0));
-    sqlite3_finalize(st);
+    while (st.row()) owners.push_back(st.i64(0));
+    st.finalize();
     for (long long owner : owners) growth::queue_badge_refresh(queue.db, owner);
     abuse::append_audit(queue.db, user.id, "badge_refresh_all", "sites", std::to_string(owners.size()) + " owners");
     api::ok_json(sock, json{{"owners", owners.size()}});
@@ -4232,7 +4189,7 @@ void handle_admin_badge_refresh(Storage& db, int sock, const User& user) {
 // GET/POST /api/sites/{domain}/gallery — the owner's opt-in to the public gallery (off by default).
 template <class Storage>
 void handle_site_gallery(Storage& db, int sock, const User& user, const std::string& domain, const std::string& method, const json& payload) {
-    auto sites = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+    auto sites = db.template get_all<UserSite>(orm::where(orm::c(&UserSite::domain) == domain));
     if (sites.empty() || (sites.front().user_id != user.id && !user_is_admin(db, user))) { api::error(sock, 404, "site not found"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "gallery is not available"); return; }
@@ -4240,41 +4197,41 @@ void handle_site_gallery(Storage& db, int sock, const User& user, const std::str
         if (!settings_rate_ok(sock, user.id)) return;
         if (!payload.is_object() || !payload.contains("optin") || !payload["optin"].is_boolean()) { api::error(sock, 400, "optin must be true or false"); return; }
         bool optin = payload["optin"].get<bool>();
-        sqlite3_stmt* st = nullptr;
-        sqlite3_prepare_v2(queue.db, "INSERT INTO site_gallery (site_domain, user_id, optin, updated_at) VALUES (?, ?, ?, ?)"
-                                     " ON CONFLICT (site_domain) DO UPDATE SET optin = excluded.optin, updated_at = excluded.updated_at", -1, &st, nullptr);
-        stripe::bind_text(st, 1, domain); sqlite3_bind_int64(st, 2, sites.front().user_id); sqlite3_bind_int(st, 3, optin ? 1 : 0);
+        store::Stmt st;
+        st.prepare(queue.db, "INSERT INTO site_gallery (site_domain, user_id, optin, updated_at) VALUES (?, ?, ?, ?)"
+                                     " ON CONFLICT (site_domain) DO UPDATE SET optin = excluded.optin, updated_at = excluded.updated_at");
+        stripe::bind_text(st, 1, domain); st.bind(2, sites.front().user_id); st.bind(3, optin ? 1 : 0);
         stripe::bind_text(st, 4, api::now_string());
-        sqlite3_step(st); sqlite3_finalize(st);
+        st.run(); st.finalize();
         abuse::append_audit(queue.db, user.id, optin ? "gallery_optin" : "gallery_optout", domain, "");
         growth::rebuild_marketing(queue.db);
         api::ok_json(sock, json{{"domain", domain}, {"optin", optin}});
         return;
     }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT optin FROM site_gallery WHERE site_domain = ?", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT optin FROM site_gallery WHERE site_domain = ?");
     stripe::bind_text(st, 1, domain);
-    bool optin = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 1;
-    sqlite3_finalize(st);
+    bool optin = st.row() && st.i32(0) == 1;
+    st.finalize();
     api::ok_json(sock, json{{"domain", domain}, {"optin", optin}});
 }
 
 // ---- Affiliates (openspec: add-affiliate-program) ----
-inline json affiliate_statement(sqlite3* db, long long affiliate) {
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "SELECT c.month, SUM(c.amount_cents), p.id, COALESCE(p.amount_cents, -1), COALESCE(p.paid_at, ''), COALESCE(p.reference, '')"
+inline json affiliate_statement(store::Handle db, long long affiliate) {
+    store::Stmt st;
+    st.prepare(db, "SELECT c.month, SUM(c.amount_cents), MAX(p.id), COALESCE(MAX(p.amount_cents), -1), COALESCE(MAX(p.paid_at), ''), COALESCE(MAX(p.reference), '')"
                            " FROM commissions c LEFT JOIN affiliate_payouts p ON p.affiliate_id = c.affiliate_id AND p.month = c.month"
-                           " WHERE c.affiliate_id = ? GROUP BY c.month ORDER BY c.month DESC LIMIT 36", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, affiliate);
+                           " WHERE c.affiliate_id = ? GROUP BY c.month ORDER BY c.month DESC LIMIT 36");
+    st.bind(1, affiliate);
     json months = json::array();
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        bool closed = sqlite3_column_type(st, 2) != SQLITE_NULL;
+    while (st.row()) {
+        bool closed = !st.is_null(2);
         std::string paid_at = stripe::text(st, 4);
-        months.push_back({{"month", stripe::text(st, 0)}, {"amount_cents", sqlite3_column_int64(st, 1)},
+        months.push_back({{"month", stripe::text(st, 0)}, {"amount_cents", st.i64(1)},
                           {"state", !closed ? "open" : (paid_at.empty() ? "closed" : "paid")},
                           {"paid_at", paid_at}, {"reference", stripe::text(st, 5)}});
     }
-    sqlite3_finalize(st);
+    st.finalize();
     return months;
 }
 
@@ -4284,21 +4241,21 @@ void handle_affiliate(Storage& db, int sock, const User& user) {
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "affiliates are not available"); return; }
     if (!growth::affiliates_enabled()) { api::ok_json(sock, json{{"enabled", false}}); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT status, code FROM affiliates WHERE user_id = ?", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, user.id);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT status, code FROM affiliates WHERE user_id = ?");
+    st.bind(1, user.id);
     json out = {{"enabled", true}, {"status", "none"}, {"percent", growth::affiliate_percent()}, {"months", growth::affiliate_months()}};
-    if (sqlite3_step(st) == SQLITE_ROW) {
+    if (st.row()) {
         out["status"] = stripe::text(st, 0);
         if (stripe::text(st, 0) == "approved") { out["code"] = stripe::text(st, 1); out["link"] = panel_url() + "?aff=" + stripe::text(st, 1); }
     }
-    sqlite3_finalize(st);
+    st.finalize();
     if (out["status"] == "approved") {
-        sqlite3_prepare_v2(queue.db, "SELECT COUNT(*), (SELECT COUNT(DISTINCT referred_id) FROM commissions WHERE affiliate_id = ? AND kind = 'commission')"
-                                     " FROM affiliate_attributions WHERE affiliate_id = ?", -1, &st, nullptr);
-        sqlite3_bind_int64(st, 1, user.id); sqlite3_bind_int64(st, 2, user.id);
-        if (sqlite3_step(st) == SQLITE_ROW) { out["referrals"] = sqlite3_column_int64(st, 0); out["conversions"] = sqlite3_column_int64(st, 1); }
-        sqlite3_finalize(st);
+        st.prepare(queue.db, "SELECT COUNT(*), (SELECT COUNT(DISTINCT referred_id) FROM commissions WHERE affiliate_id = ? AND kind = 'commission')"
+                                     " FROM affiliate_attributions WHERE affiliate_id = ?");
+        st.bind(1, user.id); st.bind(2, user.id);
+        if (st.row()) { out["referrals"] = st.i64(0); out["conversions"] = st.i64(1); }
+        st.finalize();
         out["statement"] = affiliate_statement(queue.db, user.id);
     }
     api::ok_json(sock, out);
@@ -4310,10 +4267,10 @@ void handle_affiliate_apply(Storage& db, int sock, const User& user) {
     if (!growth::affiliates_enabled()) { api::error(sock, 404, "affiliate program is not active"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "affiliates are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "INSERT OR IGNORE INTO affiliates (user_id, status, applied_at) VALUES (?, 'pending', ?)", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, user.id); stripe::bind_text(st, 2, api::now_string());
-    sqlite3_step(st); sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, store::sql::insert_ignore("affiliates (user_id, status, applied_at) VALUES (?, 'pending', ?)"));
+    st.bind(1, user.id); stripe::bind_text(st, 2, api::now_string());
+    st.run(); st.finalize();
     handle_affiliate(db, sock, user);
 }
 
@@ -4323,25 +4280,24 @@ void handle_admin_affiliates(Storage& db, int sock, const User& user) {
     if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "affiliates are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db,
-        "SELECT f.user_id, u.username, COALESCE(u.email, ''), f.status, f.code, f.applied_at,"
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT f.user_id, u.username, COALESCE(u.email, ''), f.status, f.code, f.applied_at,"
         " (SELECT COUNT(*) FROM affiliate_attributions WHERE affiliate_id = f.user_id),"
         " COALESCE((SELECT SUM(amount_cents) FROM commissions WHERE affiliate_id = f.user_id), 0)"
-        " FROM affiliates f JOIN users u ON u.id = f.user_id ORDER BY (f.status = 'pending') DESC, f.user_id DESC LIMIT 200", -1, &st, nullptr);
+        " FROM affiliates f JOIN users u ON u.id = f.user_id ORDER BY (f.status = 'pending') DESC, f.user_id DESC LIMIT 200");
     json rows = json::array();
-    while (sqlite3_step(st) == SQLITE_ROW)
-        rows.push_back({{"user", sqlite3_column_int64(st, 0)}, {"username", stripe::text(st, 1)}, {"email", stripe::text(st, 2)},
+    while (st.row())
+        rows.push_back({{"user", st.i64(0)}, {"username", stripe::text(st, 1)}, {"email", stripe::text(st, 2)},
                         {"status", stripe::text(st, 3)}, {"code", stripe::text(st, 4)}, {"applied_at", stripe::text(st, 5)},
-                        {"referrals", sqlite3_column_int64(st, 6)}, {"balance_cents", sqlite3_column_int64(st, 7)}});
-    sqlite3_finalize(st);
+                        {"referrals", st.i64(6)}, {"balance_cents", st.i64(7)}});
+    st.finalize();
     json payouts = json::array();
-    sqlite3_prepare_v2(queue.db, "SELECT p.id, u.username, p.month, p.amount_cents, p.paid_at, p.reference FROM affiliate_payouts p"
-                                 " JOIN users u ON u.id = p.affiliate_id ORDER BY p.id DESC LIMIT 100", -1, &st, nullptr);
-    while (sqlite3_step(st) == SQLITE_ROW)
-        payouts.push_back({{"id", sqlite3_column_int64(st, 0)}, {"username", stripe::text(st, 1)}, {"month", stripe::text(st, 2)},
-                           {"amount_cents", sqlite3_column_int64(st, 3)}, {"paid_at", stripe::text(st, 4)}, {"reference", stripe::text(st, 5)}});
-    sqlite3_finalize(st);
+    st.prepare(queue.db, "SELECT p.id, u.username, p.month, p.amount_cents, p.paid_at, p.reference FROM affiliate_payouts p"
+                                 " JOIN users u ON u.id = p.affiliate_id ORDER BY p.id DESC LIMIT 100");
+    while (st.row())
+        payouts.push_back({{"id", st.i64(0)}, {"username", stripe::text(st, 1)}, {"month", stripe::text(st, 2)},
+                           {"amount_cents", st.i64(3)}, {"paid_at", stripe::text(st, 4)}, {"reference", stripe::text(st, 5)}});
+    st.finalize();
     api::ok_json(sock, json{{"affiliates", rows}, {"payouts", payouts}, {"percent", growth::affiliate_percent()}, {"months", growth::affiliate_months()}});
 }
 
@@ -4351,20 +4307,20 @@ void handle_admin_affiliate_action(Storage& db, int sock, const User& user, cons
     if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "affiliates are not available"); return; }
-    sqlite3_stmt* st = nullptr;
+    store::Stmt st;
     std::string now = api::now_string();
     if (rest == "close") {
         std::string month = payload.is_object() ? payload.value("month", "") : "";
         if (month.size() != 7 || month[4] != '-' || month.substr(0, 4).find_first_not_of("0123456789") != std::string::npos ||
             month.substr(5).find_first_not_of("0123456789") != std::string::npos) { api::error(sock, 400, "month must be YYYY-MM"); return; }
         if (month >= now.substr(0, 7)) { api::error(sock, 409, "only a finished month can be closed"); return; }
-        sqlite3_prepare_v2(queue.db, "INSERT OR IGNORE INTO affiliate_payouts (affiliate_id, month, amount_cents, closed_at)"
+        st.prepare(queue.db, store::sql::insert_ignore("affiliate_payouts (affiliate_id, month, amount_cents, closed_at)"
                                      " SELECT affiliate_id, month, SUM(amount_cents), ? FROM commissions WHERE month = ?"
-                                     " GROUP BY affiliate_id HAVING SUM(amount_cents) > 0", -1, &st, nullptr);
+                                     " GROUP BY affiliate_id, month HAVING SUM(amount_cents) > 0"));
         stripe::bind_text(st, 1, now); stripe::bind_text(st, 2, month);
-        sqlite3_step(st);
-        int closed = sqlite3_changes(queue.db);
-        sqlite3_finalize(st);
+        st.run();
+        int closed = store::changes(queue.db);
+        st.finalize();
         abuse::append_audit(queue.db, user.id, "affiliate_close_month", month, std::to_string(closed) + " payouts");
         api::ok_json(sock, json{{"month", month}, {"closed", closed}});
         return;
@@ -4374,11 +4330,11 @@ void handle_admin_affiliate_action(Storage& db, int sock, const User& user, cons
         try { id = std::stoll(rest.substr(8, rest.size() - 8 - 5)); } catch (...) { api::error(sock, 404, "payout not found"); return; }
         std::string reference = payload.is_object() ? payload.value("reference", "") : "";
         if (reference.empty() || reference.size() > 120) { api::error(sock, 400, "a payment reference is required"); return; }
-        sqlite3_prepare_v2(queue.db, "UPDATE affiliate_payouts SET paid_at = ?, reference = ? WHERE id = ? AND paid_at = ''", -1, &st, nullptr);
-        stripe::bind_text(st, 1, now); stripe::bind_text(st, 2, reference); sqlite3_bind_int64(st, 3, id);
-        sqlite3_step(st);
-        bool changed = sqlite3_changes(queue.db) == 1;
-        sqlite3_finalize(st);
+        st.prepare(queue.db, "UPDATE affiliate_payouts SET paid_at = ?, reference = ? WHERE id = ? AND paid_at = ''");
+        stripe::bind_text(st, 1, now); stripe::bind_text(st, 2, reference); st.bind(3, id);
+        st.run();
+        bool changed = store::changes(queue.db) == 1;
+        st.finalize();
         if (!changed) { api::error(sock, 409, "payout not found or already paid"); return; }
         abuse::append_audit(queue.db, user.id, "affiliate_payout_paid", "payout-" + std::to_string(id), reference);
         api::ok_json(sock, json{{"id", id}, {"paid", true}});
@@ -4391,14 +4347,14 @@ void handle_admin_affiliate_action(Storage& db, int sock, const User& user, cons
     try { target = std::stoll(rest.substr(0, slash)); } catch (...) { api::error(sock, 404, "affiliate not found"); return; }
     if (action != "approve" && action != "reject") { api::error(sock, 404, "not found"); return; }
     std::string code = action == "approve" ? growth::random_code(8) : "";
-    sqlite3_prepare_v2(queue.db, "UPDATE affiliates SET status = ?, code = CASE WHEN ? = 'approved' AND code = '' THEN ? WHEN ? = 'rejected' THEN '' ELSE code END,"
-                                 " decided_at = ?, decided_by = ? WHERE user_id = ?", -1, &st, nullptr);
+    st.prepare(queue.db, "UPDATE affiliates SET status = ?, code = CASE WHEN ? = 'approved' AND code = '' THEN ? WHEN ? = 'rejected' THEN '' ELSE code END,"
+                                 " decided_at = ?, decided_by = ? WHERE user_id = ?");
     std::string status = action == "approve" ? "approved" : "rejected";
     stripe::bind_text(st, 1, status); stripe::bind_text(st, 2, status); stripe::bind_text(st, 3, code); stripe::bind_text(st, 4, status);
-    stripe::bind_text(st, 5, now); sqlite3_bind_int64(st, 6, user.id); sqlite3_bind_int64(st, 7, target);
-    sqlite3_step(st);
-    bool changed = sqlite3_changes(queue.db) == 1;
-    sqlite3_finalize(st);
+    stripe::bind_text(st, 5, now); st.bind(6, user.id); st.bind(7, target);
+    st.run();
+    bool changed = store::changes(queue.db) == 1;
+    st.finalize();
     if (!changed) { api::error(sock, 404, "affiliate not found"); return; }
     abuse::append_audit(queue.db, user.id, "affiliate_" + action, "account-" + std::to_string(target), "");
     api::ok_json(sock, json{{"user", target}, {"status", status}});
@@ -4435,11 +4391,11 @@ inline void handle_report_unsubscribe(int sock, const std::string& rest, const s
             unsubscribe_page(sock, "200 OK", "Cancelar o relatório mensal?", "Você deixará de receber o relatório mensal deste site.", base, "Cancelar relatório");
         return;
     }
-    sqlite3_stmt* st = nullptr;
-    if (resume) sqlite3_prepare_v2(queue.db, "DELETE FROM site_report_optout WHERE site_domain = ?", -1, &st, nullptr);
-    else sqlite3_prepare_v2(queue.db, "INSERT OR IGNORE INTO site_report_optout (site_domain, optout_at) VALUES (?, datetime('now'))", -1, &st, nullptr);
+    store::Stmt st;
+    if (resume) st.prepare(queue.db, "DELETE FROM site_report_optout WHERE site_domain = ?");
+    else st.prepare(queue.db, store::sql::insert_ignore("site_report_optout (site_domain, optout_at) VALUES (?, " + store::sql::now() + ")"));
     stripe::bind_text(st, 1, site);
-    sqlite3_step(st); sqlite3_finalize(st);
+    st.run(); st.finalize();
     if (resume) unsubscribe_page(sock, "200 OK", "Relatório reativado", "Você voltará a receber o relatório mensal deste site.", "", "");
     else unsubscribe_page(sock, "200 OK", "Relatório cancelado", "Pronto: você não receberá mais o relatório mensal deste site.", base + "/resume", "Voltar a receber");
 }
@@ -4447,18 +4403,18 @@ inline void handle_report_unsubscribe(int sock, const std::string& rest, const s
 // GET/POST /api/sites/{domain}/report — the owner's switch for the monthly report ({"enabled": bool}).
 template <class Storage>
 void handle_site_report(Storage& db, int sock, const User& user, const std::string& domain, const std::string& method, const json& payload) {
-    auto sites = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+    auto sites = db.template get_all<UserSite>(orm::where(orm::c(&UserSite::domain) == domain));
     if (sites.empty() || (sites.front().user_id != user.id && !user_is_admin(db, user))) { api::error(sock, 404, "site not found"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "reports are not available"); return; }
     if (method == "POST") {
         if (!settings_rate_ok(sock, user.id)) return;
         if (!payload.is_object() || !payload.contains("enabled") || !payload["enabled"].is_boolean()) { api::error(sock, 400, "enabled must be true or false"); return; }
-        sqlite3_stmt* st = nullptr;
-        if (payload["enabled"].get<bool>()) sqlite3_prepare_v2(queue.db, "DELETE FROM site_report_optout WHERE site_domain = ?", -1, &st, nullptr);
-        else sqlite3_prepare_v2(queue.db, "INSERT OR IGNORE INTO site_report_optout (site_domain, optout_at) VALUES (?, datetime('now'))", -1, &st, nullptr);
+        store::Stmt st;
+        if (payload["enabled"].get<bool>()) st.prepare(queue.db, "DELETE FROM site_report_optout WHERE site_domain = ?");
+        else st.prepare(queue.db, store::sql::insert_ignore("site_report_optout (site_domain, optout_at) VALUES (?, " + store::sql::now() + ")"));
         stripe::bind_text(st, 1, domain);
-        sqlite3_step(st); sqlite3_finalize(st);
+        st.run(); st.finalize();
     }
     api::ok_json(sock, json{{"domain", domain}, {"enabled", !reports::owner_opted_out(queue.db, domain)}});
 }
@@ -4479,7 +4435,7 @@ void handle_admin_reports_run(Storage& db, int sock, const User& user) {
 // GET/POST /api/sites/{domain}/share — {"whatsapp": bool}. Off by default; the engine stores and renders it.
 template <class Storage>
 void handle_site_share(Storage& db, int sock, const User& user, const std::string& domain, const std::string& method, const json& payload) {
-    auto sites = db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain));
+    auto sites = db.template get_all<UserSite>(orm::where(orm::c(&UserSite::domain) == domain));
     if (sites.empty() || (sites.front().user_id != user.id && !user_is_admin(db, user))) { api::error(sock, 404, "site not found"); return; }
     std::string engine = api::engine_dir(), dir = engine + "/output/" + domain;
     if (engine.empty() || !api::valid_domain(domain) || !std::filesystem::is_directory(dir)) { api::error(sock, 404, "site not found"); return; }
@@ -4572,26 +4528,26 @@ void handle_site_settings(Storage& db, int sock, const User& user, const std::st
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "settings are not available"); return; }
     json summary;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT json FROM site_settings_cache WHERE site_domain = ? AND data_mtime = ?", -1, &st, nullptr);
-    stripe::bind_text(st, 1, domain); sqlite3_bind_int64(st, 2, mtime);
-    if (sqlite3_step(st) == SQLITE_ROW) summary = json::parse(stripe::text(st, 0), nullptr, false);
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT json FROM site_settings_cache WHERE site_domain = ? AND data_mtime = ?");
+    stripe::bind_text(st, 1, domain); st.bind(2, mtime);
+    if (st.row()) summary = json::parse(stripe::text(st, 0), nullptr, false);
+    st.finalize();
     if (!summary.is_object()) {
         int rc = -1;
         std::string out = api::run_process({"python3", engine + "/site_render.py", "settings-all", "--site-dir", dir}, 60, rc);
         summary = json::parse(out, nullptr, false);
         if (rc != 0 || !summary.is_object()) { api::error(sock, 500, "could not read the site settings"); return; }
         std::string dumped = summary.dump();
-        sqlite3_prepare_v2(queue.db, "INSERT OR REPLACE INTO site_settings_cache (site_domain, data_mtime, json, updated_at) VALUES (?, ?, ?, ?)", -1, &st, nullptr);
-        stripe::bind_text(st, 1, domain); sqlite3_bind_int64(st, 2, mtime); stripe::bind_text(st, 3, dumped); stripe::bind_text(st, 4, api::now_string());
-        sqlite3_step(st); sqlite3_finalize(st);
+        st.prepare(queue.db, store::sql::upsert("site_settings_cache (site_domain, data_mtime, json, updated_at) VALUES (?, ?, ?, ?)", "site_domain", "data_mtime, json, updated_at"));
+        stripe::bind_text(st, 1, domain); st.bind(2, mtime); stripe::bind_text(st, 3, dumped); stripe::bind_text(st, 4, api::now_string());
+        st.run(); st.finalize();
     }
     json t = summary.value("tracking", json::object());
-    sqlite3_prepare_v2(queue.db, "SELECT optin FROM site_gallery WHERE site_domain = ?", -1, &st, nullptr);
+    st.prepare(queue.db, "SELECT optin FROM site_gallery WHERE site_domain = ?");
     stripe::bind_text(st, 1, domain);
-    bool gallery = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 1;
-    sqlite3_finalize(st);
+    bool gallery = st.row() && st.i32(0) == 1;
+    st.finalize();
     api::ok_json(sock, json{{"domain", domain},
                             {"tracking", json{{"gtm", t.value("gtm", "")}, {"pixel", t.value("pixel", "")}}},
                             {"tracking_enabled", tracking_enabled()},
@@ -4633,18 +4589,18 @@ inline void handle_csp_report(int sock, const json& payload, const std::string& 
     }
     jobs::Db queue;
     if (!queue) { api::send_raw(sock, "204 No Content", "", "text/plain"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT (SELECT COUNT(*) FROM csp_reports), EXISTS (SELECT 1 FROM csp_reports WHERE directive = ? AND origin = ?)", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT (SELECT COUNT(*) FROM csp_reports), EXISTS (SELECT 1 FROM csp_reports WHERE directive = ? AND origin = ?)");
     stripe::bind_text(st, 1, directive); stripe::bind_text(st, 2, origin);
     int rows = 0, exists = 0;
-    if (sqlite3_step(st) == SQLITE_ROW) { rows = sqlite3_column_int(st, 0); exists = sqlite3_column_int(st, 1); }
-    sqlite3_finalize(st);
+    if (st.row()) { rows = st.i32(0); exists = st.i32(1); }
+    st.finalize();
     if (exists || rows < 500) {
         std::string now = api::now_string();
-        sqlite3_prepare_v2(queue.db, "INSERT INTO csp_reports (directive, origin, count, first_seen, last_seen) VALUES (?, ?, 1, ?, ?)"
-                                     " ON CONFLICT (directive, origin) DO UPDATE SET count = count + 1, last_seen = excluded.last_seen", -1, &st, nullptr);
+        st.prepare(queue.db, "INSERT INTO csp_reports (directive, origin, count, first_seen, last_seen) VALUES (?, ?, 1, ?, ?)"
+                                     " ON CONFLICT (directive, origin) DO UPDATE SET count = csp_reports.count + 1, last_seen = excluded.last_seen");
         stripe::bind_text(st, 1, directive); stripe::bind_text(st, 2, origin); stripe::bind_text(st, 3, now); stripe::bind_text(st, 4, now);
-        sqlite3_step(st); sqlite3_finalize(st);
+        st.run(); st.finalize();
     }
     api::flow_add(api::kCspReports);
     api::send_raw(sock, "204 No Content", "", "text/plain");
@@ -4656,13 +4612,13 @@ void handle_admin_csp_reports(Storage& db, int sock, const User& user) {
     if (!user_is_admin(db, user)) { api::error(sock, 403, "administrator access required"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "reports are not available"); return; }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(queue.db, "SELECT directive, origin, count, first_seen, last_seen FROM csp_reports ORDER BY count DESC LIMIT 100", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(queue.db, "SELECT directive, origin, count, first_seen, last_seen FROM csp_reports ORDER BY count DESC LIMIT 100");
     json rows = json::array();
-    while (sqlite3_step(st) == SQLITE_ROW)
-        rows.push_back({{"directive", stripe::text(st, 0)}, {"origin", stripe::text(st, 1)}, {"count", sqlite3_column_int64(st, 2)},
+    while (st.row())
+        rows.push_back({{"directive", stripe::text(st, 0)}, {"origin", stripe::text(st, 1)}, {"count", st.i64(2)},
                         {"first_seen", stripe::text(st, 3)}, {"last_seen", stripe::text(st, 4)}});
-    sqlite3_finalize(st);
+    st.finalize();
     api::ok_json(sock, json{{"reports", rows}});
 }
 
@@ -4811,7 +4767,7 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     }
     if (path == "/api/sites" && method == "GET") {
         auto sites = db.template get_all<UserSite>(
-            sqlite_orm::where(sqlite_orm::c(&UserSite::user_id) == user.id));
+            orm::where(orm::c(&UserSite::user_id) == user.id));
         json arr = json::array();
         for (auto& s : sites) arr.push_back(site_json(s));
         api::ok_json(sock, arr);
@@ -5219,9 +5175,9 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
 template <class Storage>
 void run_retention(Storage& db) {
     db.template remove_all<PasswordReset>(
-        sqlite_orm::where(sqlite_orm::c(&PasswordReset::expires_at) < api::now_epoch()));
+        orm::where(orm::c(&PasswordReset::expires_at) < api::now_epoch()));
     db.template remove_all<Session>(
-        sqlite_orm::where(sqlite_orm::c(&Session::expires_at) <= api::now_epoch()));
+        orm::where(orm::c(&Session::expires_at) <= api::now_epoch()));
 }
 
 } // namespace routes

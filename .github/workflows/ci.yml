@@ -25,7 +25,7 @@ jobs:
       - name: Install system toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ cmake libssl-dev sqlite3 gcovr libbrotli-dev zlib1g-dev
+          sudo apt-get install -y g++ cmake libssl-dev sqlite3 gcovr libbrotli-dev zlib1g-dev libpq-dev
 
       - uses: actions/setup-python@v5
         with:
@@ -71,6 +71,98 @@ jobs:
       - name: LLM golden-set eval (deterministic + contract)
         run: python3 ai-landing-engine/tests/run_eval.py --mode deterministic --mode contract
 
+  # The platform database on Postgres (openspec: migrate-sqlite-to-postgres, 10.1): the SAME suite, with the edge on a
+  # real Postgres, plus the migration, fidelity, volume, interruption, snapshot, backup-free and CRM-import tests, and the
+  # check that the server log has no unexpected ERROR. Both this job and build-and-test must pass.
+  # The log gate is checked here against a deliberate error, so it cannot pass by reading nothing.
+  postgres:
+    runs-on: ubuntu-latest
+    env:
+      PGHOST: localhost
+      PG_PSQL: psql postgresql://postgres:test@localhost:5432/superserver_test
+      PG_TEST_PSQL: psql postgresql://postgres:test@localhost:5432/superserver_test
+      PG_SUITE_DSN: postgresql://postgres:test@localhost:5432/superserver_test
+      PGPASSWORD: test
+    steps:
+      - uses: actions/checkout@v4
+
+      # Started by hand, not as a `services:` container, so that its log can be read: the suite fails when the server log
+      # shows an ERROR the tests did not provoke (a passing test can hide a SQL error the code swallows).
+      - name: Start Postgres
+        run: |
+          docker run -d --name pg -e POSTGRES_PASSWORD=test -e POSTGRES_DB=superserver_test -p 127.0.0.1:5432:5432 postgres:17
+          for i in $(seq 1 60); do docker exec pg pg_isready -U postgres -d superserver_test && break; sleep 1; done
+
+      - name: Install system toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libssl-dev sqlite3 libbrotli-dev zlib1g-dev libpq-dev postgresql-client
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install engine dependencies
+        run: pip install -r ai-landing-engine/requirements.txt
+
+      - name: Build edge-host (Release)
+        working-directory: edge-host
+        run: |
+          cmake -DCMAKE_BUILD_TYPE=Release .
+          make -j"$(nproc)"
+
+      - name: C++ tests, including the Postgres backend of the data layer
+        working-directory: edge-host
+        run: PG_DSN="$PG_SUITE_DSN" ctest --output-on-failure
+
+      - name: A full schema to test the migration tools against
+        run: |
+          mkdir -p /tmp/fullschema && cd /tmp/fullschema
+          ln -s "$GITHUB_WORKSPACE/edge-host/migrations" migrations && ln -s "$GITHUB_WORKSPACE/edge-host/seeds" seeds
+          env -u METADATA_BACKEND "$GITHUB_WORKSPACE/edge-host/edge_host" --init-schema
+          echo "EDGE_FULL_DB=/tmp/fullschema/hosting_admin.sqlite" >> "$GITHUB_ENV"
+
+      - name: Migration, fidelity, volume, interruption, snapshot and CRM-import tests
+        run: python3 -m unittest tests.test_pg_migrate tests.test_pg_data tests.test_store_sql_pg tests.test_store_boundary -v
+
+      - name: The log gate really reads the server log (a deliberate error must be caught)
+        run: |
+          docker exec pg psql -U postgres -d superserver_test -c "select * from a_table_that_does_not_exist" || true
+          if PG_LOG_CMD="docker logs --since $(date +%s -d '-2 minutes') pg" tests/pg_log_gate.sh; then
+            echo "the log gate passed on a log that contains an unexpected error: it is not reading the log"; exit 1
+          fi
+
+      # PG_LOG_CMD makes the run fail on any unexpected ERROR in the server log. @SINCE@ is the start of the run (epoch).
+      - name: The whole platform suite with the edge on Postgres (isolated schema per test process)
+        env:
+          PG_LOG_CMD: docker logs --since @SINCE@ pg
+        run: tests/run_suite_postgres.sh discover -s tests -p "test_[!p]*.py"
+
+      - name: The remaining platform tests on Postgres
+        env:
+          PG_LOG_CMD: docker logs --since @SINCE@ pg
+        run: tests/run_suite_postgres.sh discover -s tests -p "test_p[!g]*.py"
+
+      - name: Postgres failure and backup tests (they stop and restart the server)
+        env:
+          PG_TEST_CONTAINER: pg
+          PG_SUITE_HOST_DSN_BASE: postgresql://postgres:test@localhost:5432/
+        run: python3 -m unittest tests.test_pg_failure tests.test_pg_backup tests.test_read_only -v
+
+      - name: Deploy tests with the Postgres step
+        env:
+          PG_TEST_CONTAINER: pg
+        run: python3 -m unittest discover -s tests/deploy -v
+
+  # Clean-deploy rehearsal (openspec: migrate-sqlite-to-postgres, 8.3): image build, empty volumes, postgres -> schema-init ->
+  # edge, the main journeys, a full restart, a database outage, an idempotent schema step and a second node.
+  deploy-rehearsal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rehearse a clean deploy
+        run: bash ops/rehearse-deploy.sh
+
   # Browser checks for the admin panel (create-site flow and content editor), run in a
   # real headless Chrome against a freshly built edge host. See tests/browser/run.sh.
   # The production host runs the system Python (3.14 today) while the image and the jobs above use
@@ -110,7 +202,7 @@ jobs:
       - name: Install system toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ cmake libssl-dev sqlite3
+          sudo apt-get install -y g++ cmake libssl-dev sqlite3 libpq-dev
 
       - uses: actions/setup-python@v5
         with:

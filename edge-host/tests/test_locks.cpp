@@ -1,6 +1,5 @@
 // Shared leases with fencing and the shared rate bucket (openspec: plan-scale-out, 4.1, 4.3 and 4.5).
 // Two connections to one database file stand for two nodes.
-#include <sqlite3.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -17,15 +16,10 @@ int failures = 0;
         if (!(cond)) { std::fprintf(stderr, "%s:%d: expected true: %s\n", __FILE__, __LINE__, #cond); ++failures; } \
     } while (0)
 
-sqlite3* open(const std::string& path) {
-    sqlite3* db = nullptr;
-    sqlite3_open(path.c_str(), &db);
-    sqlite3_busy_timeout(db, 3000);
-    return db;
-}
-void exec_sql(sqlite3* db, const char* sql) {
-    char* err = nullptr;
-    if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK) { std::fprintf(stderr, "sql failed: %s\n", err ? err : "?"); std::exit(2); }
+store::Handle open(const std::string& path) { return store::Db::open_file(path.c_str(), true, 3000); }
+void exec_sql(store::Handle db, const char* sql) {
+    std::string err;
+    if (!store::exec(db, sql, err)) { std::fprintf(stderr, "sql failed: %s\n", err.c_str()); std::exit(2); }
 }
 }  // namespace
 
@@ -35,10 +29,10 @@ int main() {
     fs::remove_all(dir);
     fs::create_directories(dir);
     std::string file = (dir / "db.sqlite").string();
-    sqlite3* a = open(file);
+    store::Handle a = open(file);
     exec_sql(a, "CREATE TABLE locks (resource TEXT PRIMARY KEY, owner TEXT NOT NULL, fencing_token INTEGER NOT NULL, expires_at INTEGER NOT NULL);"
                 "CREATE TABLE rate_buckets (bucket TEXT PRIMARY KEY, tokens REAL NOT NULL, updated_ms INTEGER NOT NULL);");
-    sqlite3* b = open(file);
+    store::Handle b = open(file);
 
     // Only one node holds a site lock.
     locks::Lease first = locks::acquire(a, "site:x", "node-a", 30);
@@ -70,15 +64,15 @@ int main() {
     // The shared bucket: the limit holds across the two connections.
     int allowed = 0;
     for (int i = 0; i < 6; ++i) {
-        sqlite3* db = (i % 2) ? a : b;
+        store::Handle db = (i % 2) ? a : b;
         if (locks::rate_allow(db, "login:1.2.3.4", 4, 60) == 1) ++allowed;
     }
     EXPECT_TRUE(allowed == 4);
     EXPECT_TRUE(locks::rate_allow(a, "login:other", 4, 60) == 1);  // buckets are per key
     EXPECT_TRUE(locks::rate_allow(a, "x", 0, 60) == 1);            // a limit of zero means no limit
 
-    sqlite3_close(a);
-    sqlite3_close(b);
+    store::close(a);
+    store::close(b);
     fs::remove_all(dir);
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::puts("locks: ok");

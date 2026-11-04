@@ -1,6 +1,15 @@
 #pragma once
 #include <string>
 
+// Bookkeeping rows written by the migration runner (migrations.h).
+struct SchemaMigration {
+    std::string version;
+};
+
+struct SchemaSeed {
+    std::string version;
+};
+
 struct Role {
     int id;
     std::string name;

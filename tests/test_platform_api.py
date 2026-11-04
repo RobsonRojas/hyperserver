@@ -34,7 +34,7 @@ import unittest
 import uuid
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BINARY = os.path.join(REPO_ROOT, "edge-host", "edge_host")
+BINARY = os.environ.get("EDGE_BINARY") or os.path.join(REPO_ROOT, "edge-host", "edge_host")
 ENGINE_OUTPUT = os.path.join(REPO_ROOT, "ai-landing-engine", "output")
 PORT = int(os.environ.get("TEST_EDGE_PORT", "18089"))
 

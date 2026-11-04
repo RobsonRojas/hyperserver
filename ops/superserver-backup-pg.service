@@ -1,0 +1,8 @@
+[Unit]
+Description=Superserver Postgres backup (pg_dump, consistent)
+After=network.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/superserver-backup
+ExecStart=/usr/local/sbin/backup-postgres.sh

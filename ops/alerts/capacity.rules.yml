@@ -37,3 +37,25 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "a node has been draining for 15 minutes and did not exit"
+
+  - name: superserver-database
+    rules:
+      # Connections to Postgres (openspec: migrate-sqlite-to-postgres, 3.5). Each edge process keeps its own connection.
+      - alert: DatabaseConnectionsWarning
+        expr: superserver_db_connection_ratio >= 0.70
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Postgres connections are above 70% of max_connections"
+      - alert: DatabaseConnectionsHigh
+        expr: superserver_db_connection_ratio >= 0.85
+        for: 5m
+        labels: {severity: high}
+        annotations:
+          summary: "Postgres connections are above 85% of max_connections"
+      - alert: DatabaseConnectionsCritical
+        expr: superserver_db_connection_ratio >= 0.95
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Postgres connections are above 95% of max_connections: new connections will be refused"

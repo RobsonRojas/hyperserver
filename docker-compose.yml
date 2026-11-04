@@ -3,11 +3,47 @@
 # Versions are immutable tags: set SUPERSERVER_TAG to a commit SHA, and roll back by setting
 # it to the previous tag (see ops/CONTAINERS.md).
 services:
+  # Platform database (openspec: plan-scale-out). Credentials come from the same env file as the edge:
+  # POSTGRES_PASSWORD (and PG_DSN, which must point at this service: postgresql://superserver:<password>@postgres/superserver).
+  postgres:
+    image: postgres:17
+    env_file: ${SUPERSERVER_ENV_FILE:-/etc/superserver/edge.env}
+    environment:
+      POSTGRES_USER: superserver
+      POSTGRES_DB: superserver
+    volumes:
+      - superserver_pg:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U superserver -d superserver"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  # One-shot: creates the schema in Postgres from the migrations, once. Running it again does nothing.
+  schema-init:
+    image: superserver:${SUPERSERVER_TAG:-local}
+    env_file: ${SUPERSERVER_ENV_FILE:-/etc/superserver/edge.env}
+    entrypoint: ["/app/ops/pg_init.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+    restart: "no"
+
   edge:
     build: .
     image: superserver:${SUPERSERVER_TAG:-local}
     env_file: ${SUPERSERVER_ENV_FILE:-/etc/superserver/edge.env}
+    depends_on:
+      schema-init:
+        condition: service_completed_successfully
     environment:
+      METADATA_BACKEND: postgres
       EDGE_BIND: 0.0.0.0
       EDGE_PORT: 8080
       TLS_TERMINATED: "true"
@@ -61,6 +97,7 @@ networks:
   public:
 
 volumes:
+  superserver_pg:
   superserver_data:
   superserver_sites:
   superserver_logs:

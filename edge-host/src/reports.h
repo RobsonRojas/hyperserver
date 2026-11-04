@@ -18,6 +18,7 @@
 
 #include "analytics.h"
 #include "api.h"
+#include "store.h"
 #include "jobs.h"
 #include "stripe.h"
 
@@ -81,34 +82,34 @@ struct Summary {
 
 // Daily rows win for the days they cover. Days not consolidated yet are counted from the raw events, so the last day of
 // the month is never missing when the job runs on the first (the raw events are kept for 48 hours).
-inline Summary summarize(sqlite3* db, const std::string& site, const Month& m) {
+inline Summary summarize(store::Handle db, const std::string& site, const Month& m) {
     Summary s;
-    sqlite3_stmt* st = nullptr;
+    store::Stmt st;
     const char* not_rolled = " AND day NOT IN (SELECT DISTINCT day FROM analytics_daily WHERE site_domain = ?)";
-    sqlite3_prepare_v2(db, "SELECT COALESCE(SUM(views), 0), COALESCE(SUM(visitors), 0) FROM analytics_daily WHERE site_domain = ? AND day BETWEEN ? AND ?", -1, &st, nullptr);
-    stripe::bind_text(st, 1, site); sqlite3_bind_int64(st, 2, m.from_day); sqlite3_bind_int64(st, 3, m.to_day);
-    if (sqlite3_step(st) == SQLITE_ROW) { s.views = sqlite3_column_int64(st, 0); s.visitors = sqlite3_column_int64(st, 1); }
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(db, (std::string("SELECT COUNT(*) FROM analytics_events WHERE site_domain = ? AND day BETWEEN ? AND ?") + not_rolled).c_str(), -1, &st, nullptr);
-    stripe::bind_text(st, 1, site); sqlite3_bind_int64(st, 2, m.from_day); sqlite3_bind_int64(st, 3, m.to_day); stripe::bind_text(st, 4, site);
-    if (sqlite3_step(st) == SQLITE_ROW) s.views += sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(db, (std::string("SELECT COALESCE(SUM(v), 0) FROM (SELECT COUNT(DISTINCT visitor_hash) v FROM analytics_events"
-                                        " WHERE site_domain = ? AND day BETWEEN ? AND ?") + not_rolled + " GROUP BY day)").c_str(), -1, &st, nullptr);
-    stripe::bind_text(st, 1, site); sqlite3_bind_int64(st, 2, m.from_day); sqlite3_bind_int64(st, 3, m.to_day); stripe::bind_text(st, 4, site);
-    if (sqlite3_step(st) == SQLITE_ROW) s.visitors += sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(db, (std::string("SELECT path, SUM(n) v FROM (SELECT path, views n FROM analytics_daily WHERE site_domain = ? AND day BETWEEN ? AND ?"
+    st.prepare(db, "SELECT COALESCE(SUM(views), 0), COALESCE(SUM(visitors), 0) FROM analytics_daily WHERE site_domain = ? AND day BETWEEN ? AND ?");
+    stripe::bind_text(st, 1, site); st.bind(2, m.from_day); st.bind(3, m.to_day);
+    if (st.row()) { s.views = st.i64(0); s.visitors = st.i64(1); }
+    st.finalize();
+    st.prepare(db, (std::string("SELECT COUNT(*) FROM analytics_events WHERE site_domain = ? AND day BETWEEN ? AND ?") + not_rolled).c_str());
+    stripe::bind_text(st, 1, site); st.bind(2, m.from_day); st.bind(3, m.to_day); stripe::bind_text(st, 4, site);
+    if (st.row()) s.views += st.i64(0);
+    st.finalize();
+    st.prepare(db, (std::string("SELECT COALESCE(SUM(v), 0) FROM (SELECT COUNT(DISTINCT visitor_hash) v FROM analytics_events"
+                                        " WHERE site_domain = ? AND day BETWEEN ? AND ?") + not_rolled + " GROUP BY day) AS d").c_str());
+    stripe::bind_text(st, 1, site); st.bind(2, m.from_day); st.bind(3, m.to_day); stripe::bind_text(st, 4, site);
+    if (st.row()) s.visitors += st.i64(0);
+    st.finalize();
+    st.prepare(db, (std::string("SELECT path, SUM(n) v FROM (SELECT path, views n FROM analytics_daily WHERE site_domain = ? AND day BETWEEN ? AND ?"
                                         " UNION ALL SELECT path, 1 FROM analytics_events WHERE site_domain = ? AND day BETWEEN ? AND ?") + not_rolled +
-                            ") GROUP BY path ORDER BY v DESC LIMIT 3").c_str(), -1, &st, nullptr);
-    stripe::bind_text(st, 1, site); sqlite3_bind_int64(st, 2, m.from_day); sqlite3_bind_int64(st, 3, m.to_day);
-    stripe::bind_text(st, 4, site); sqlite3_bind_int64(st, 5, m.from_day); sqlite3_bind_int64(st, 6, m.to_day); stripe::bind_text(st, 7, site);
-    while (sqlite3_step(st) == SQLITE_ROW) s.top_pages.emplace_back(stripe::text(st, 0), sqlite3_column_int64(st, 1));
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM leads WHERE site_domain = ? AND created_at >= ? AND created_at < ?", -1, &st, nullptr);
+                            ") AS u GROUP BY path ORDER BY v DESC LIMIT 3").c_str());
+    stripe::bind_text(st, 1, site); st.bind(2, m.from_day); st.bind(3, m.to_day);
+    stripe::bind_text(st, 4, site); st.bind(5, m.from_day); st.bind(6, m.to_day); stripe::bind_text(st, 7, site);
+    while (st.row()) s.top_pages.emplace_back(stripe::text(st, 0), st.i64(1));
+    st.finalize();
+    st.prepare(db, "SELECT COUNT(*) FROM leads WHERE site_domain = ? AND created_at >= ? AND created_at < ?");
     stripe::bind_text(st, 1, site); stripe::bind_text(st, 2, m.from_text); stripe::bind_text(st, 3, m.to_text);
-    if (sqlite3_step(st) == SQLITE_ROW) s.contacts = sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
+    if (st.row()) s.contacts = st.i64(0);
+    st.finalize();
     return s;
 }
 
@@ -149,19 +150,19 @@ inline std::string build_body(const std::string& site_name, const std::string& s
     return body;
 }
 
-inline bool owner_opted_out(sqlite3* db, const std::string& site) {
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "SELECT 1 FROM site_report_optout WHERE site_domain = ?", -1, &st, nullptr);
+inline bool owner_opted_out(store::Handle db, const std::string& site) {
+    store::Stmt st;
+    st.prepare(db, "SELECT 1 FROM site_report_optout WHERE site_domain = ?");
     stripe::bind_text(st, 1, site);
-    bool yes = sqlite3_step(st) == SQLITE_ROW;
-    sqlite3_finalize(st);
+    bool yes = st.row();
+    st.finalize();
     return yes;
 }
 
 struct RunCounts { int sent = 0, skipped = 0, failed = 0; };
 
 // One pass for the month before `now`. Safe to run any number of times.
-inline RunCounts run_monthly(sqlite3* db, long long now) {
+inline RunCounts run_monthly(store::Handle db, long long now) {
     RunCounts counts;
     if (!enabled()) return counts;
     std::string engine = api::engine_dir();
@@ -169,24 +170,23 @@ inline RunCounts run_monthly(sqlite3* db, long long now) {
     Month month = month_before(now, 1), previous = month_before(now, 2);
     struct Site { std::string domain, name, email; };
     std::vector<Site> sites;
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db,
-        "SELECT s.domain, s.name, u.email FROM user_sites s JOIN users u ON u.id = s.user_id"
+    store::Stmt st;
+    st.prepare(db, "SELECT s.domain, s.name, u.email FROM user_sites s JOIN users u ON u.id = s.user_id"
         " WHERE COALESCE(u.email, '') <> '' AND NOT EXISTS (SELECT 1 FROM report_sends r WHERE r.site_domain = s.domain AND r.month = ?"
-        " AND (r.status IN ('sent', 'skipped') OR r.attempts >= 5)) ORDER BY s.id LIMIT ?", -1, &st, nullptr);
-    stripe::bind_text(st, 1, month.label); sqlite3_bind_int(st, 2, batch_size());
-    while (sqlite3_step(st) == SQLITE_ROW) sites.push_back({stripe::text(st, 0), stripe::text(st, 1), stripe::text(st, 2)});
-    sqlite3_finalize(st);
+        " AND (r.status IN ('sent', 'skipped') OR r.attempts >= 5)) ORDER BY s.id LIMIT ?");
+    stripe::bind_text(st, 1, month.label); st.bind(2, batch_size());
+    while (st.row()) sites.push_back({stripe::text(st, 0), stripe::text(st, 1), stripe::text(st, 2)});
+    st.finalize();
     std::string stamp = api::now_string();
     for (const auto& site : sites) {
         auto record = [&](const std::string& status, const std::string& kind, bool attempt) {
-            sqlite3_prepare_v2(db, "INSERT INTO report_sends (site_domain, month, status, kind, attempts, sent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            st.prepare(db, "INSERT INTO report_sends (site_domain, month, status, kind, attempts, sent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
                                    " ON CONFLICT (site_domain, month) DO UPDATE SET status = excluded.status, kind = excluded.kind,"
-                                   " attempts = attempts + ?, sent_at = excluded.sent_at", -1, &st, nullptr);
+                                   " attempts = report_sends.attempts + ?, sent_at = excluded.sent_at");
             stripe::bind_text(st, 1, site.domain); stripe::bind_text(st, 2, month.label); stripe::bind_text(st, 3, status);
-            stripe::bind_text(st, 4, kind); sqlite3_bind_int(st, 5, attempt ? 1 : 0);
-            stripe::bind_text(st, 6, status == "sent" ? stamp : ""); stripe::bind_text(st, 7, stamp); sqlite3_bind_int(st, 8, attempt ? 1 : 0);
-            sqlite3_step(st); sqlite3_finalize(st);
+            stripe::bind_text(st, 4, kind); st.bind(5, attempt ? 1 : 0);
+            stripe::bind_text(st, 6, status == "sent" ? stamp : ""); stripe::bind_text(st, 7, stamp); st.bind(8, attempt ? 1 : 0);
+            st.run(); st.finalize();
         };
         if (owner_opted_out(db, site.domain) || !std::filesystem::is_directory(engine + "/output/" + site.domain)) {
             record("skipped", "full", false); ++counts.skipped; continue;
@@ -195,10 +195,10 @@ inline RunCounts run_monthly(sqlite3* db, long long now) {
         bool brief = current.views == 0 && current.contacts == 0;
         if (brief) {
             // A short message at most once every three months.
-            sqlite3_prepare_v2(db, "SELECT 1 FROM report_sends WHERE site_domain = ? AND status = 'sent' AND sent_at >= datetime(?, '-90 days')", -1, &st, nullptr);
+            st.prepare(db, "SELECT 1 FROM report_sends WHERE site_domain = ? AND status = 'sent' AND sent_at >= " + store::sql::minus("?", "90 days"));
             stripe::bind_text(st, 1, site.domain); stripe::bind_text(st, 2, stamp);
-            bool recent = sqlite3_step(st) == SQLITE_ROW;
-            sqlite3_finalize(st);
+            bool recent = st.row();
+            st.finalize();
             if (recent) { record("skipped", "short", false); ++counts.skipped; continue; }
         }
         std::string subject = "Relatório de " + month_name_pt(month.label) + ": " + site.name;

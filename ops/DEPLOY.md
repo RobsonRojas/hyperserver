@@ -368,16 +368,18 @@ Reverter: `LLM_COMPRESSION=off` no `edge.env` e reiniciar.
 ## CRM por site (change add-crm-module)
 
 O CRM guarda os contatos que os visitantes enviam pelos formulários de cada site, **cifrados** (AES-256-GCM), em um
-arquivo SQLite por site dentro de `CRM_DATA_DIR`.
+banco da plataforma (tabelas `crm_records` e `crm_rec_index`, isoladas por `site_domain`). Até a change
+`migrate-sqlite-to-postgres` eram arquivos SQLite por site em `CRM_DATA_DIR`; esse diretório só é lido hoje por
+`ops/pg_migrate.py crm-import`, para trazer dados antigos.
 
 1. **Gerar a chave mestra** (uma vez) e guardá-la no `/etc/superserver/edge.env`:
    `openssl rand -hex 32` → `CRM_MASTER_KEY=<64 caracteres>`. Mantenha uma **cópia fora do servidor** (gerenciador de
    senhas). Sem a chave, os registros não se recuperam: é a garantia do desenho, não um defeito. Não cole a chave em chat
    nem em commit.
-2. O diretório `CRM_DATA_DIR` (padrão `crm_data`, ao lado do banco) é criado com modo 0700 e cada arquivo com 0600. O
-   backup do diretório só serve com a chave do mesmo momento ou posterior.
-3. `./ops/setup-and-deploy.sh verify` confere a chave (formato, força), o `DEPLOY_SECRET` (assina os formulários) e as
-   permissões do diretório. Ele nunca imprime a chave.
+2. Os registros vão no banco da plataforma (SQLite em desenvolvimento, Postgres em produção), cifrados por registro; o
+   backup do banco só serve com a chave do mesmo momento ou posterior. Não há mais arquivo nem diretório por site.
+3. `./ops/setup-and-deploy.sh verify` confere a chave (formato, força) e o `DEPLOY_SECRET` (assina os formulários); se
+   `CRM_DATA_DIR` ainda existir (dados antigos), confere as permissões dele. Ele nunca imprime a chave.
 4. Depois de ligar: `rerender-all`, para os sites com CRM ligado ganharem o formulário.
 5. **Reversão**: `CRM_ENABLED=false` e reinício. Todas as rotas respondem 404 e os dados ficam intactos.
 6. **Rotação da chave mestra**: ponha a chave nova em `CRM_MASTER_KEY` (com `CRM_MASTER_KEY_VERSION` maior) e a antiga em
@@ -389,7 +391,7 @@ arquivo SQLite por site dentro de `CRM_DATA_DIR`.
 8. **Plano**: a função `crm` entra nas funções liberadas por plano. O plano interno `legacy` a recebe sem linha nova
    (as versões de plano são imutáveis); planos novos precisam listar `"crm": true` em `features`.
 
-Pendente em produção: gerar a chave, ligar, enviar um formulário real e conferir que o arquivo do site está cifrado.
+Pendente em produção: gerar a chave, ligar, enviar um formulário real e conferir que as colunas `data`, `notes` e `meta` de `crm_records` estão cifradas.
 
 ## Escala: drenagem, limite compartilhado, locks e releases (change plan-scale-out)
 

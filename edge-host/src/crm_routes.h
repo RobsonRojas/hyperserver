@@ -74,7 +74,7 @@ inline std::string crm_path_of(const std::string& url) {
 
 // The request must come from the site itself: its domain or one of its verified custom domains. In development the
 // site is served under /site/<domain>/ of the platform host, so the Referer path stands in for the host.
-inline bool crm_origin_ok(sqlite3* db, const std::string& domain, const std::string& origin, const std::string& referer) {
+inline bool crm_origin_ok(store::Handle db, const std::string& domain, const std::string& origin, const std::string& referer) {
     std::string source = (!origin.empty() && origin != "null") ? origin : referer;
     std::string host = crm_host_of(source);
     if (host.empty()) return false;
@@ -84,7 +84,7 @@ inline bool crm_origin_ok(sqlite3* db, const std::string& domain, const std::str
                         " WHERE u.domain = ? AND c.domain = ? AND c.verification_status = 'verified'");
         if (s) {
             s.text(1, domain); s.text(2, host);
-            if (s.step() == SQLITE_ROW) return true;
+            if (s.row()) return true;
         }
     }
     if (api::env_flag("EDGE_DEV_MODE", false)) {
@@ -106,11 +106,11 @@ struct CrmForm {
     json def = json::object();
 };
 
-inline bool crm_load_form(sqlite3* db, const std::string& id, CrmForm& f) {
+inline bool crm_load_form(store::Handle db, const std::string& id, CrmForm& f) {
     crm::Stmt s(db, "SELECT id, site_domain, name, version, published, prev_version, prev_until, definition_json FROM crm_forms WHERE id = ?");
     if (!s) return false;
     s.text(1, id);
-    if (s.step() != SQLITE_ROW) return false;
+    if (!s.row()) return false;
     f.found = true; f.id = s.col_text(0); f.site = s.col_text(1); f.name = s.col_text(2);
     f.version = static_cast<int>(s.col_i64(3)); f.published = s.col_i64(4) != 0; f.prev_version = static_cast<int>(s.col_i64(5));
     f.prev_until = s.col_i64(6);
@@ -118,12 +118,12 @@ inline bool crm_load_form(sqlite3* db, const std::string& id, CrmForm& f) {
     return true;
 }
 
-inline json crm_site_forms(sqlite3* db, const std::string& domain) {
+inline json crm_site_forms(store::Handle db, const std::string& domain) {
     json out = json::array();
-    crm::Stmt s(db, "SELECT definition_json FROM crm_forms WHERE site_domain = ? ORDER BY rowid");
+    crm::Stmt s(db, "SELECT definition_json FROM crm_forms WHERE site_domain = ? ORDER BY position, updated_at, id");
     if (!s) return out;
     s.text(1, domain);
-    while (s.step() == SQLITE_ROW) {
+    while (s.row()) {
         try { out.push_back(json::parse(s.col_text(0))); } catch (...) {}
     }
     return out;
@@ -317,7 +317,7 @@ inline std::vector<std::pair<std::string, std::string>> crm_index_pairs(const cr
 
 // ---- public ingestion ----
 
-inline bool crm_plan_allows(sqlite3* db, long long account_id) {
+inline bool crm_plan_allows(store::Handle db, long long account_id) {
     if (!billing::enforcing()) return true;
     billing::Entitlements e = billing::load_entitlements(db, account_id);
     // Plan versions are immutable, so the internal legacy plan (every account from before billing) cannot gain the
@@ -348,7 +348,7 @@ inline void handle_crm_submit(int sock, const std::string& raw_host, const std::
     long long owner = 0;
     {
         crm::Stmt s(queue.db, "SELECT user_id FROM user_sites WHERE domain = ?");
-        if (s) { s.text(1, domain); if (s.step() == SQLITE_ROW) owner = s.col_i64(0); }
+        if (s) { s.text(1, domain); if (s.row()) owner = s.col_i64(0); }
     }
     if (owner == 0 || abuse::access_blocked(queue.db, domain, "/") || !crm::load_site_keys(queue.db, domain, keys) || !keys.enabled ||
         !crm_load_form(queue.db, form_id, form) || form.site != domain || !form.published || !crm_plan_allows(queue.db, owner) ||
@@ -373,10 +373,8 @@ inline void handle_crm_submit(int sock, const std::string& raw_host, const std::
         else api::error(sock, 403, "this form expired; reload the page and send it again");
         return;
     }
-    crm::SiteDb sdb = crm::open_site(domain, true);
-    if (!sdb) { crm_retry(sock, "503 Service Unavailable", "storage is busy, try again"); return; }
     long long now = api::now_epoch();
-    if (crm::count_records(sdb.db, now - now % 86400) >= crm::daily_quota()) {
+    if (crm::count_records(queue.db, domain, now - now % 86400) >= crm::daily_quota()) {
         crm_retry(sock, "429 Too Many Requests", "daily limit reached for this form");
         return;
     }
@@ -396,14 +394,14 @@ inline void handle_crm_submit(int sock, const std::string& raw_host, const std::
     // A repeat inside the window (same token and content) is a success that stores nothing more.
     std::string digest = crm::sha256_hex(first("t") + "|" + values.dump());
     {
-        crm::Stmt rec(queue.db, "INSERT OR IGNORE INTO crm_recent (digest, expires_at) VALUES (?, ?)");
+        crm::Stmt rec(queue.db, store::sql::insert_ignore("crm_recent (digest, expires_at) VALUES (?, ?)"));
         if (rec) {
             rec.text(1, domain + "|" + form_id + "|" + digest); rec.i64(2, now + crm::kRecentSeconds);
             rec.step();
-            if (sqlite3_changes(queue.db) == 0) {
+            if (store::changes(queue.db) == 0) {
                 crm::Stmt live(queue.db, "SELECT expires_at FROM crm_recent WHERE digest = ?");
                 live.text(1, domain + "|" + form_id + "|" + digest);
-                if (live.step() == SQLITE_ROW && live.col_i64(0) > now) { crm_json(sock, "202 Accepted", json{{"status", "received"}}); return; }
+                if (live.row() && live.col_i64(0) > now) { crm_json(sock, "202 Accepted", json{{"status", "received"}}); return; }
                 crm::Stmt renew(queue.db, "UPDATE crm_recent SET expires_at = ? WHERE digest = ?");
                 renew.i64(1, now + crm::kRecentSeconds); renew.text(2, domain + "|" + form_id + "|" + digest);
                 renew.step();
@@ -412,15 +410,20 @@ inline void handle_crm_submit(int sock, const std::string& raw_host, const std::
     }
     json meta = {{"source", crm_path_of(referer).substr(0, 200)}, {"user_agent", user_agent.substr(0, 120)}};
     json consent = {{"text", form.def.value("consent_text", "")}, {"version", form.def.value("consent_version", "v1")}, {"at", api::now_string()}};
-    // Audit first: a record is never stored without its entry. A later failure adds a failed entry.
-    if (!crm::audit(queue.db, "visitor", "visitor", "crm_submit", domain, form_id, "ok", client_ip, "")) {
-        crm_retry(sock, "503 Service Unavailable", "try again");
-        return;
-    }
+    // The audit entry and the record are one transaction: a record never exists without its entry and an entry never
+    // claims a record that was not stored. If the write fails, both are rolled back and a "failed" entry is added.
     std::string record_id;
     int rc = 0;
     int retention = form.def.value("retention_days", 365);
-    if (!crm::insert_record(sdb.db, keys, domain, form_id, form.version, values, consent, meta, crm_index_pairs(keys, form.def, values), retention, record_id, rc)) {
+    bool stored = false;
+    {
+        crm::Tx tx(queue.db);
+        if (tx.ok && crm::audit(queue.db, "visitor", "visitor", "crm_submit", domain, form_id, "ok", client_ip, "") &&
+            crm::insert_record(queue.db, keys, domain, form_id, form.version, values, consent, meta, crm_index_pairs(keys, form.def, values), retention, record_id, rc)) {
+            stored = tx.commit();
+        }
+    }
+    if (!stored) {
         crm::audit(queue.db, "visitor", "visitor", "crm_submit", domain, form_id, "failed", client_ip, "storage code " + std::to_string(rc));
         crm_retry(sock, "503 Service Unavailable", "storage is busy, try again");
         return;
@@ -476,7 +479,7 @@ struct CrmActor {
 
 // Resolves the caller's right to a site; a refusal is audited and answers the generic 404.
 template <class Storage>
-bool crm_site_access(Storage& db, int sock, sqlite3* main, const User& user, const std::string& raw_domain, const CrmActor& who,
+bool crm_site_access(Storage& db, int sock, store::Handle main, const User& user, const std::string& raw_domain, const CrmActor& who,
                      const char* action, std::string& domain) {
     domain = lowercase(raw_domain);
     if (!crm::active()) { crm_not_found(sock); return false; }
@@ -490,7 +493,7 @@ bool crm_site_access(Storage& db, int sock, sqlite3* main, const User& user, con
 
 template <class Storage>
 bool crm_site_exists(Storage& db, const std::string& domain) {
-    return !db.template get_all<UserSite>(sqlite_orm::where(sqlite_orm::c(&UserSite::domain) == domain)).empty();
+    return !db.template get_all<UserSite>(orm::where(orm::c(&UserSite::domain) == domain)).empty();
 }
 
 // Hands the whole CRM state to the engine, which validates it and publishes the site. Returns the cleaned state.
@@ -509,9 +512,10 @@ inline bool crm_publish_state(int sock, const std::string& domain, bool enabled,
 }
 
 // Stores exactly what the engine validated. A form whose version went up keeps the old one valid for a week.
-inline void crm_store_forms(sqlite3* db, const std::string& domain, const json& forms) {
+inline void crm_store_forms(store::Handle db, const std::string& domain, const json& forms) {
     crm::run(db, "BEGIN IMMEDIATE");
     std::vector<std::string> keep;
+    int position = 0;
     for (const json& f : forms) {
         std::string id = f.value("id", "");
         keep.push_back(id);
@@ -521,20 +525,20 @@ inline void crm_store_forms(sqlite3* db, const std::string& domain, const json& 
             crm::Stmt s(db, "SELECT version, prev_version, prev_until FROM crm_forms WHERE id = ? AND site_domain = ?");
             if (s) {
                 s.text(1, id); s.text(2, domain);
-                if (s.step() == SQLITE_ROW) { old_version = static_cast<int>(s.col_i64(0)); prev_version = static_cast<int>(s.col_i64(1)); prev_until = s.col_i64(2); }
+                if (s.row()) { old_version = static_cast<int>(s.col_i64(0)); prev_version = static_cast<int>(s.col_i64(1)); prev_until = s.col_i64(2); }
             }
         }
         if (old_version > 0 && version > old_version) { prev_version = old_version; prev_until = api::now_epoch() + crm::kVersionGraceSeconds; }
-        crm::Stmt up(db, "INSERT OR REPLACE INTO crm_forms (id, site_domain, name, version, published, prev_version, prev_until, definition_json, updated_at)"
-                         " VALUES (?,?,?,?,?,?,?,?,?)");
+        crm::Stmt up(db, store::sql::upsert("crm_forms (id, site_domain, name, version, published, prev_version, prev_until, definition_json, updated_at, position)"
+                         " VALUES (?,?,?,?,?,?,?,?,?,?)", "id", "site_domain, name, version, published, prev_version, prev_until, definition_json, updated_at, position"));
         if (!up) continue;
         up.text(1, id); up.text(2, domain); up.text(3, f.value("name", "")); up.i64(4, version); up.i64(5, f.value("published", false) ? 1 : 0);
-        up.i64(6, prev_version); up.i64(7, prev_until); up.text(8, f.dump()); up.text(9, api::now_string());
+        up.i64(6, prev_version); up.i64(7, prev_until); up.text(8, f.dump()); up.text(9, api::now_string()); up.i64(10, position++);
         up.step();
     }
     crm::Stmt all(db, "SELECT id FROM crm_forms WHERE site_domain = ?");
     std::vector<std::string> existing;
-    if (all) { all.text(1, domain); while (all.step() == SQLITE_ROW) existing.push_back(all.col_text(0)); }
+    if (all) { all.text(1, domain); while (all.row()) existing.push_back(all.col_text(0)); }
     for (const std::string& id : existing) {
         if (std::find(keep.begin(), keep.end(), id) != keep.end()) continue;
         crm::Stmt del(db, "DELETE FROM crm_forms WHERE id = ?");
@@ -543,17 +547,17 @@ inline void crm_store_forms(sqlite3* db, const std::string& domain, const json& 
     crm::run(db, "COMMIT");
 }
 
-inline json crm_state_json(sqlite3* db, const std::string& domain, long long owner) {
+inline json crm_state_json(store::Handle db, const std::string& domain, long long owner) {
     crm::SiteKeys keys;
     bool have = crm::load_site_keys(db, domain, keys);
     return json{{"enabled", have && keys.enabled}, {"forms", crm_site_forms(db, domain)}, {"plan_allows", crm_plan_allows(db, owner)}};
 }
 
-inline long long crm_owner_of(sqlite3* db, const std::string& domain) {
+inline long long crm_owner_of(store::Handle db, const std::string& domain) {
     crm::Stmt s(db, "SELECT user_id FROM user_sites WHERE domain = ?");
     if (!s) return 0;
     s.text(1, domain);
-    return s.step() == SQLITE_ROW ? s.col_i64(0) : 0;
+    return s.row() ? s.col_i64(0) : 0;
 }
 
 // The template catalog, read from the engine's file so the edge and the engine share one source.
@@ -645,43 +649,45 @@ inline std::string crm_lower(std::string s) {
 
 // Matching records of one site, newest first. `limit` caps how many are collected (offset included by the caller).
 // `truncated` is true when a free-text scan stopped at the limit of records it may decrypt.
-inline bool crm_query_site(sqlite3* main, const std::string& domain, const CrmFilter& f, size_t want, std::vector<crm::Rec>& out,
+inline bool crm_query_site(store::Handle main, const std::string& domain, const CrmFilter& f, size_t want, std::vector<crm::Rec>& out,
                            bool& truncated, bool decrypt_all = true) {
     truncated = false;
     crm::SiteKeys keys;
     if (!crm::load_site_keys(main, domain, keys)) return true;  // no CRM data for this site
-    crm::SiteDb sdb = crm::open_site(domain, false);
-    if (!sdb) return true;
-    std::string where = "1=1";
+    std::string where = "site_domain = ?";
     std::vector<std::string> texts;
     std::vector<long long> ints;
     std::vector<int> order;  // 0 = text, 1 = int
+    texts.push_back(domain); order.push_back(0);   // the first placeholder: site_domain = ?
     auto add_text = [&](const std::string& clause, const std::string& v) { where += " AND " + clause; texts.push_back(v); order.push_back(0); };
     auto add_int = [&](const std::string& clause, long long v) { where += " AND " + clause; ints.push_back(v); order.push_back(1); };
     if (!f.form.empty()) add_text("form_id = ?", f.form);
     if (!f.status.empty()) add_text("status = ?", f.status);
-    if (!f.tag.empty()) add_text("(',' || tags || ',') LIKE ?", "%," + f.tag + ",%");
+    if (!f.tag.empty()) add_text("(',' || tags || ',') " + store::sql::like() + " ?", "%," + f.tag + ",%");
     if (f.from > 0) add_int("created_epoch >= ?", f.from);
     if (f.to > 0) add_int("created_epoch <= ?", f.to);
     if (!f.email.empty()) {
-        add_text("id IN (SELECT record_id FROM rec_index WHERE field = ? AND h = ?)", "type:email");
+        add_text("id IN (SELECT record_id FROM crm_rec_index WHERE site_domain = ? AND field = ? AND h = ?)", domain);
+        texts.push_back("type:email"); order.push_back(0);
         texts.push_back(crm::blind_index(keys, "type:email", crm::normalize_for_index("email", f.email)));
         // the second bind belongs to the same clause
         order.push_back(0);
     }
     if (!f.phone.empty()) {
-        add_text("id IN (SELECT record_id FROM rec_index WHERE field = ? AND h = ?)", "type:phone");
+        add_text("id IN (SELECT record_id FROM crm_rec_index WHERE site_domain = ? AND field = ? AND h = ?)", domain);
+        texts.push_back("type:phone"); order.push_back(0);
         texts.push_back(crm::blind_index(keys, "type:phone", crm::normalize_for_index("phone", f.phone)));
         order.push_back(0);
     }
     if (!f.field.empty() && !f.value.empty()) {
-        add_text("id IN (SELECT record_id FROM rec_index WHERE field = ? AND h = ?)", "key:" + f.field);
+        add_text("id IN (SELECT record_id FROM crm_rec_index WHERE site_domain = ? AND field = ? AND h = ?)", domain);
+        texts.push_back("key:" + f.field); order.push_back(0);
         texts.push_back(crm::blind_index(keys, "key:" + f.field, crm::normalize_for_index("text", f.value)));
         order.push_back(0);
     }
     bool free_text = !f.q.empty();
     size_t cap = free_text ? static_cast<size_t>(crm::kScanMax) : want;
-    crm::Stmt s(sdb.db, std::string("SELECT ") + crm::kRecCols + " FROM records WHERE " + where + " ORDER BY created_epoch DESC, id DESC LIMIT " + std::to_string(cap + 1));
+    crm::Stmt s(main, std::string("SELECT ") + crm::kRecCols + " FROM crm_records WHERE " + where + " ORDER BY created_epoch DESC, id DESC LIMIT " + std::to_string(cap + 1));
     if (!s) return false;
     size_t ti = 0, ii = 0;
     int bind = 1;
@@ -690,7 +696,7 @@ inline bool crm_query_site(sqlite3* main, const std::string& domain, const CrmFi
     }
     std::string needle = crm_lower(f.q);
     size_t seen = 0;
-    while (s.step() == SQLITE_ROW) {
+    while (s.row()) {
         if (++seen > cap) { truncated = free_text; break; }
         crm::Rec r;
         crm::decode_rec(s, keys, domain, r, decrypt_all || free_text);
@@ -730,7 +736,7 @@ inline json crm_rec_row(const std::string& domain, const crm::Rec& r) {
 // Sites a caller may read: the admin's every CRM site, an owner's own (optionally narrowed by ?site= and, for the
 // admin, ?owner=).
 template <class Storage>
-std::vector<std::string> crm_visible_sites(Storage& db, sqlite3* main, const User& user, bool admin) {
+std::vector<std::string> crm_visible_sites(Storage& db, store::Handle main, const User& user, bool admin) {
     std::vector<std::string> out;
     std::string sql = "SELECT c.site_domain FROM crm_sites c JOIN user_sites s ON s.domain = c.site_domain JOIN users u ON u.id = s.user_id WHERE 1=1";
     std::string owner = api::query_param("owner"), site = lowercase(api::query_param("site"));
@@ -744,12 +750,12 @@ std::vector<std::string> crm_visible_sites(Storage& db, sqlite3* main, const Use
     if (!admin) s.i64(bind++, user.id);
     else if (!owner.empty()) s.text(bind++, owner);
     if (!site.empty()) s.text(bind++, site);
-    while (s.step() == SQLITE_ROW) out.push_back(s.col_text(0));
+    while (s.row()) out.push_back(s.col_text(0));
     return out;
 }
 
 template <class Storage>
-void crm_list_records(Storage& db, int sock, sqlite3* main, const User& user, const CrmActor& who, const std::vector<std::string>& sites,
+void crm_list_records(Storage& db, int sock, store::Handle main, const User& user, const CrmActor& who, const std::vector<std::string>& sites,
                       const CrmFilter& f) {
     size_t want = static_cast<size_t>(f.page) * static_cast<size_t>(f.per_page);
     std::vector<std::pair<crm::Rec, std::string>> merged;
@@ -776,13 +782,12 @@ void crm_list_records(Storage& db, int sock, sqlite3* main, const User& user, co
 
 // One site's record, opened for the caller. Answers 404 when it is not there (or corrupt: reported as 500).
 template <class Storage>
-void crm_get_record(Storage& db, int sock, sqlite3* main, const CrmActor& who, const std::string& domain, const std::string& id) {
+void crm_get_record(Storage& db, int sock, store::Handle main, const CrmActor& who, const std::string& domain, const std::string& id) {
     crm::SiteKeys keys;
-    crm::SiteDb sdb = crm::open_site(domain, false);
-    if (!crm::load_site_keys(main, domain, keys) || !sdb) { crm_not_found(sock); return; }
+    if (!crm::load_site_keys(main, domain, keys)) { crm_not_found(sock); return; }
     crm::Rec r;
     bool found = false;
-    bool ok = crm::read_record(sdb.db, keys, domain, id, r, found);
+    bool ok = crm::read_record(main, keys, domain, id, r, found);
     if (!found) { crm_not_found(sock); return; }
     if (!ok) {
         crm::audit(main, who.id_text(), who.role, "crm_corrupt", domain, id, "failed", who.ip, "authentication failed");
@@ -800,13 +805,12 @@ void crm_get_record(Storage& db, int sock, sqlite3* main, const CrmActor& who, c
 }
 
 template <class Storage>
-void crm_patch_record(Storage& db, int sock, sqlite3* main, const CrmActor& who, const std::string& domain, const std::string& id, const json& p) {
+void crm_patch_record(Storage& db, int sock, store::Handle main, const CrmActor& who, const std::string& domain, const std::string& id, const json& p) {
     crm::SiteKeys keys;
-    crm::SiteDb sdb = crm::open_site(domain, false);
-    if (!crm::load_site_keys(main, domain, keys) || !sdb) { crm_not_found(sock); return; }
+    if (!crm::load_site_keys(main, domain, keys)) { crm_not_found(sock); return; }
     crm::Rec r;
     bool found = false;
-    if (!crm::read_record(sdb.db, keys, domain, id, r, found) && !found) { crm_not_found(sock); return; }
+    if (!crm::read_record(main, keys, domain, id, r, found) && !found) { crm_not_found(sock); return; }
     if (!found) { crm_not_found(sock); return; }
     if (r.corrupt) { api::error(sock, 500, "the record could not be read"); return; }
     if (!p.is_object() || !p.contains("revision") || !p["revision"].is_number_integer()) { api::error(sock, 400, "revision is required"); return; }
@@ -847,46 +851,59 @@ void crm_patch_record(Storage& db, int sock, sqlite3* main, const CrmActor& who,
     if (changed.empty()) { api::error(sock, 400, "nothing to change"); return; }
     std::string detail = "fields=";
     for (size_t i = 0; i < changed.size(); ++i) detail += (i ? "," : "") + changed[i];
-    if (!crm::audit(main, who.id_text(), who.role, "crm_edit", domain, id, "ok", who.ip, detail)) { api::error(sock, 503, "try again"); return; }
     std::string data, notes_blob;
     if (!crm::seal_part(keys, domain, r.form_id, id, "data", crm::pack_values(values, r.consent), data) ||
         !crm::seal_part(keys, domain, r.form_id, id, "notes", notes, notes_blob)) { api::error(sock, 500, "encryption failed"); return; }
-    if (!crm::run(sdb.db, "BEGIN IMMEDIATE")) { crm::audit(main, who.id_text(), who.role, "crm_edit", domain, id, "failed", who.ip, "busy"); crm_retry(sock, "503 Service Unavailable", "storage is busy, try again"); return; }
-    crm::Stmt u(sdb.db, "UPDATE records SET status = ?, tags = ?, data = ?, notes = ?, revision = revision + 1 WHERE id = ? AND revision = ?");
-    u.text(1, status); u.text(2, tags); u.blob(3, data); u.blob(4, notes_blob); u.text(5, id); u.i64(6, p["revision"].get<long long>());
-    u.step();
-    if (sqlite3_changes(sdb.db) == 0) {
-        crm::run(sdb.db, "ROLLBACK");
+    // The audit entry and the change are one transaction: neither exists without the other.
+    bool conflict = false, failed = false;
+    {
+        crm::Tx tx(main);
+        if (!tx.ok) { crm_retry(sock, "503 Service Unavailable", "storage is busy, try again"); return; }
+        if (!crm::audit(main, who.id_text(), who.role, "crm_edit", domain, id, "ok", who.ip, detail)) failed = true;
+        if (!failed) {
+            crm::Stmt u(main, "UPDATE crm_records SET status = ?, tags = ?, data = ?, notes = ?, revision = revision + 1 WHERE site_domain = ? AND id = ? AND revision = ?");
+            u.text(1, status); u.text(2, tags); u.blob(3, data); u.blob(4, notes_blob); u.text(5, domain); u.text(6, id); u.i64(7, p["revision"].get<long long>());
+            if (!u.run()) failed = true;
+            else if (store::changes(main) == 0) conflict = true;
+        }
+        if (!failed && !conflict && p.contains("values")) {
+            crm::Stmt d(main, "DELETE FROM crm_rec_index WHERE site_domain = ? AND record_id = ?");
+            d.text(1, domain); d.text(2, id);
+            if (!d.run()) failed = true;
+            for (auto& pair : crm_index_pairs(keys, cf.def, values)) {
+                if (failed) break;
+                crm::Stmt ix(main, "INSERT INTO crm_rec_index (site_domain, record_id, field, h) VALUES (?,?,?,?)");
+                ix.text(1, domain); ix.text(2, id); ix.text(3, pair.first); ix.text(4, pair.second);
+                if (!ix.run()) failed = true;
+            }
+        }
+        if (!failed && !conflict && !tx.commit()) failed = true;
+    }   // anything not committed is rolled back here, the audit entry with it
+    if (conflict) {
         crm::audit(main, who.id_text(), who.role, "crm_edit", domain, id, "failed", who.ip, "revision conflict");
         api::error(sock, 409, "the record was changed by someone else; reload it");
         return;
     }
-    if (p.contains("values")) {
-        crm::Stmt d(sdb.db, "DELETE FROM rec_index WHERE record_id = ?");
-        d.text(1, id); d.step();
-        for (auto& pair : crm_index_pairs(keys, cf.def, values)) {
-            crm::Stmt ix(sdb.db, "INSERT INTO rec_index (record_id, field, h) VALUES (?,?,?)");
-            ix.text(1, id); ix.text(2, pair.first); ix.text(3, pair.second); ix.step();
-        }
+    if (failed) {
+        crm::audit(main, who.id_text(), who.role, "crm_edit", domain, id, "failed", who.ip, "storage");
+        crm_retry(sock, "503 Service Unavailable", "storage is busy, try again");
+        return;
     }
-    crm::run(sdb.db, "COMMIT");
     crm_json(sock, "200 OK", json{{"id", id}, {"revision", p["revision"].get<long long>() + 1}, {"status", status}, {"tags", crm_tags_json(tags)}});
 }
 
 template <class Storage>
-void crm_delete_records(Storage& db, int sock, sqlite3* main, const CrmActor& who, const std::string& domain, const std::vector<std::string>& ids, bool bulk) {
-    crm::SiteDb sdb = crm::open_site(domain, false);
-    if (!sdb) { crm_not_found(sock); return; }
+void crm_delete_records(Storage& db, int sock, store::Handle main, const CrmActor& who, const std::string& domain, const std::vector<std::string>& ids, bool bulk) {
     for (const std::string& id : ids) {
-        crm::Stmt s(sdb.db, "SELECT 1 FROM records WHERE id = ?");
+        crm::Stmt s(main, "SELECT 1 FROM crm_records WHERE site_domain = ? AND id = ?");
         if (!s) { crm_not_found(sock); return; }
-        s.text(1, id);
-        if (s.step() != SQLITE_ROW) { crm_not_found(sock); return; }  // all or nothing
+        s.text(1, domain); s.text(2, id);
+        if (!s.row()) { crm_not_found(sock); return; }  // all or nothing
     }
     std::string target = bulk ? "bulk" : ids[0];
     if (!crm::audit(main, who.id_text(), who.role, bulk ? "crm_bulk_delete" : "crm_delete", domain, target, "ok", who.ip,
                     "count=" + std::to_string(ids.size()))) { api::error(sock, 503, "try again"); return; }
-    int removed = crm::delete_ids(sdb.db, ids);
+    int removed = crm::delete_ids(main, domain, ids);
     if (removed < 0) {
         crm::audit(main, who.id_text(), who.role, bulk ? "crm_bulk_delete" : "crm_delete", domain, target, "failed", who.ip, "busy");
         crm_retry(sock, "503 Service Unavailable", "storage is busy, try again");
@@ -896,7 +913,7 @@ void crm_delete_records(Storage& db, int sock, sqlite3* main, const CrmActor& wh
 }
 
 template <class Storage>
-void crm_export(Storage& db, int sock, sqlite3* main, const CrmActor& who, const std::vector<std::string>& sites, const CrmFilter& f) {
+void crm_export(Storage& db, int sock, store::Handle main, const CrmActor& who, const std::vector<std::string>& sites, const CrmFilter& f) {
     std::vector<std::pair<crm::Rec, std::string>> merged;
     for (const std::string& domain : sites) {
         std::vector<crm::Rec> rows;
@@ -938,7 +955,7 @@ inline json crm_audit_row(crm::Stmt& s) {
 }
 
 template <class Storage>
-void crm_audit_list(Storage& db, int sock, sqlite3* main, const User& user, const CrmActor& who, bool admin, bool as_csv, const std::string& only_site) {
+void crm_audit_list(Storage& db, int sock, store::Handle main, const User& user, const CrmActor& who, bool admin, bool as_csv, const std::string& only_site) {
     CrmFilter f = crm_read_filter({"actor", "action", "outcome"});
     if (!f.valid) { api::error(sock, 400, f.error); return; }
     std::string sql = "SELECT id, ts, actor, role, action, site, target, outcome, detail FROM crm_audit WHERE 1=1";
@@ -966,7 +983,7 @@ void crm_audit_list(Storage& db, int sock, sqlite3* main, const User& user, cons
     std::string csv = "id,ts,actor,role,action,site,target,outcome,detail\n";
     bool more = false;
     int count = 0;
-    while (s.step() == SQLITE_ROW) {
+    while (s.row()) {
         if (++count > per) { more = true; break; }
         json row = crm_audit_row(s);
         auto cell = [&](const char* k) { return csv_cell(row[k].get<std::string>()); };
@@ -980,7 +997,7 @@ void crm_audit_list(Storage& db, int sock, sqlite3* main, const User& user, cons
 
 // ---- cleanup run by an idle runner ----
 
-inline void crm_tick(sqlite3* db) {
+inline void crm_tick(store::Handle db) {
     if (!crm::active()) return;
     {
         crm::Stmt s(db, "DELETE FROM crm_recent WHERE expires_at < ?");
@@ -989,12 +1006,10 @@ inline void crm_tick(sqlite3* db) {
     std::vector<std::string> sites;
     {
         crm::Stmt s(db, "SELECT site_domain FROM crm_sites");
-        if (s) while (s.step() == SQLITE_ROW) sites.push_back(s.col_text(0));
+        if (s) while (s.row()) sites.push_back(s.col_text(0));
     }
     for (const std::string& domain : sites) {
-        crm::SiteDb sdb = crm::open_site(domain, false);
-        if (!sdb) continue;
-        long long removed = crm::purge_expired(sdb.db);
+        long long removed = crm::purge_expired(db, domain);
         if (removed > 0) crm::audit(db, "system", "system", "crm_retention", domain, "", "ok", "", "removed=" + std::to_string(removed));
     }
 }
@@ -1006,7 +1021,7 @@ inline void crm_erase_site_data(const std::string& domain, const std::string& ac
     crm::Stmt s(queue.db, "SELECT 1 FROM crm_sites WHERE site_domain = ?");
     if (!s) return;
     s.text(1, domain);
-    if (s.step() != SQLITE_ROW) return;
+    if (!s.row()) return;
     crm::audit(queue.db, actor, role, "crm_site_erased", domain, "", "ok", "", "");
     crm::erase_site(queue.db, domain);
 }
@@ -1025,7 +1040,7 @@ bool handle_crm_api(Storage& db, int sock, const std::string& method, const std:
     CrmActor who{user.id, admin ? "admin" : "owner", client_ip};
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "crm is not available"); return true; }
-    sqlite3* main = queue.db;
+    store::Handle main = queue.db;
 
     if (path.rfind("/api/admin/crm/", 0) == 0) {
         if (!admin) { crm_not_found(sock); return true; }
@@ -1077,11 +1092,10 @@ bool handle_crm_api(Storage& db, int sock, const std::string& method, const std:
         crm::Stmt s(main, sql);
         if (s) {
             if (!admin) s.i64(1, user.id);
-            while (s.step() == SQLITE_ROW) {
+            while (s.row()) {
                 std::string domain = s.col_text(0);
                 long long count = 0;
-                crm::SiteDb sdb = crm::open_site(domain, false);
-                if (sdb) count = crm::count_records(sdb.db);
+                count = crm::count_records(main, domain);
                 rows.push_back(json{{"domain", domain}, {"enabled", s.col_i64(1) != 0}, {"owner_id", s.col_i64(2)}, {"owner", s.col_text(3)},
                                     {"forms", static_cast<int>(crm_site_forms(main, domain).size())}, {"records", count}});
             }

@@ -26,7 +26,7 @@ import uuid
 from urllib.parse import urlencode
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-BINARY = os.path.join(REPO, "edge-host", "edge_host")
+BINARY = os.environ.get("EDGE_BINARY") or os.path.join(REPO, "edge-host", "edge_host")
 OUTPUT = os.path.join(REPO, "ai-landing-engine", "output")
 PORT = int(os.environ.get("TEST_CRM_PORT", "18510"))
 KEY1 = "11" * 32
@@ -118,6 +118,24 @@ def eventually(check, timeout=15.0):
 
 
 class CrmBase(unittest.TestCase):
+    def db(self):
+        return sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"), timeout=10)
+
+    def count(self, table, domain):
+        column = "site" if table == "crm_audit" else "site_domain"
+        conn = self.db()
+        try:
+            return int(conn.execute("SELECT COUNT(*) FROM %s WHERE %s = ?" % (table, column), (domain,)).fetchone()[0])
+        finally:
+            conn.close()
+
+    def key_generations(self):
+        """record id -> the key generation byte of its sealed data (the byte after the format marker)."""
+        conn = self.db()
+        try:
+            return {r[0]: "%02X" % r[1][1] for r in conn.execute("SELECT id, data FROM crm_records WHERE site_domain = ?", (self.a_domain,))}
+        finally:
+            conn.close()
     port = PORT
     domains: list[str] = []
 
@@ -268,16 +286,25 @@ class CrmTests(CrmBase):
         status, listed = self.records(self.a_token, self.a_domain, f"?q={marker}")
         self.assertEqual(status, 200)
         self.assertEqual(len(listed["records"]), 1)
-        # nothing readable on disk, including the write-ahead log
+        # No readable value anywhere the data lives: not in the stored columns, and (SQLite) not in the database file or
+        # its write-ahead log. The records are in the platform database now, not in a file per site.
+        conn = self.db()
+        stored = conn.execute("SELECT data, notes, meta FROM crm_records WHERE site_domain = ?", (self.a_domain,)).fetchall()
+        self.assertGreaterEqual(len(stored), 1)
+        for row in stored:
+            for column in row:
+                self.assertIsInstance(column, bytes)
+                self.assertNotIn(marker.encode(), column)
+                self.assertNotIn(marker.lower().encode(), column)
+        conn.close()
         for suffix in ("", "-wal"):
-            path = site_file(self.crm_dir, self.a_domain) + suffix
+            path = os.path.join(self.workdir, "hosting_admin.sqlite") + suffix
             if os.path.exists(path):
                 with open(path, "rb") as fh:
                     blob = fh.read()
                 self.assertNotIn(marker.encode(), blob)
                 self.assertNotIn(marker.lower().encode(), blob)
-        self.assertEqual(oct(os.stat(self.crm_dir).st_mode & 0o777), "0o700")
-        self.assertEqual(oct(os.stat(site_file(self.crm_dir, self.a_domain)).st_mode & 0o777), "0o600")
+        self.assertFalse(os.path.exists(self.crm_dir), "no per-site CRM files exist any more")
 
     def test_11_origin_and_ownership_are_checked_with_one_answer(self):
         results = []
@@ -499,16 +526,15 @@ class CrmTests(CrmBase):
     def test_50_moved_or_tampered_ciphertext_is_refused_and_audited(self):
         _, one = self.one_record()
         _, two = self.one_record()
-        path = site_file(self.crm_dir, self.a_domain)
-        conn = sqlite3.connect(path)
-        data_one = conn.execute("SELECT data FROM records WHERE id = ?", (one["id"],)).fetchone()[0]
-        conn.execute("UPDATE records SET data = ? WHERE id = ?", (data_one, two["id"]))  # moved ciphertext
+        conn = self.db()
+        data_one = conn.execute("SELECT data FROM crm_records WHERE site_domain = ? AND id = ?", (self.a_domain, one["id"])).fetchone()[0]
+        conn.execute("UPDATE crm_records SET data = ? WHERE site_domain = ? AND id = ?", (data_one, self.a_domain, two["id"]))  # moved ciphertext
         conn.commit()
         status, _ = call("GET", f"/api/sites/{self.a_domain}/crm/records/{two['id']}", token=self.a_token)
         self.assertEqual(status, 500)
         flipped = bytearray(data_one)
         flipped[20] ^= 0x01
-        conn.execute("UPDATE records SET data = ? WHERE id = ?", (bytes(flipped), one["id"]))
+        conn.execute("UPDATE crm_records SET data = ? WHERE site_domain = ? AND id = ?", (bytes(flipped), self.a_domain, one["id"]))
         conn.commit()
         conn.close()
         status, _ = call("GET", f"/api/sites/{self.a_domain}/crm/records/{one['id']}", token=self.a_token)
@@ -520,16 +546,11 @@ class CrmTests(CrmBase):
 
     def test_51_site_key_rotation_keeps_everything_readable(self):
         markers = [self.one_record()[0] for _ in range(3)]
-        path = site_file(self.crm_dir, self.a_domain)
-        conn = sqlite3.connect(path)
-        before = {r[0]: r[1] for r in conn.execute("SELECT id, hex(substr(data, 2, 1)) FROM records")}
-        conn.close()
+        before = self.key_generations()
         status, data = call("POST", f"/api/admin/crm/sites/{self.a_domain}/rotate-key", token=self.admin)
         self.assertEqual(status, 200, data)
         self.assertGreaterEqual(data["reencrypted"], 3)
-        conn = sqlite3.connect(path)
-        after = {r[0]: r[1] for r in conn.execute("SELECT id, hex(substr(data, 2, 1)) FROM records")}
-        conn.close()
+        after = self.key_generations()
         self.assertTrue(all(after[i] != before[i] for i in before))
         for marker in markers:
             status, data = self.records(self.a_token, self.a_domain, f"?email={marker}@example.com")  # the blind index still works
@@ -540,8 +561,8 @@ class CrmTests(CrmBase):
 
     def test_52_retention_removes_expired_records(self):
         marker, rec = self.one_record()
-        conn = sqlite3.connect(site_file(self.crm_dir, self.a_domain))
-        conn.execute("UPDATE records SET expires_at = 1 WHERE id = ?", (rec["id"],))
+        conn = self.db()
+        conn.execute("UPDATE crm_records SET expires_at = 1 WHERE site_domain = ? AND id = ?", (self.a_domain, rec["id"]))
         conn.commit()
         conn.close()
         self.assertTrue(eventually(lambda: call("GET", f"/api/sites/{self.a_domain}/crm/records/{rec['id']}", token=self.a_token)[0] == 404))
@@ -574,6 +595,31 @@ class CrmTests(CrmBase):
         self.assertNotIn(self.a_domain, {e["site"] for e in mine["entries"]})
         status, filtered = call("GET", "/api/crm/audit?action=crm_delete&per_page=100", token=self.admin)
         self.assertTrue(filtered["entries"] and all(e["action"] == "crm_delete" for e in filtered["entries"]))
+        status, verify = call("GET", "/api/admin/crm/audit/verify", token=self.admin)
+        self.assertEqual((status, verify["ok"]), (200, True), verify)
+
+    def test_61_concurrent_submissions_keep_records_audit_and_chain_in_step(self):
+        """Many visitors submit at once. Each submission must leave exactly one record and exactly one audit entry (they are
+        one transaction), and the audit hash chain must still verify end to end."""
+        import concurrent.futures as cf
+
+        def submitted():
+            conn = self.db()
+            try:
+                return int(conn.execute("SELECT COUNT(*) FROM crm_audit WHERE site = ? AND action = 'crm_submit' AND outcome = 'ok'", (self.a_domain,)).fetchone()[0])
+            finally:
+                conn.close()
+        records_before, audit_before = self.count("crm_records", self.a_domain), submitted()
+        n = 14
+
+        def one(i):
+            marker = "cc%d%s" % (i, uuid.uuid4().hex[:6])
+            return self.submit(self.a_domain, self.a_form["id"], self.contact(name="Conc " + marker, email=marker + "@example.com"), self.a_page_token)[0]
+        with cf.ThreadPoolExecutor(max_workers=n) as pool:
+            statuses = list(pool.map(one, range(n)))
+        self.assertEqual(statuses, [202] * n, statuses)
+        self.assertEqual(self.count("crm_records", self.a_domain) - records_before, n)
+        self.assertEqual(submitted() - audit_before, n)
         status, verify = call("GET", "/api/admin/crm/audit/verify", token=self.admin)
         self.assertEqual((status, verify["ok"]), (200, True), verify)
 
@@ -619,21 +665,21 @@ class CrmEraseTests(CrmBase):
 
     def test_erasing_the_crm_removes_database_and_key(self):
         token, domain = self.prepared()
-        path = site_file(self.crm_dir, domain)
-        self.assertTrue(os.path.exists(path))
+        self.assertGreaterEqual(self.count("crm_records", domain), 1)
+        self.assertGreaterEqual(self.count("crm_rec_index", domain), 1)
         self.assertEqual(call("DELETE", f"/api/sites/{domain}/crm/data", {"confirm": "other"}, token, port=self.port)[0], 400)
+        self.assertGreaterEqual(self.count("crm_records", domain), 1)                       # a wrong confirmation erases nothing
         self.assertEqual(call("DELETE", f"/api/sites/{domain}/crm/data", {"confirm": domain}, token, port=self.port)[0], 200)
-        self.assertFalse(os.path.exists(path))
-        conn = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
-        self.assertIsNone(conn.execute("SELECT 1 FROM crm_sites WHERE site_domain = ?", (domain,)).fetchone())
-        conn.close()
+        for table in ("crm_records", "crm_rec_index", "crm_sites", "crm_forms"):
+            self.assertEqual(self.count(table, domain), 0, table)
         self.assertNotIn("crm-form", page_for(domain, self.port))
 
     def test_deleting_the_site_erases_its_crm_and_keeps_the_audit(self):
         token, domain = self.prepared()
-        path = site_file(self.crm_dir, domain)
+        self.assertGreaterEqual(self.count("crm_records", domain), 1)
         self.assertEqual(call("DELETE", f"/api/sites/{domain}", token=token, port=self.port)[0], 200)
-        self.assertFalse(os.path.exists(path))
+        for table in ("crm_records", "crm_rec_index", "crm_sites", "crm_forms"):
+            self.assertEqual(self.count(table, domain), 0, table)
         conn = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
         actions = {r[0] for r in conn.execute("SELECT action FROM crm_audit WHERE site = ?", (domain,))}
         conn.close()

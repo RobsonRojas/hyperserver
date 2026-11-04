@@ -1,7 +1,6 @@
 // Unit tests for the generation queue (openspec: productionize-runtime-p1, 4.7).
 // Runs in a temporary directory with its own hosting_admin.sqlite, because jobs::open_db()
 // opens that file relative to the working directory.
-#include <sqlite3.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -24,20 +23,17 @@ int failures = 0;
         }                                                                \
     } while (0)
 
-void exec_sql(sqlite3* db, const char* sql) {
-    char* err = nullptr;
-    if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK) {
-        std::fprintf(stderr, "sql failed: %s\n", err ? err : "?");
+void exec_sql(store::Handle db, const char* sql) {
+    std::string err;
+    if (!store::exec(db, sql, err)) {
+        std::fprintf(stderr, "sql failed: %s\n", err.c_str());
         std::exit(2);
     }
 }
 
-long long scalar(sqlite3* db, const char* sql) {
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, sql, -1, &st, nullptr);
-    long long v = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : -1;
-    sqlite3_finalize(st);
-    return v;
+long long scalar(store::Handle db, const char* sql) {
+    store::Stmt st(db, sql);
+    return st.row() ? st.i64(0) : -1;
 }
 
 void backoff_grows_and_is_capped() {
@@ -61,8 +57,7 @@ int main() {
     setenv("JOB_QUEUE_MAX", "100", 1);
 
     {
-        sqlite3* db = nullptr;
-        sqlite3_open("hosting_admin.sqlite", &db);
+        store::Handle db = store::Db::open_file("hosting_admin.sqlite", true);
         exec_sql(db, "CREATE TABLE user_sites (id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, domain TEXT,"
                      " template TEXT, created_at TEXT, content_version INTEGER);"
                      "INSERT INTO user_sites VALUES (1, 1, 'S', 's-u1', 'salon', 'now', 1);"
@@ -75,13 +70,13 @@ int main() {
         while ((n = std::fread(buf, 1, sizeof(buf), migration)) > 0) sql.append(buf, n);
         std::fclose(migration);
         exec_sql(db, sql.c_str());
-        sqlite3_close(db);
+        store::close(db);
     }
 
     {
     jobs::Db q;
     EXPECT_TRUE(static_cast<bool>(q));
-    sqlite3* db = q.db;
+    store::Handle db = q.db;
 
     // Coalescing: a second request while the first is waiting returns the same job.
     auto first = jobs::enqueue(db, 1, "");

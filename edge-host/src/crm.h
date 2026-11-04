@@ -12,7 +12,7 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
-#include <sqlite3.h>
+#include "store.h"
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -221,30 +221,30 @@ inline bool aead_open(const unsigned char* key, const std::string& aad, const st
 
 // ---------------------------------------------------------------- statements
 
-struct Stmt {
-    sqlite3_stmt* st = nullptr;
-    Stmt(sqlite3* db, const std::string& sql) { if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) st = nullptr; }
-    ~Stmt() { if (st) sqlite3_finalize(st); }
-    Stmt(const Stmt&) = delete;
-    Stmt& operator=(const Stmt&) = delete;
-    explicit operator bool() const { return st != nullptr; }
-    void text(int i, const std::string& v) { sqlite3_bind_text(st, i, v.c_str(), static_cast<int>(v.size()), SQLITE_TRANSIENT); }
-    void blob(int i, const std::string& v) { sqlite3_bind_blob(st, i, v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT); }
-    void i64(int i, long long v) { sqlite3_bind_int64(st, i, v); }
-    int step() { return st ? sqlite3_step(st) : SQLITE_MISUSE; }
-    std::string col_text(int c) {
-        const unsigned char* t = sqlite3_column_text(st, c);
-        return std::string(t ? reinterpret_cast<const char*>(t) : "");
-    }
-    std::string col_blob(int c) {
-        const void* b = sqlite3_column_blob(st, c);
-        int n = sqlite3_column_bytes(st, c);
-        return b ? std::string(static_cast<const char*>(b), static_cast<size_t>(n)) : std::string();
-    }
-    long long col_i64(int c) { return sqlite3_column_int64(st, c); }
+// The CRM keeps its own short names over store::Stmt (bind by kind, read by column).
+struct Stmt : store::Stmt {
+    Stmt(store::Handle db, const std::string& sql) : store::Stmt(db, sql) {}
+    void text(int i, const std::string& v) { bind(i, v); }
+    void blob(int i, const std::string& v) { bind_blob(i, v); }
+    void i64(int i, long long v) { bind(i, v); }
+    std::string col_text(int c) const { return store::Stmt::text(c); }
+    std::string col_blob(int c) const { return store::Stmt::blob(c); }
+    long long col_i64(int c) const { return store::Stmt::i64(c); }
 };
 
-inline bool run(sqlite3* db, const std::string& sql) { return sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK; }
+inline bool run(store::Handle db, const std::string& sql) { return store::exec(db, sql.c_str()); }
+
+// A transaction that joins the caller's when one is open and otherwise owns its own. Used so the audit entry and the
+// record of a submission commit together (design D6) while each can still be called alone.
+struct Tx {
+    store::Handle db;
+    bool own = false, ok = true;
+    explicit Tx(store::Handle h) : db(h) {
+        if (!store::in_transaction(db)) { own = true; ok = store::begin_write(db); }
+    }
+    bool commit() { if (!own) return ok; own = false; return ok && store::commit(db); }
+    ~Tx() { if (own) store::rollback(db); }
+};
 
 // ---------------------------------------------------------------- audit (main database, chained)
 
@@ -266,14 +266,15 @@ inline std::string audit_row_hash(const std::string& prev, const std::string& ac
 }
 
 // Appends one entry. Never carries a submitted value: callers pass identifiers, field names and counts only.
-inline bool audit(sqlite3* db, const std::string& actor, const std::string& role, const std::string& action,
+inline bool audit(store::Handle db, const std::string& actor, const std::string& role, const std::string& action,
                   const std::string& site, const std::string& target, const std::string& outcome,
                   const std::string& ip = "", const std::string& detail = "") {
-    if (!run(db, "BEGIN IMMEDIATE")) return false;
+    Tx tx(db);
+    if (!tx.ok) return false;
     std::string prev;
     {
         Stmt s(db, "SELECT hash FROM crm_audit ORDER BY id DESC LIMIT 1");
-        if (s && s.step() == SQLITE_ROW) prev = s.col_text(0);
+        if (s && s.row()) prev = s.col_text(0);
     }
     std::string ts = api::now_string();
     std::string ip_hash = audit_ip_hash(ip);
@@ -285,19 +286,19 @@ inline bool audit(sqlite3* db, const std::string& actor, const std::string& role
         ins.text(1, ts); ins.i64(2, api::now_epoch()); ins.text(3, actor); ins.text(4, role); ins.text(5, action);
         ins.text(6, site); ins.text(7, target); ins.text(8, outcome); ins.text(9, ip_hash); ins.text(10, detail);
         ins.text(11, prev); ins.text(12, hash);
-        ok = ins.step() == SQLITE_DONE;
+        ok = ins.run();
     }
-    if (!run(db, ok ? "COMMIT" : "ROLLBACK")) ok = false;
-    return ok;
+    if (!ok) return false;     // a joined transaction is the caller's to roll back; an owned one rolls back when tx ends
+    return tx.commit();
 }
 
 // Id of the first entry whose link or hash is wrong; 0 when the whole chain verifies.
-inline long long audit_verify(sqlite3* db, long long* checked = nullptr) {
+inline long long audit_verify(store::Handle db, long long* checked = nullptr) {
     Stmt s(db, "SELECT id, ts, actor, role, action, site, target, outcome, ip_hash, detail, prev_hash, hash FROM crm_audit ORDER BY id");
     std::string prev;
     long long count = 0;
     if (!s) return -1;
-    while (s.step() == SQLITE_ROW) {
+    while (s.row()) {
         ++count;
         std::string expect = audit_row_hash(prev, s.col_text(2), s.col_text(3), s.col_text(4), s.col_text(5), s.col_text(6),
                                             s.col_text(7), s.col_text(8), s.col_text(9), s.col_text(1));
@@ -353,11 +354,11 @@ inline bool unwrap_key(const std::string& domain, int gen, const std::string& bl
 
 inline int next_gen_of(int gen) { return gen % 255 + 1; }
 
-inline bool load_site_keys(sqlite3* db, const std::string& domain, SiteKeys& k) {
+inline bool load_site_keys(store::Handle db, const std::string& domain, SiteKeys& k) {
     Stmt s(db, "SELECT enabled, wrapped_key, dek_gen, wrapped_next, next_gen, wrapped_prev, prev_gen, wrapped_index FROM crm_sites WHERE site_domain = ?");
     if (!s) return false;
     s.text(1, domain);
-    if (s.step() != SQLITE_ROW) return false;
+    if (!s.row()) return false;
     k = SiteKeys();
     k.enabled = s.col_i64(0) != 0;
     k.cur_gen = static_cast<int>(s.col_i64(2));
@@ -378,24 +379,24 @@ inline bool load_site_keys(sqlite3* db, const std::string& domain, SiteKeys& k) 
 }
 
 // Creates the site's row and random data key on first use. True when the row exists afterwards.
-inline bool ensure_site(sqlite3* db, const std::string& domain, bool enabled) {
+inline bool ensure_site(store::Handle db, const std::string& domain, bool enabled) {
     {
         Stmt s(db, "SELECT 1 FROM crm_sites WHERE site_domain = ?");
         if (!s) return false;
         s.text(1, domain);
-        if (s.step() == SQLITE_ROW) return true;
+        if (s.row()) return true;
     }
     unsigned char dek[32], ikey[32];
     std::string wrapped, wrapped_index;
     if (!random_bytes(dek, 32) || !random_bytes(ikey, 32) || !wrap_key(domain, 1, dek, wrapped) ||
         !wrap_key(domain, 0, ikey, wrapped_index)) return false;
-    Stmt ins(db, "INSERT OR IGNORE INTO crm_sites (site_domain, enabled, wrapped_key, dek_gen, wrapped_next, next_gen, wrapped_prev, prev_gen, wrapped_index, created_at, updated_at)"
-                 " VALUES (?,?,?,?,x'',0,x'',0,?,?,?)");
+    Stmt ins(db, store::sql::insert_ignore("crm_sites (site_domain, enabled, wrapped_key, dek_gen, wrapped_next, next_gen, wrapped_prev, prev_gen, wrapped_index, created_at, updated_at)"
+                 " VALUES (?,?,?,?," + store::sql::empty_blob() + ",0," + store::sql::empty_blob() + ",0,?,?,?)"));
     if (!ins) return false;
     std::string now = api::now_string();
     ins.text(1, domain); ins.i64(2, enabled ? 1 : 0); ins.blob(3, wrapped); ins.i64(4, 1); ins.blob(5, wrapped_index);
     ins.text(6, now); ins.text(7, now);
-    bool ok = ins.step() == SQLITE_DONE;
+    bool ok = ins.run();
     OPENSSL_cleanse(dek, sizeof(dek));
     OPENSSL_cleanse(ikey, sizeof(ikey));
     return ok;
@@ -419,47 +420,6 @@ inline bool ensure_data_dir() {
     if (ec) return false;
     chmod(data_dir().c_str(), 0700);
     return true;
-}
-
-struct SiteDb {
-    sqlite3* db = nullptr;
-    SiteDb() = default;
-    SiteDb(const SiteDb&) = delete;
-    SiteDb& operator=(const SiteDb&) = delete;
-    SiteDb(SiteDb&& o) noexcept : db(o.db) { o.db = nullptr; }
-    ~SiteDb() { if (db) sqlite3_close(db); }
-    explicit operator bool() const { return db != nullptr; }
-};
-
-inline SiteDb open_site(const std::string& domain, bool create) {
-    SiteDb out;
-    if (!safe_domain(domain) || !ensure_data_dir()) return out;
-    std::string file = site_file(domain);
-    if (!create && !std::filesystem::exists(file)) return out;
-    mode_t old = umask(077);
-    sqlite3* db = nullptr;
-    int rc = sqlite3_open_v2(file.c_str(), &db, SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0), nullptr);
-    umask(old);
-    if (rc != SQLITE_OK) { if (db) sqlite3_close(db); return out; }
-    chmod(file.c_str(), 0600);
-    sqlite3_busy_timeout(db, kSiteBusyMs);
-    run(db, "PRAGMA journal_mode=WAL");
-    run(db, "PRAGMA synchronous=NORMAL");
-    run(db, "PRAGMA secure_delete=ON");
-    run(db,
-        "CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, form_id TEXT NOT NULL, form_version INTEGER NOT NULL,"
-        " created_at TEXT NOT NULL, created_epoch INTEGER NOT NULL, expires_at INTEGER NOT NULL,"
-        " status TEXT NOT NULL DEFAULT 'new', tags TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1,"
-        " data BLOB NOT NULL, notes BLOB NOT NULL, meta BLOB NOT NULL);"
-        "CREATE INDEX IF NOT EXISTS idx_rec_created ON records (created_epoch);"
-        "CREATE INDEX IF NOT EXISTS idx_rec_status ON records (status, created_epoch);"
-        "CREATE INDEX IF NOT EXISTS idx_rec_form ON records (form_id, created_epoch);"
-        "CREATE INDEX IF NOT EXISTS idx_rec_expiry ON records (expires_at);"
-        "CREATE TABLE IF NOT EXISTS rec_index (record_id TEXT NOT NULL, field TEXT NOT NULL, h TEXT NOT NULL);"
-        "CREATE INDEX IF NOT EXISTS idx_rec_index ON rec_index (field, h);"
-        "CREATE INDEX IF NOT EXISTS idx_rec_index_rec ON rec_index (record_id);");
-    out.db = db;
-    return out;
 }
 
 // ---------------------------------------------------------------- record encryption and indexes
@@ -541,89 +501,93 @@ inline bool decode_rec(Stmt& s, const SiteKeys& k, const std::string& domain, Re
 
 constexpr const char* kRecCols = "id, form_id, form_version, created_at, created_epoch, expires_at, status, tags, revision, data, notes, meta";
 
-inline bool read_record(sqlite3* sdb, const SiteKeys& k, const std::string& domain, const std::string& id, Rec& r, bool& found, bool decrypt = true) {
+inline bool read_record(store::Handle db, const SiteKeys& k, const std::string& domain, const std::string& id, Rec& r, bool& found, bool decrypt = true) {
     found = false;
-    Stmt s(sdb, std::string("SELECT ") + kRecCols + " FROM records WHERE id = ?");
+    Stmt s(db, std::string("SELECT ") + kRecCols + " FROM crm_records WHERE site_domain = ? AND id = ?");
     if (!s) return false;
-    s.text(1, id);
-    if (s.step() != SQLITE_ROW) return false;
+    s.text(1, domain); s.text(2, id);
+    if (!s.row()) return false;
     found = true;
     return decode_rec(s, k, domain, r, decrypt);
 }
 
-// Writes one record and its blind indexes in one transaction. `rc` carries the SQLite code of a failure.
-inline bool insert_record(sqlite3* sdb, const SiteKeys& k, const std::string& domain, const std::string& form_id, int form_version,
+// Writes one record and its blind indexes in one transaction (the caller's, when one is open). `rc` carries the result
+// code of a failure (store::Result).
+inline bool insert_record(store::Handle db, const SiteKeys& k, const std::string& domain, const std::string& form_id, int form_version,
                           const json& values, const json& consent, const json& meta,
                           const std::vector<std::pair<std::string, std::string>>& index_pairs, int retention_days,
                           std::string& id_out, int& rc) {
     id_out = random_id();
-    if (id_out.empty()) { rc = SQLITE_ERROR; return false; }
+    if (id_out.empty()) { rc = static_cast<int>(store::Result::Error); return false; }
     std::string data, notes, meta_blob;
     if (!seal_part(k, domain, form_id, id_out, "data", pack_values(values, consent), data) ||
         !seal_part(k, domain, form_id, id_out, "meta", meta.dump(), meta_blob) ||
-        !seal_part(k, domain, form_id, id_out, "notes", "", notes)) { rc = SQLITE_ERROR; return false; }
-    rc = sqlite3_exec(sdb, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
-    if (rc != SQLITE_OK) return false;
+        !seal_part(k, domain, form_id, id_out, "notes", "", notes)) { rc = static_cast<int>(store::Result::Error); return false; }
+    Tx tx(db);
+    if (!tx.ok) { rc = static_cast<int>(store::Result::Error); return false; }
     long long now = api::now_epoch();
     bool ok = true;
     {
-        Stmt ins(sdb, std::string("INSERT INTO records (") + kRecCols + ") VALUES (?,?,?,?,?,?,'new','',1,?,?,?)");
+        Stmt ins(db, std::string("INSERT INTO crm_records (site_domain, ") + kRecCols + ") VALUES (?,?,?,?,?,?,?,'new','',1,?,?,?)");
         if (!ins) ok = false;
         else {
-            ins.text(1, id_out); ins.text(2, form_id); ins.i64(3, form_version); ins.text(4, api::now_string()); ins.i64(5, now);
-            ins.i64(6, now + static_cast<long long>(retention_days) * 86400); ins.blob(7, data); ins.blob(8, notes); ins.blob(9, meta_blob);
-            rc = ins.step();
-            ok = rc == SQLITE_DONE;
+            ins.text(1, domain); ins.text(2, id_out); ins.text(3, form_id); ins.i64(4, form_version); ins.text(5, api::now_string()); ins.i64(6, now);
+            ins.i64(7, now + static_cast<long long>(retention_days) * 86400); ins.blob(8, data); ins.blob(9, notes); ins.blob(10, meta_blob);
+            store::Result r = ins.step();
+            rc = static_cast<int>(r);
+            ok = r == store::Result::Done;
         }
     }
     for (size_t i = 0; ok && i < index_pairs.size(); ++i) {
-        Stmt ix(sdb, "INSERT INTO rec_index (record_id, field, h) VALUES (?,?,?)");
+        Stmt ix(db, "INSERT INTO crm_rec_index (site_domain, record_id, field, h) VALUES (?,?,?,?)");
         if (!ix) { ok = false; break; }
-        ix.text(1, id_out); ix.text(2, index_pairs[i].first); ix.text(3, index_pairs[i].second);
-        rc = ix.step();
-        ok = rc == SQLITE_DONE;
+        ix.text(1, domain); ix.text(2, id_out); ix.text(3, index_pairs[i].first); ix.text(4, index_pairs[i].second);
+        store::Result r = ix.step();
+        rc = static_cast<int>(r);
+        ok = r == store::Result::Done;
     }
-    if (ok) { rc = sqlite3_exec(sdb, "COMMIT", nullptr, nullptr, nullptr); ok = rc == SQLITE_OK; }
-    if (!ok) sqlite3_exec(sdb, "ROLLBACK", nullptr, nullptr, nullptr);
-    return ok;
+    if (!ok) return false;     // an owned transaction rolls back when `tx` ends; a joined one is the caller's
+    if (!tx.commit()) { rc = static_cast<int>(store::Result::Error); return false; }
+    return true;
 }
 
-inline int delete_ids(sqlite3* sdb, const std::vector<std::string>& ids) {
-    if (!run(sdb, "BEGIN IMMEDIATE")) return -1;
+inline int delete_ids(store::Handle db, const std::string& domain, const std::vector<std::string>& ids) {
+    Tx tx(db);
+    if (!tx.ok) return -1;
     int removed = 0;
     for (const std::string& id : ids) {
-        Stmt a(sdb, "DELETE FROM rec_index WHERE record_id = ?");
-        Stmt b(sdb, "DELETE FROM records WHERE id = ?");
-        if (!a || !b) { run(sdb, "ROLLBACK"); return -1; }
-        a.text(1, id); a.step();
-        b.text(1, id); b.step();
-        removed += sqlite3_changes(sdb);
+        Stmt a(db, "DELETE FROM crm_rec_index WHERE site_domain = ? AND record_id = ?");
+        Stmt b(db, "DELETE FROM crm_records WHERE site_domain = ? AND id = ?");
+        if (!a || !b) return -1;
+        a.text(1, domain); a.text(2, id); a.step();
+        b.text(1, domain); b.text(2, id);
+        if (!b.run()) return -1;
+        removed += store::changes(db);
     }
-    run(sdb, "COMMIT");
-    return removed;
+    return tx.commit() ? removed : -1;
 }
 
-inline long long purge_expired(sqlite3* sdb) {
+inline long long purge_expired(store::Handle db, const std::string& domain) {
     std::vector<std::string> ids;
     {
-        Stmt s(sdb, "SELECT id FROM records WHERE expires_at < ? LIMIT 1000");
+        Stmt s(db, "SELECT id FROM crm_records WHERE site_domain = ? AND expires_at < ? ORDER BY id LIMIT 1000");
         if (!s) return 0;
-        s.i64(1, api::now_epoch());
-        while (s.step() == SQLITE_ROW) ids.push_back(s.col_text(0));
+        s.text(1, domain); s.i64(2, api::now_epoch());
+        while (s.row()) ids.push_back(s.col_text(0));
     }
-    return ids.empty() ? 0 : std::max(0, delete_ids(sdb, ids));
+    return ids.empty() ? 0 : std::max(0, delete_ids(db, domain, ids));
 }
 
-inline long long count_records(sqlite3* sdb, long long since_epoch = 0) {
-    Stmt s(sdb, "SELECT COUNT(*) FROM records WHERE created_epoch >= ?");
+inline long long count_records(store::Handle db, const std::string& domain, long long since_epoch = 0) {
+    Stmt s(db, "SELECT COUNT(*) FROM crm_records WHERE site_domain = ? AND created_epoch >= ?");
     if (!s) return 0;
-    s.i64(1, since_epoch);
-    return s.step() == SQLITE_ROW ? s.col_i64(0) : 0;
+    s.text(1, domain); s.i64(2, since_epoch);
+    return s.row() ? s.col_i64(0) : 0;
 }
 
 // Re-encrypts every record of a site under the next data key, in batches; resumable. Returns the number of
 // records processed, or -1 when something could not be decrypted (nothing is promoted then).
-inline long long rotate_site_key(sqlite3* main_db, const std::string& domain, std::string& error) {
+inline long long rotate_site_key(store::Handle main_db, const std::string& domain, std::string& error) {
     SiteKeys k;
     if (!load_site_keys(main_db, domain, k)) { error = "site keys are not readable"; return -1; }
     if (!k.has_next) {
@@ -631,44 +595,42 @@ inline long long rotate_site_key(sqlite3* main_db, const std::string& domain, st
         std::string wrapped;
         int gen = next_gen_of(k.cur_gen);
         if (!random_bytes(nk, 32) || !wrap_key(domain, gen, nk, wrapped)) { error = "could not create the next key"; return -1; }
-        Stmt u(main_db, "UPDATE crm_sites SET wrapped_next = ?, next_gen = ?, updated_at = ? WHERE site_domain = ? AND wrapped_next = x''");
+        Stmt u(main_db, "UPDATE crm_sites SET wrapped_next = ?, next_gen = ?, updated_at = ? WHERE site_domain = ? AND wrapped_next = " + store::sql::empty_blob());
         if (!u) { error = "database error"; return -1; }
         u.blob(1, wrapped); u.i64(2, gen); u.text(3, api::now_string()); u.text(4, domain);
         u.step();
         if (!load_site_keys(main_db, domain, k) || !k.has_next) { error = "could not start the rotation"; return -1; }
     }
-    SiteDb sdb = open_site(domain, false);
     long long processed = 0;
-    if (sdb) {
-        for (;;) {
-            std::vector<std::string> ids;
-            {
-                char want[8];
-                std::snprintf(want, sizeof(want), "%02X", k.next_gen);
-                Stmt s(sdb.db, "SELECT id FROM records WHERE hex(substr(data, 2, 1)) <> ? LIMIT ?");
-                if (!s) { error = "database error"; return -1; }
-                s.text(1, want); s.i64(2, kBatch);
-                while (s.step() == SQLITE_ROW) ids.push_back(s.col_text(0));
-            }
-            if (ids.empty()) break;
-            if (!run(sdb.db, "BEGIN IMMEDIATE")) { error = "site database is busy"; return -1; }
-            for (const std::string& id : ids) {
-                Stmt s(sdb.db, std::string("SELECT ") + kRecCols + " FROM records WHERE id = ?");
-                s.text(1, id);
-                if (s.step() != SQLITE_ROW) continue;
-                Rec r;
-                if (!decode_rec(s, k, domain, r, true)) { run(sdb.db, "ROLLBACK"); error = "a record could not be decrypted: " + id; return -1; }
-                std::string data, notes, meta;
-                if (!seal_part(k, domain, r.form_id, r.id, "data", pack_values(r.values, r.consent), data) ||
-                    !seal_part(k, domain, r.form_id, r.id, "notes", r.notes, notes) ||
-                    !seal_part(k, domain, r.form_id, r.id, "meta", r.meta.dump(), meta)) { run(sdb.db, "ROLLBACK"); error = "encryption failed"; return -1; }
-                Stmt u(sdb.db, "UPDATE records SET data = ?, notes = ?, meta = ? WHERE id = ?");
-                u.blob(1, data); u.blob(2, notes); u.blob(3, meta); u.text(4, id);
-                u.step();
-                ++processed;
-            }
-            run(sdb.db, "COMMIT");
+    for (;;) {
+        std::vector<std::string> ids;
+        {
+            char want[8];
+            std::snprintf(want, sizeof(want), "%02X", k.next_gen);
+            Stmt s(main_db, "SELECT id FROM crm_records WHERE site_domain = ? AND " + store::sql::blob_byte_hex("data", 2) + " <> ? ORDER BY id LIMIT ?");
+            if (!s) { error = "database error"; return -1; }
+            s.text(1, domain); s.text(2, want); s.i64(3, kBatch);
+            while (s.row()) ids.push_back(s.col_text(0));
         }
+        if (ids.empty()) break;
+        Tx tx(main_db);
+        if (!tx.ok) { error = "the database is busy"; return -1; }
+        for (const std::string& id : ids) {
+            Stmt s(main_db, std::string("SELECT ") + kRecCols + " FROM crm_records WHERE site_domain = ? AND id = ?");
+            s.text(1, domain); s.text(2, id);
+            if (!s.row()) continue;
+            Rec r;
+            if (!decode_rec(s, k, domain, r, true)) { error = "a record could not be decrypted: " + id; return -1; }
+            std::string data, notes, meta;
+            if (!seal_part(k, domain, r.form_id, r.id, "data", pack_values(r.values, r.consent), data) ||
+                !seal_part(k, domain, r.form_id, r.id, "notes", r.notes, notes) ||
+                !seal_part(k, domain, r.form_id, r.id, "meta", r.meta.dump(), meta)) { error = "encryption failed"; return -1; }
+            Stmt u(main_db, "UPDATE crm_records SET data = ?, notes = ?, meta = ? WHERE site_domain = ? AND id = ?");
+            u.blob(1, data); u.blob(2, notes); u.blob(3, meta); u.text(4, domain); u.text(5, id);
+            if (!u.run()) { error = "could not store a re-encrypted record"; return -1; }
+            ++processed;
+        }
+        if (!tx.commit()) { error = "could not commit a batch"; return -1; }
     }
     // Promote: the old current key stays as `prev` for values written by a worker that had loaded the old key.
     std::string old_wrapped, next_wrapped;
@@ -676,27 +638,27 @@ inline long long rotate_site_key(sqlite3* main_db, const std::string& domain, st
         Stmt s(main_db, "SELECT wrapped_key, wrapped_next FROM crm_sites WHERE site_domain = ?");
         if (!s) { error = "database error"; return -1; }
         s.text(1, domain);
-        if (s.step() != SQLITE_ROW) { error = "site not found"; return -1; }
+        if (!s.row()) { error = "site not found"; return -1; }
         old_wrapped = s.col_blob(0); next_wrapped = s.col_blob(1);
     }
     Stmt u(main_db, "UPDATE crm_sites SET wrapped_prev = ?, prev_gen = dek_gen, wrapped_key = ?, dek_gen = next_gen,"
-                    " wrapped_next = x'', next_gen = 0, updated_at = ? WHERE site_domain = ? AND wrapped_next <> x''");
+                    " wrapped_next = " + store::sql::empty_blob() + ", next_gen = 0, updated_at = ? WHERE site_domain = ? AND wrapped_next <> " + store::sql::empty_blob());
     if (!u) { error = "database error"; return -1; }
     u.blob(1, old_wrapped); u.blob(2, next_wrapped); u.text(3, api::now_string()); u.text(4, domain);
-    if (u.step() != SQLITE_DONE) { error = "could not promote the new key"; return -1; }
+    if (!u.run()) { error = "could not promote the new key"; return -1; }
     return processed;
 }
 
 // Re-wraps every site's data key under the current master key. Returns rewrapped; `unreadable` counts rows whose
 // master key version is not available.
-inline int rewrap_all(sqlite3* main_db, int& unreadable) {
+inline int rewrap_all(store::Handle main_db, int& unreadable) {
     unreadable = 0;
     struct Row { std::string domain, wrapped, next, prev, index; int gen, next_gen, prev_gen; };
     std::vector<Row> rows;
     {
         Stmt s(main_db, "SELECT site_domain, wrapped_key, dek_gen, wrapped_next, next_gen, wrapped_prev, prev_gen, wrapped_index FROM crm_sites");
         if (!s) return 0;
-        while (s.step() == SQLITE_ROW)
+        while (s.row())
             rows.push_back({s.col_text(0), s.col_blob(1), s.col_blob(3), s.col_blob(5), s.col_blob(7), static_cast<int>(s.col_i64(2)),
                             static_cast<int>(s.col_i64(4)), static_cast<int>(s.col_i64(6))});
     }
@@ -716,21 +678,28 @@ inline int rewrap_all(sqlite3* main_db, int& unreadable) {
         Stmt u(main_db, "UPDATE crm_sites SET wrapped_key = ?, wrapped_next = ?, wrapped_prev = ?, wrapped_index = ?, updated_at = ? WHERE site_domain = ?");
         if (!u) continue;
         u.blob(1, a); u.blob(2, b); u.blob(3, c); u.blob(4, d); u.text(5, api::now_string()); u.text(6, r.domain);
-        if (u.step() == SQLITE_DONE) ++done;
+        if (u.run()) ++done;
     }
     return done;
 }
 
-// Deletes the site's database files and its wrapped keys: copies that remain can no longer be decrypted.
-inline bool erase_site(sqlite3* main_db, const std::string& domain) {
-    std::string file = site_file(domain);
+// Deletes the site's records, their indexes, its forms and its wrapped keys in one transaction: any copy that remains
+// (a backup, a leftover page) can no longer be decrypted. The audit entries stay. A pre-migration per-site file, if
+// one is still around, is removed too.
+inline bool erase_site(store::Handle main_db, const std::string& domain) {
+    Tx tx(main_db);
+    if (!tx.ok) return false;
+    for (const char* sql : {"DELETE FROM crm_rec_index WHERE site_domain = ?", "DELETE FROM crm_records WHERE site_domain = ?",
+                            "DELETE FROM crm_sites WHERE site_domain = ?", "DELETE FROM crm_forms WHERE site_domain = ?"}) {
+        Stmt d(main_db, sql);
+        if (!d) return false;
+        d.text(1, domain);
+        if (!d.run()) return false;
+    }
+    if (!tx.commit()) return false;
     std::error_code ec;
+    std::string file = site_file(domain);
     for (const char* suffix : {"", "-wal", "-shm"}) std::filesystem::remove(file + suffix, ec);
-    Stmt a(main_db, "DELETE FROM crm_sites WHERE site_domain = ?");
-    Stmt b(main_db, "DELETE FROM crm_forms WHERE site_domain = ?");
-    if (!a || !b) return false;
-    a.text(1, domain); a.step();
-    b.text(1, domain); b.step();
     return true;
 }
 

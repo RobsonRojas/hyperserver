@@ -1,0 +1,8 @@
+[Unit]
+Description=Verify the newest Superserver Postgres backup by restoring it
+After=network.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/superserver-backup
+ExecStart=/usr/local/sbin/verify-backup-postgres.sh

@@ -20,6 +20,7 @@
 #include <string>
 
 #include "api.h"
+#include "store.h"
 #include "jobs.h"
 
 namespace analytics {
@@ -140,39 +141,38 @@ inline void record_view(const std::string& domain, const std::string& path, cons
     if (norm_path.size() > 256) norm_path = norm_path.substr(0, 256);
     std::string ref = referrer_class(referer, domain);
     std::string visitor = visitor_hash(client_ip);
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(conn.db,
-        "INSERT INTO analytics_events (site_domain, path, referrer_class, device_class, visitor_hash, day, created_at)"
-        " VALUES (?,?,?,?,?,?,?)", -1, &st, nullptr);
+    store::Stmt st;
+    st.prepare(conn.db, "INSERT INTO analytics_events (site_domain, path, referrer_class, device_class, visitor_hash, day, created_at)"
+        " VALUES (?,?,?,?,?,?,?)");
     std::string now = api::now_string();
-    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, norm_path.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 3, ref.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, device.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 5, visitor.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 6, utc_day(api::now_epoch()));
-    sqlite3_bind_text(st, 7, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.bind(1, domain);
+    st.bind(2, norm_path);
+    st.bind(3, ref);
+    st.bind(4, device);
+    st.bind(5, visitor);
+    st.bind(6, utc_day(api::now_epoch()));
+    st.bind(7, now);
+    st.run();
+    st.finalize();
 }
 
 // Summarises completed days into analytics_daily and removes raw events older than 48 hours. Runs in a
 // runner (routes::lead_worker_tick), so it never forks from the master. Counts only: no visitor hash is kept.
-inline void rollup_once(sqlite3* db) {
+inline void rollup_once(store::Handle db) {
     long long today = utc_day(api::now_epoch());
-    jobs::exec(db, "BEGIN IMMEDIATE");
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db,
-        "INSERT OR REPLACE INTO analytics_daily (site_domain, day, path, referrer_class, device_class, views, visitors)"
+    store::begin_write(db);
+    store::Stmt st;
+    st.prepare(db, store::sql::upsert("analytics_daily (site_domain, day, path, referrer_class, device_class, views, visitors)"
         " SELECT site_domain, day, path, referrer_class, device_class, COUNT(*), COUNT(DISTINCT visitor_hash)"
-        " FROM analytics_events WHERE day < ? GROUP BY site_domain, day, path, referrer_class, device_class", -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, today);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
-    sqlite3_prepare_v2(db, "DELETE FROM analytics_events WHERE created_at < datetime('now', '-48 hours')", -1, &st, nullptr);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
-    jobs::exec(db, "COMMIT");
+        " FROM analytics_events WHERE day < ? GROUP BY site_domain, day, path, referrer_class, device_class",
+        "site_domain, day, path, referrer_class, device_class", "views, visitors"));
+    st.bind(1, today);
+    st.run();
+    st.finalize();
+    st.prepare(db, "DELETE FROM analytics_events WHERE created_at < " + store::sql::ago("48 hours"));
+    st.run();
+    st.finalize();
+    store::commit(db);
 }
 
 }  // namespace analytics

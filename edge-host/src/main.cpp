@@ -29,7 +29,7 @@
 #include "auth.h"
 #include "deploy.h"
 #include "../vendor/nlohmann/json.hpp"
-#include <sqlite_orm/sqlite_orm.h>
+#include "repo.h"
 
 #define PORT 8080
 #define NUM_WORKERS 4
@@ -221,93 +221,9 @@ void serve_static_file(int client_fd, const std::string& filepath, const std::st
 
 using json = nlohmann::json;
 
-inline auto init_db() {
-    using namespace sqlite_orm;
-    auto storage = make_storage("hosting_admin.sqlite",
-                        make_table("schema_migrations",
-                                   make_column("version", &SchemaMigration::version, primary_key())),
-                        make_table("schema_seeds",
-                                   make_column("version", &SchemaSeed::version, primary_key())),
-                        make_table("roles",
-                                   make_column("id", &Role::id, primary_key().autoincrement()),
-                                   make_column("name", &Role::name)),
-                        make_table("users",
-                                   make_column("id", &User::id, primary_key().autoincrement()),
-                                   make_column("username", &User::username),
-                                   make_column("password_hash", &User::password_hash),
-                                   make_column("password_salt", &User::password_salt),
-                                   make_column("role_id", &User::role_id),
-                                   make_column("email", &User::email),
-                                   make_column("created_at", &User::created_at),
-                                   make_column("account_type", &User::account_type),
-                                   make_column("parent_account_id", &User::parent_account_id)),
-                        make_table("applications",
-                                   make_column("id", &Application::id, primary_key().autoincrement()),
-                                   make_column("name", &Application::name),
-                                   make_column("domain", &Application::domain),
-                                   make_column("user_id", &Application::user_id),
-                                   make_column("created_at", &Application::created_at)),
-                        make_table("sessions",
-                                   // The physical column keeps its original name
-                                   // ("token") but now stores a hash of the token.
-                                   make_column("token", &Session::token_hash, primary_key()),
-                                   make_column("user_id", &Session::user_id),
-                                   make_column("expires_at", &Session::expires_at),
-                                   make_column("surface", &Session::surface, default_value(""))),
-                        make_table("password_resets",
-                                   make_column("id", &PasswordReset::id, primary_key().autoincrement()),
-                                   make_column("user_id", &PasswordReset::user_id),
-                                   make_column("token", &PasswordReset::token),
-                                   make_column("token_hash", &PasswordReset::token_hash),
-                                   make_column("expires_at", &PasswordReset::expires_at),
-                                   make_column("used", &PasswordReset::used),
-                                   make_column("created_at", &PasswordReset::created_at),
-                                   make_column("used_at", &PasswordReset::used_at)),
-                        make_table("user_sites",
-                                   make_column("id", &UserSite::id, primary_key().autoincrement()),
-                                   make_column("user_id", &UserSite::user_id),
-                                   make_column("name", &UserSite::name),
-                                   make_column("domain", &UserSite::domain),
-                                   make_column("template", &UserSite::template_name),
-                                   make_column("created_at", &UserSite::created_at),
-                                   make_column("content_version", &UserSite::content_version)),
-                        make_table("consents",
-                                   make_column("id", &Consent::id, primary_key().autoincrement()),
-                                   make_column("user_id", &Consent::user_id),
-                                   make_column("consent_type", &Consent::consent_type),
-                                   make_column("granted_at", &Consent::granted_at),
-                                   make_column("ip", &Consent::ip),
-                                   make_column("user_agent", &Consent::user_agent)),
-                        make_table("custom_domains",
-                                   make_column("id", &CustomDomain::id, primary_key().autoincrement()),
-                                   make_column("user_id", &CustomDomain::user_id),
-                                   make_column("site_id", &CustomDomain::site_id),
-                                   make_column("domain", &CustomDomain::domain, unique()),
-                                   make_column("created_at", &CustomDomain::created_at),
-                                   make_column("verification_status", &CustomDomain::verification_status),
-                                   make_column("verification_token", &CustomDomain::verification_token),
-                                   make_column("verification_method", &CustomDomain::verification_method),
-                                   make_column("verified_at", &CustomDomain::verified_at),
-                                   make_column("last_checked_at", &CustomDomain::last_checked_at),
-                                   make_column("grace_until", &CustomDomain::grace_until)),
-                        make_table("content_audit",
-                                   make_column("id", &ContentAudit::id, primary_key().autoincrement()),
-                                   make_column("site_id", &ContentAudit::site_id),
-                                   make_column("actor_id", &ContentAudit::actor_id),
-                                   make_column("fields_json", &ContentAudit::fields_json),
-                                   make_column("version", &ContentAudit::version),
-                                   make_column("source", &ContentAudit::source),
-                                   make_column("created_at", &ContentAudit::created_at)),
-                        make_table("domain_audit",
-                                   make_column("id", &DomainAudit::id, primary_key().autoincrement()),
-                                   make_column("domain", &DomainAudit::domain),
-                                   make_column("action", &DomainAudit::action),
-                                   make_column("actor_user_id", &DomainAudit::actor_user_id),
-                                   make_column("reason", &DomainAudit::reason),
-                                   make_column("created_at", &DomainAudit::created_at)));
-    // Runners and the master share the file: wait for the write lock instead of failing. Set on
-    // every connection the storage opens: a PRAGMA run once here is lost when the storage is moved.
-    storage.on_open = [](sqlite3* db) { sqlite3_busy_timeout(db, 5000); };
+// The platform database, shared by this process (and reopened by each forked worker on first use).
+inline orm::Storage& init_db() {
+    static orm::Storage storage("hosting_admin.sqlite");
     return storage;
 }
 
@@ -543,7 +459,19 @@ void worker_process(int server_fd, int worker_slot) {
             std::string engine_dir = api::engine_dir();
             std::string admin_dir = api::admin_dir();
 
-            auto db = init_db();
+            auto& db = init_db();
+
+            // Read-only maintenance (openspec: migrate-sqlite-to-postgres, 9.1): everything that could write is refused
+            // with a clear answer. Reads (published sites, health, metrics, the panel's GETs) keep working, and a client
+            // that retries (a payment webhook, a browser) will be served once maintenance ends.
+            if (store::read_only() && method != "GET" && method != "HEAD" && method != "OPTIONS") {
+                const std::string body = "{\"error\":\"the platform is in read-only maintenance, try again shortly\"}";
+                api::record_raw_response(503, body.size());
+                api::send_response(new_socket, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Type: application/json\r\n"
+                                               "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                close(new_socket);
+                continue;
+            }
 
             // Signed deploy webhook. It is authenticated by an HMAC signature
             // over "<timestamp>.<body>" (not by a session token), so it must be
@@ -603,7 +531,7 @@ void worker_process(int server_fd, int worker_slot) {
                 api::record_raw_response(200, body.length());
                 api::send_response(new_socket, res);
             } else if (path.find("/api/applications") == 0) {
-                auto db = init_db();
+                auto& db = init_db();
                 User app_user{};
                 if (!routes::auth_user(db, auth_token, app_user)) {
                     api::send_response(new_socket, error_response(401, "Unauthorized", "Não autorizado"));
@@ -615,7 +543,7 @@ void worker_process(int server_fd, int worker_slot) {
                     if (method == "GET") {
                         auto apps = is_admin 
                             ? db.get_all<Application>() 
-                            : db.get_all<Application>(sqlite_orm::where(sqlite_orm::c(&Application::user_id) == user_id));
+                            : db.get_all<Application>(orm::where(orm::c(&Application::user_id) == user_id));
                         
                         json j_apps = json::array();
                         for (auto& app : apps) {
@@ -644,7 +572,7 @@ void worker_process(int server_fd, int worker_slot) {
                             if (is_admin) {
                                 db.remove<Application>(app_id);
                             } else {
-                                auto apps = db.get_all<Application>(sqlite_orm::where(sqlite_orm::c(&Application::id) == app_id && sqlite_orm::c(&Application::user_id) == user_id));
+                                auto apps = db.get_all<Application>(orm::where(orm::c(&Application::id) == app_id && orm::c(&Application::user_id) == user_id));
                                 if (!apps.empty()) {
                                     db.remove<Application>(app_id);
                                 }
@@ -731,7 +659,7 @@ void worker_process(int server_fd, int worker_slot) {
                 std::string serve_domain = host;
                 if (!host.empty()) {
                     auto bindings = db.get_all<CustomDomain>(
-                        sqlite_orm::where(sqlite_orm::c(&CustomDomain::domain) == host));
+                        orm::where(orm::c(&CustomDomain::domain) == host));
                     if (!bindings.empty()) {
                         const CustomDomain& bound = bindings.front();
                         serve_domain = "";
@@ -768,6 +696,15 @@ void worker_process(int server_fd, int worker_slot) {
         }
         
         close(new_socket);
+        } catch (const store::Unavailable& e) {
+            // The database did not answer: nothing was half written (a lost connection rolls back) and the next request
+            // reconnects by itself. Tell the client when to try again.
+            std::cerr << "database unavailable: " << e.what() << std::endl;
+            const std::string body = "{\"error\":\"database unavailable\"}";
+            api::record_raw_response(503, body.size());
+            api::send_response(new_socket, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Type: application/json\r\n"
+                                           "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+            close(new_socket);
         } catch (const std::exception& e) {
             std::cerr << "request failed: " << e.what() << std::endl;
             api::error(new_socket, 500, "internal error");
@@ -777,18 +714,51 @@ void worker_process(int server_fd, int worker_slot) {
 }
 
 
-int main() {
+int main(int argc, char** argv) {
+    // `edge_host --init-schema`: create the tables, apply the migrations and seeds, then exit. The Postgres
+    // deployment uses it on a scratch SQLite directory and copies the result with ops/pg_migrate.py.
+    const bool init_schema_only = argc > 1 && std::string(argv[1]) == "--init-schema";
+    // `edge_host --check-lease <resource> <owner> <token>`: asked by the site engine right before it publishes
+    // (openspec: plan-scale-out, 4.2). Exit 0 when the lease is still current, 3 when it is not, 4 when the
+    // database could not answer.
+    if (argc == 5 && std::string(argv[1]) == "--check-lease") {
+        jobs::Db conn;
+        if (!conn) return 4;
+        locks::Lease lease;
+        lease.held = true;
+        lease.resource = argv[2];
+        lease.owner = argv[3];
+        lease.token = std::atoll(argv[4]);
+        return locks::valid(conn.db, lease) ? 0 : 3;
+    }
     // A child process that exits before reading its stdin must not kill the server with SIGPIPE.
     signal(SIGPIPE, SIG_IGN);
     load_dotenv("../../.env");
 
+    // The metadata backend decides where the platform database lives. An unknown value, or Postgres that does not
+    // answer, stops the start instead of silently running on something else (openspec: plan-scale-out, 5.1).
+    {
+        const char* backend = getenv("METADATA_BACKEND");
+        if (backend && *backend && std::string(backend) != "sqlite" && std::string(backend) != "postgres") {
+            std::cerr << "METADATA_BACKEND=" << backend << " is not supported: use sqlite or postgres (see docs/cluster.md)" << std::endl;
+            return EXIT_FAILURE;
+        }
+        if (store::configured_backend() == store::Backend::Postgres) {
+            jobs::Db probe;
+            if (!probe) {
+                std::cerr << "METADATA_BACKEND=postgres but the database is not reachable: check PG_DSN (and PG_SCHEMA)" << std::endl;
+                return EXIT_FAILURE;
+            }
+        }
+    }
+
     // WAL lets readers and writers in different processes (master, workers, runners) overlap
     // instead of failing with 'database is locked'. The mode persists in the database file.
     if (jobs::Db wal = jobs::Db()) {
-        sqlite3_exec(wal.db, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
+        store::exec(wal.db, "PRAGMA journal_mode=WAL");
     }
     // Task 1.2: Establish initial SQLite connection
-    auto db = init_db();
+    auto& db = init_db();
     db.sync_schema();
     
     // Task 2.1: Run migrations
@@ -800,6 +770,10 @@ int main() {
     std::string seed_dir = api::seeds_dir();
     if (!seed_dir.empty()) run_seeds(db, seed_dir);
     else std::cerr << "Warning: seeds directory not found" << std::endl;
+    if (init_schema_only) {
+        std::cout << "schema initialised" << std::endl;
+        return 0;
+    }
 
     // LGPD retention: purge expired single-use password reset tokens.
     routes::run_retention(db);
@@ -818,7 +792,7 @@ int main() {
                   << std::endl;
     } else {
         // Ensure 'admin' role exists
-        auto roles = db.get_all<Role>(sqlite_orm::where(sqlite_orm::c(&Role::name) == "admin"));
+        auto roles = db.get_all<Role>(orm::where(orm::c(&Role::name) == "admin"));
         int admin_role_id = -1;
         if (roles.empty()) {
             admin_role_id = db.insert(Role{-1, "admin"});
@@ -826,7 +800,7 @@ int main() {
             admin_role_id = roles.front().id;
         }
 
-        auto users = db.get_all<User>(sqlite_orm::where(sqlite_orm::c(&User::username) == std::string(admin_user)));
+        auto users = db.get_all<User>(orm::where(orm::c(&User::username) == std::string(admin_user)));
         if (users.empty()) {
             std::cout << "Seeding super user: " << admin_user << std::endl;
             std::string admin_salt = api::random_salt();
@@ -903,14 +877,8 @@ int main() {
     api::metrics_bind(metrics);
     // Global rate-limit table, shared by all workers (productionize-runtime-p1, 3.1).
     api::rate_limit_bind(api::rate_limit_create());
-    // Backends (openspec: plan-scale-out, 5.1). Only the embedded database is implemented; asking for another one
-    // stops the start instead of silently running on SQLite.
+    // Backends (openspec: plan-scale-out, 5.1). The metadata backend was already checked at the top of main().
     {
-        const char* backend = getenv("METADATA_BACKEND");
-        if (backend && *backend && std::string(backend) != "sqlite") {
-            std::cerr << "METADATA_BACKEND=" << backend << " is not implemented: only sqlite is supported (see docs/cluster.md)" << std::endl;
-            return EXIT_FAILURE;
-        }
         const char* limiter = getenv("RATE_LIMIT_BACKEND");
         if (limiter && std::string(limiter) == "db") {
             // Nodes that share this database share the limit. Each process opens its own connection on first use.
@@ -927,7 +895,6 @@ int main() {
     // CRM (openspec: add-crm-module): needs a valid master key; without one only the CRM stays off.
     if (api::env_flag("CRM_ENABLED", true)) {
         if (!crm::master().ok) std::cerr << "CRM is off: " << crm::master().error << std::endl;
-        else if (!crm::ensure_data_dir()) std::cerr << "CRM is off: cannot create the data directory " << crm::data_dir() << std::endl;
         else std::cout << "CRM is on (master key version " << crm::master().cur_ver << ")" << std::endl;
     }
 
@@ -971,7 +938,7 @@ int main() {
     std::thread([]() {
         // One storage handle for the life of this thread. Reopening it on every pass makes SQLite
         // checkpoint the WAL each time, and that competes with the workers and runners for the lock.
-        std::optional<decltype(init_db())> recheck_db;
+        orm::Storage& recheck_db = init_db();
         while (true) {
             long interval = domain_verify::recheck_interval_seconds();
             // Up to 10% jitter so restarts do not align every deployment's checks.
@@ -979,8 +946,7 @@ int main() {
                                             (interval / 10 + 1));
             std::this_thread::sleep_for(std::chrono::seconds(interval + jitter));
             try {
-                if (!recheck_db) recheck_db.emplace(init_db());
-                int checked = routes::recheck_verified_domains(*recheck_db);
+                int checked = routes::recheck_verified_domains(recheck_db);
                 std::cout << "domain re-check: " << checked << " verified domain(s) checked" << std::endl;
             } catch (const std::exception& e) {
                 std::cerr << "domain re-check failed: " << e.what() << std::endl;

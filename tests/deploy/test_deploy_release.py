@@ -28,7 +28,14 @@ STUB = textwrap.dedent("""\
     #!/usr/bin/env python3
     # Stand-in for edge_host: answers /healthz, honours injected boot failures.
     import http.server, os, socketserver, sys
-    shared = os.getcwd()
+    # `--init-schema` (used by ops/pg_init.sh) is delegated to the real edge when the test provides one.
+    if len(sys.argv) > 1 and sys.argv[1] == "--init-schema":
+        real = os.environ.get("REAL_EDGE_HOST")
+        if not real:
+            sys.exit(3)
+        os.execv(real, [real, "--init-schema"])
+    # releases/<sha>/edge-host/edge_host -> <app>/shared, wherever the process was started from
+    shared = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))), "shared")
     port = int(os.environ["EDGE_PORT"])
     live = int(open(os.path.join(shared, "deploy.conf")).read().split("=")[1].split()[0])
     sha = os.path.basename(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
@@ -71,6 +78,9 @@ FAKECTL = textwrap.dedent("""\
                 pass
             os.remove(pid_file)
     if action == "stop":
+        if os.environ.get("FAKECTL_KILL_PARENT") == "1":
+            os.kill(os.getppid(), signal.SIGKILL)   # the deploy dies at the moment it would stop the live service,
+            sys.exit(0)                             # before anything is stopped
         stop()
     elif action == "start":
         env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""),
@@ -141,13 +151,20 @@ class DeployCase(unittest.TestCase):
                 "SERVICE": "superserver-edge", "SKIP_BUILD": "1", "HEALTH_TIMEOUT": "10",
                 "SYSTEMCTL": self.fakectl, "LIVE_PORT": str(self.live), "HEALTH_PORT": str(self.live)}
 
+    def run_script(self, args, env=None, timeout=120):
+        """Runs a script with its output in files, not pipes: the live service it starts inherits the descriptors and
+        would otherwise keep the pipes open long after the script has finished."""
+        out_path, err_path = os.path.join(self.tmp, "run.out"), os.path.join(self.tmp, "run.err")
+        with open(out_path, "w") as out, open(err_path, "w") as err:
+            proc = subprocess.run(args, env=env or self.env(), stdout=out, stderr=err, timeout=timeout)
+        with open(out_path) as out, open(err_path) as err:
+            return subprocess.CompletedProcess(args, proc.returncode, out.read(), err.read())
+
     def deploy(self, sha):
-        return subprocess.run(["bash", DEPLOY, sha], env=self.env(),
-                              capture_output=True, text=True, timeout=120)
+        return self.run_script(["bash", DEPLOY, sha])
 
     def rollback(self, *args):
-        return subprocess.run(["bash", ROLLBACK, *args], env=self.env(),
-                              capture_output=True, text=True, timeout=120)
+        return self.run_script(["bash", ROLLBACK, *args])
 
     def current(self):
         path = os.path.join(self.app, "current")
@@ -230,6 +247,129 @@ class DeployTests(DeployCase):
         result = subprocess.run(["bash", DEPLOY, "not-a-sha"], env=self.env(),
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 64)
+
+
+PG_CONTAINER = os.environ.get("PG_TEST_CONTAINER")
+REAL_EDGE = os.path.join(REPO, "edge-host", "edge_host")
+
+
+@unittest.skipUnless(PG_CONTAINER and os.path.exists(REAL_EDGE), "PG_TEST_CONTAINER and a built edge_host are needed")
+class PostgresDeployTests(DeployCase):
+    """The database step of ops/deploy-release.sh (openspec: migrate-sqlite-to-postgres, 8.2, 8.4)."""
+
+    def setUp(self):
+        super().setUp()
+        import uuid
+        self.db = "dep_" + uuid.uuid4().hex[:8]
+        self.wrap = f"docker exec -i {PG_CONTAINER} psql -U postgres"
+        subprocess.run(["docker", "exec", PG_CONTAINER, "psql", "-U", "postgres", "-qAt", "-c", f"CREATE DATABASE {self.db}"], check=True, capture_output=True)
+        self.dsn = f"postgresql://postgres:test@localhost:5432/{self.db}"     # as seen from inside the container
+        with open(self.shared("deploy.conf"), "w") as fh:
+            fh.write(f"HEALTH_PORT={self.live}\nDB_BACKEND=postgres\n")
+        self.write_dsn(self.dsn)
+        # the source tree carries the Postgres tooling and the project's real migrations and seeds
+        os.makedirs(os.path.join(self.source, "ops"), exist_ok=True)
+        for f in ("pg_migrate.py", "pg_init.sh"):
+            shutil.copy(os.path.join(REPO, "ops", f), os.path.join(self.source, "ops", f))
+        shutil.rmtree(os.path.join(self.source, "edge-host", "migrations"))
+        shutil.copytree(os.path.join(REPO, "edge-host", "migrations"), os.path.join(self.source, "edge-host", "migrations"))
+        shutil.rmtree(os.path.join(self.source, "edge-host", "seeds"))
+        shutil.copytree(os.path.join(REPO, "edge-host", "seeds"), os.path.join(self.source, "edge-host", "seeds"))
+
+    def tearDown(self):
+        subprocess.run(["docker", "exec", PG_CONTAINER, "psql", "-U", "postgres", "-qAt", "-c", f"DROP DATABASE IF EXISTS {self.db} WITH (FORCE)"], capture_output=True)
+        super().tearDown()
+
+    def write_dsn(self, dsn):
+        path = self.shared("pg-migrate.dsn")
+        with open(path, "w") as fh:
+            fh.write(dsn)
+        os.chmod(path, 0o600)
+
+    def env(self):
+        return {**super().env(), "PSQL": self.wrap, "PG_PSQL": self.wrap, "REAL_EDGE_HOST": REAL_EDGE}
+
+    def q(self, sql):
+        r = subprocess.run(["docker", "exec", PG_CONTAINER, "psql", "-U", "postgres", "-d", self.db, "-qAt", "-c", sql], capture_output=True, text=True)
+        return r.stdout.strip()
+
+    def test_first_deploy_creates_the_schema_applies_it_once_and_switches(self):
+        r = self.deploy(self.sha_a)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.current(), self.sha_a)
+        self.assertEqual(self.q("select to_regclass('ss_sqlite_schema') is not null"), "t")
+        self.assertEqual(self.q("select count(*) from schema_migrations"), str(len(os.listdir(os.path.join(REPO, "edge-host", "migrations")))))
+        self.assertGreater(int(self.q("select count(*) from roles")), 0)                     # the seeds ran
+        self.assertFalse(os.path.exists(self.shared("hosting_admin.sqlite")), "the candidate must never write the real database")
+        self.assertIn("database step ok", open(self.shared("logs", "deploy.log")).read())
+
+    def test_a_later_release_applies_only_its_new_migration(self):
+        self.assertEqual(self.deploy(self.sha_a).returncode, 0)
+        before = self.q("select count(*) from schema_migrations")
+        with open(os.path.join(self.source, "edge-host", "migrations", "990_new_feature.sql"), "w") as fh:
+            fh.write("CREATE TABLE IF NOT EXISTS new_feature (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);\n")
+        self.set_source_binary(self.sha_b)
+        r = self.deploy(self.sha_b)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.current(), self.sha_b)
+        self.assertEqual(int(self.q("select count(*) from schema_migrations")), int(before) + 1)
+        self.assertEqual(self.q("select to_regclass('new_feature') is not null"), "t")
+        # rolling the code back leaves the (additive) schema as it is, and the old release keeps serving
+        self.assertEqual(self.rollback().returncode, 0)
+        self.assertEqual(self.current(), self.sha_a)
+        self.assertEqual(healthz(self.live), "ok")
+
+    def test_redeploying_the_same_state_changes_nothing(self):
+        self.assertEqual(self.deploy(self.sha_a).returncode, 0)
+        rows = self.q("select count(*) from schema_migrations")
+        self.set_source_binary(self.sha_b)
+        self.assertEqual(self.deploy(self.sha_b).returncode, 0)
+        self.assertEqual(self.q("select count(*) from schema_migrations"), rows)
+
+    def test_postgres_down_stops_the_deploy_before_the_switch(self):
+        self.assertEqual(self.deploy(self.sha_a).returncode, 0)
+        self.write_dsn("postgresql://postgres:test@localhost:1/nowhere?connect_timeout=2")
+        self.set_source_binary(self.sha_b)
+        r = self.deploy(self.sha_b)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Postgres does not answer", r.stdout)
+        self.assertEqual(self.current(), self.sha_a)
+        self.assertEqual(healthz(self.live), "ok")
+        self.assertFalse(os.path.exists(os.path.join(self.app, "releases", self.sha_b)))
+
+    def test_a_failing_migration_is_rolled_back_and_the_old_release_keeps_serving(self):
+        self.assertEqual(self.deploy(self.sha_a).returncode, 0)
+        with open(os.path.join(self.source, "edge-host", "migrations", "990_half.sql"), "w") as fh:
+            fh.write("CREATE TABLE IF NOT EXISTS half_done (id INTEGER PRIMARY KEY);\nINSERT INTO table_that_does_not_exist VALUES (1);\n")
+        self.set_source_binary(self.sha_b)
+        r = self.deploy(self.sha_b)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.current(), self.sha_a)
+        self.assertEqual(healthz(self.live), "ok")
+        self.assertEqual(self.q("select to_regclass('half_done') is null"), "t")             # nothing of it was applied
+        self.assertEqual(self.q("select count(*) from schema_migrations where version = '990_half.sql'"), "0")
+
+    def test_a_deploy_killed_after_the_schema_step_leaves_the_old_release_and_a_rerun_completes(self):
+        self.assertEqual(self.deploy(self.sha_a).returncode, 0)
+        with open(os.path.join(self.source, "edge-host", "migrations", "990_new_feature.sql"), "w") as fh:
+            fh.write("CREATE TABLE IF NOT EXISTS new_feature (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);\n")
+        self.set_source_binary(self.sha_b)
+        killed = self.run_script(["bash", DEPLOY, self.sha_b], env={**self.env(), "FAKECTL_KILL_PARENT": "1"})
+        self.assertNotEqual(killed.returncode, 0)                                             # it never finished
+        self.assertEqual(self.q("select to_regclass('new_feature') is not null"), "t")       # the schema step had completed
+        self.assertEqual(self.current(), self.sha_a)                                          # but the traffic did not move
+        self.assertEqual(healthz(self.live), "ok")
+        r = self.deploy(self.sha_b)                                                           # the same deploy, again
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.current(), self.sha_b)
+        self.assertEqual(self.q("select count(*) from schema_migrations where version = '990_new_feature.sql'"), "1")
+
+    def test_postgres_backend_without_the_dsn_file_is_refused(self):
+        os.remove(self.shared("pg-migrate.dsn"))
+        r = self.deploy(self.sha_a)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("not readable", r.stdout)
+        self.assertIsNone(self.current())
 
 
 if __name__ == "__main__":

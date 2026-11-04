@@ -9,12 +9,20 @@
 #   current           symlink to the active release
 #
 # Order: build -> stage release -> candidate boot on HEALTH_PORT+1 (runs the migrations
-# against the shared database without touching the live service) -> switch -> health check
-# -> rollback to the previous release if the switch fails.
+# against the shared database without touching the live service) -> [Postgres: database step]
+# -> switch -> health check -> rollback to the previous release if the switch fails.
 #
-# The script never reads or writes /etc/superserver/edge.env, and never writes the
+# The script never reads or writes /etc/superserver/edge.env. With SQLite it never writes the
 # database itself. The candidate runs with a minimal environment (no secrets): it only
 # proves that the release boots and answers /healthz.
+#
+# Postgres (openspec: migrate-sqlite-to-postgres, 8.2). Set DB_BACKEND=postgres in shared/deploy.conf and put the
+# connection string of a role allowed to change the schema (not the runtime role) in shared/pg-migrate.dsn, mode 0600.
+# The candidate then boots in a throwaway directory (it proves the binary and the migration files, and never touches
+# the real database). The database step checks that Postgres answers, creates the schema if the database is empty
+# (ops/pg_init.sh) and applies the pending migrations once, under a global lock (ops/pg_migrate.py migrate).
+# Migrations are additive, so the release that is serving keeps working while the new one is prepared. If this step
+# fails the deploy stops before the switch and the live service is untouched.
 set -euo pipefail
 
 SHA="${1:-}"
@@ -50,6 +58,10 @@ log() {
 HEALTH_PORT="${HEALTH_PORT:-$( [ -f "$SHARED/deploy.conf" ] && grep -E '^HEALTH_PORT=' "$SHARED/deploy.conf" | cut -d= -f2 || true )}"
 HEALTH_PORT="${HEALTH_PORT:-8080}"
 CANDIDATE_PORT=$((HEALTH_PORT + 1))
+DB_BACKEND="${DB_BACKEND:-$( [ -f "$SHARED/deploy.conf" ] && grep -E '^DB_BACKEND=' "$SHARED/deploy.conf" | cut -d= -f2 || true )}"
+DB_BACKEND="${DB_BACKEND:-sqlite}"
+PG_MIGRATE_DSN_FILE="${PG_MIGRATE_DSN_FILE:-$SHARED/pg-migrate.dsn}"
+PSQL="${PSQL:-psql}"
 
 healthy() { # healthy <port> <timeout-seconds>
   local port="$1" deadline=$(( $(date +%s) + $2 ))
@@ -80,6 +92,9 @@ cp "$SOURCE_DIR/edge-host/edge_host" "$STAGING/edge-host/edge_host"
 [ -f "$SOURCE_DIR/edge-host/brotli_compress" ] && cp "$SOURCE_DIR/edge-host/brotli_compress" "$STAGING/edge-host/brotli_compress" || true
 cp -r "$SOURCE_DIR/edge-host/migrations" "$STAGING/edge-host/migrations"
 cp -r "$SOURCE_DIR/edge-host/seeds" "$STAGING/edge-host/seeds"
+# The Postgres tooling travels with the release (only needed, and checked, when DB_BACKEND=postgres).
+mkdir -p "$STAGING/ops"
+for f in pg_migrate.py pg_init.sh; do [ -f "$SOURCE_DIR/ops/$f" ] && cp "$SOURCE_DIR/ops/$f" "$STAGING/ops/$f" || true; done
 cp -r "$SOURCE_DIR/admin-panel" "$STAGING/admin-panel"
 cp -r "$SOURCE_DIR/ai-landing-engine" "$STAGING/ai-landing-engine"
 rm -rf "$STAGING/ai-landing-engine/output"
@@ -93,7 +108,13 @@ mv "$STAGING" "$TARGET"
 #    This runs the migrations on the shared database before the live service is touched.
 log "starting candidate on port $CANDIDATE_PORT"
 CAND_PID_FILE="$STATE/candidate.pid"
-(cd "$SHARED" && exec env -i PATH="$PATH" HOME="$HOME" EDGE_PORT="$CANDIDATE_PORT" EDGE_BIND=127.0.0.1 \
+CAND_DIR="$SHARED"
+if [ "$DB_BACKEND" = "postgres" ]; then
+  # Never the real database: a throwaway directory, so the candidate's SQLite (and its migrations) are discarded.
+  CAND_DIR="$SHARED/candidate-scratch"
+  rm -rf "$CAND_DIR" && mkdir -p "$CAND_DIR"
+fi
+(cd "$CAND_DIR" && exec env -i PATH="$PATH" HOME="$HOME" EDGE_PORT="$CANDIDATE_PORT" EDGE_BIND=127.0.0.1 \
   setsid "$TARGET/edge-host/edge_host") > "$SHARED/logs/candidate.log" 2>&1 &
 echo $! > "$CAND_PID_FILE"
 stop_candidate() {
@@ -109,7 +130,31 @@ if ! healthy "$CANDIDATE_PORT" "$HEALTH_TIMEOUT"; then
   exit 1
 fi
 stop_candidate
+[ "$CAND_DIR" != "$SHARED" ] && rm -rf "$CAND_DIR"
 log "candidate healthy"
+
+# 3b) Database step (Postgres). Everything here happens before the switch: a failure leaves the live service as it was.
+if [ "$DB_BACKEND" = "postgres" ]; then
+  if [ ! -r "$PG_MIGRATE_DSN_FILE" ]; then
+    rm -rf "$TARGET"; log "FAILED: DB_BACKEND=postgres but $PG_MIGRATE_DSN_FILE is not readable; live service untouched"; exit 1
+  fi
+  DSN="$(cat "$PG_MIGRATE_DSN_FILE")"
+  if ! $PSQL "$DSN" -Atqc "select 1" >/dev/null 2>&1; then
+    rm -rf "$TARGET"; log "FAILED: Postgres does not answer; live service untouched"; exit 1
+  fi
+  if [ ! -x "$TARGET/ops/pg_init.sh" ] || [ ! -f "$TARGET/ops/pg_migrate.py" ]; then
+    rm -rf "$TARGET"; log "FAILED: this release has no Postgres tooling (ops/pg_init.sh, ops/pg_migrate.py); live service untouched"; exit 1
+  fi
+  export PG_PSQL="${PG_PSQL:-$PSQL}"
+  if ! PG_DSN="$DSN" APP_DIR="$TARGET" "$TARGET/ops/pg_init.sh" >> "$SHARED/logs/db-step.log" 2>&1; then
+    rm -rf "$TARGET"; log "FAILED: schema creation failed (see logs/db-step.log); live service untouched"; exit 1
+  fi
+  if ! PG_DSN="$DSN" python3 "$TARGET/ops/pg_migrate.py" migrate --migrations "$TARGET/edge-host/migrations" \
+        --seeds "$TARGET/edge-host/seeds" >> "$SHARED/logs/db-step.log" 2>&1; then
+    rm -rf "$TARGET"; log "FAILED: pending migrations failed and were rolled back (see logs/db-step.log); live service untouched"; exit 1
+  fi
+  log "database step ok"
+fi
 
 # 4) Switch: record the previous release, stop, point current at the new one, start.
 PREVIOUS=""

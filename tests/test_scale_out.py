@@ -94,13 +94,23 @@ class SharedRateLimitTests(Base):
                 shutil.rmtree(workdir, ignore_errors=True)
 
     def test_an_unknown_backend_is_refused_at_start(self):
-        for name, value in (("RATE_LIMIT_BACKEND", "redis"), ("METADATA_BACKEND", "postgres")):
+        for name, value in (("RATE_LIMIT_BACKEND", "redis"), ("METADATA_BACKEND", "mysql")):
             workdir = tempfile.mkdtemp(prefix="scale-backend-")
             env = dict(os.environ, EDGE_PORT=str(PORT + 3), EDGE_DEV_MODE="1", ADMIN_USERNAME="adminx", ADMIN_PASSWORD="adminpass123", **{name: value})
             result = subprocess.run([BINARY], cwd=workdir, env=env, capture_output=True, text=True, timeout=20)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(name, result.stdout + result.stderr)
             shutil.rmtree(workdir, ignore_errors=True)
+
+
+    def test_postgres_that_does_not_answer_is_refused_at_start(self):
+        workdir = tempfile.mkdtemp(prefix="scale-pg-down-")
+        env = dict(os.environ, EDGE_PORT=str(PORT + 3), EDGE_DEV_MODE="1", METADATA_BACKEND="postgres",
+                   PG_DSN="postgresql://nobody:x@127.0.0.1:1/none?connect_timeout=2")
+        result = subprocess.run([BINARY], cwd=workdir, env=env, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("METADATA_BACKEND=postgres", result.stdout + result.stderr)
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 class DrainTests(Base):
@@ -198,8 +208,18 @@ class DegradationTests(Base):
             conn.commit()
             statuses = [edge.call("POST", f"/api/sites/{d}/generation", {}, token)[0] for d in sites]
             self.assertEqual(statuses, [202, 202, 503])  # the third request is shed with an explicit answer
-            _, _, headers = edge.call("POST", f"/api/sites/{sites[2]}/generation", {}, token)
-            self.assertEqual(headers.get("retry-after"), "30")
+            # While the queue is full every new request is refused with an explicit Retry-After. A runner that has just picked a
+            # job up (it is "running", so not counted) and is about to hand it back can open a gap of a few milliseconds in which
+            # one request is accepted; so look at the refusal itself, and allow a few tries to land outside that gap.
+            refused = None
+            for _ in range(6):
+                status, _, headers = edge.call("POST", f"/api/sites/{sites[2]}/generation", {}, token)
+                if status == 503:
+                    refused = headers
+                    break
+                time.sleep(0.3)
+            self.assertIsNotNone(refused, "the full queue never refused a request")
+            self.assertEqual(refused.get("retry-after"), "30")
             # Published sites are still served while work is being shed.
             for d in sites:
                 self.assertEqual(raw_get(edge.port, f"/site/{d}/index.html")[0], 200)

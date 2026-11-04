@@ -31,12 +31,35 @@ python3 ai-landing-engine/release_store.py --output ai-landing-engine/output syn
 Cada nó mantém o **seu** diretório de saída como cache: `sync` baixa o release ativo para uma área de preparo, confere
 todos os hashes e troca o diretório de uma vez; se algo não confere, o nó continua servindo o release anterior.
 
+## Postgres (change `migrate-sqlite-to-postgres`)
+
+`METADATA_BACKEND=postgres` põe todos os metadados da plataforma no Postgres. Valor desconhecido, ou Postgres que não
+responde na partida, **impede o início** (não há queda silenciosa para SQLite). O esquema é criado uma vez por
+`ops/pg_init.sh` (no compose, o serviço `schema-init`); o edge recusa iniciar com migração pendente e novas migrações
+entram por `ops/pg_migrate.py migrate`, sob lock global, uma vez por cluster.
+
+| Variável | Para quê |
+|---|---|
+| `PG_DSN` | URI ou conninfo do libpq. TLS: `?sslmode=verify-full&sslrootcert=...`. Credenciais só no arquivo de ambiente, nunca no repositório |
+| `PG_SCHEMA` | schema a usar (padrão: o do usuário). Os testes usam um schema por processo |
+| `PG_CONNECT_TIMEOUT` | segundos para conectar (padrão 5); o banco fora do ar falha rápido em vez de pendurar um worker |
+| `PG_STATEMENT_TIMEOUT_MS` | tempo máximo por comando (padrão: sem limite) |
+
+Keep-alive de TCP fica ligado (30 s). Cada processo do edge (mestre, workers, runners, threads) tem a sua conexão, e a
+conexão é refeita sozinha se cair: uma leitura é repetida, uma escrita fora de transação devolve erro, e uma
+transação interrompida **não persiste nada** e faz o resto dos comandos dela falharem até o `commit`/`rollback`.
+Requisições durante a queda recebem `503` com `Retry-After: 2`; o serviço volta sem reiniciar.
+
+Capacidade de conexões: o ceiling é o `max_connections` do servidor. O edge expõe `superserver_db_connections`,
+`superserver_db_connections_max` e `superserver_db_connection_ratio`; os alertas de 70/85/95% estão em
+`ops/alerts/capacity.rules.yml`. Conte cerca de `1 + workers + runners + 5` conexões por nó.
+
+Escritas transacionais são serializadas por um lock consultivo único (`begin_write`), como o escritor único do SQLite.
+
 ## O que NÃO existe (e por quê)
 
-- **Banco externo (Postgres), dupla escrita, backfill reverso e migração em staging** (tarefas 2.1 a 2.6): exigem trocar o
-  acesso a dados de todo o edge (sqlite_orm em ~5 000 linhas de rotas) e um Postgres para testar. `METADATA_BACKEND` com
-  qualquer valor que não seja `sqlite` **impede o início**, em vez de rodar em SQLite em silêncio. Sem isso, vários nós
-  só compartilham o banco se ele ficar em disco compartilhado confiável com travas de arquivo (NFS não é recomendado).
+- **Dupla escrita**: não existe, por decisão (change `migrate-sqlite-to-postgres`, D7). A virada para o Postgres é com congelamento
+  curto de escrita, verificação obrigatória e caminho de volta (`ops/pg_migrate.py reverse`).
 - **Cache LRU com leitura direta do storage no edge** (3.3): em vez disso, cada nó materializa o release inteiro no seu
   diretório (`sync`). Serve do disco local (como hoje), e a revalidação do ponteiro é uma leitura pequena.
 - **MinIO no compose, balanceador e validação com vários nós reais** (3.5, 5.3): não foram executados nesta máquina.

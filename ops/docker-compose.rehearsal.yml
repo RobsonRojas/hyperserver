@@ -1,0 +1,56 @@
+# Clean-deploy rehearsal (openspec: migrate-sqlite-to-postgres, 8.3). The same services as docker-compose.yml, minus Caddy
+# (it needs a DNS provider token and public DNS), with throwaway credentials, on private names and an unpublished network.
+# Used only by ops/rehearse-deploy.sh; never for a real deployment.
+name: superserver-rehearsal
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: superserver
+      POSTGRES_PASSWORD: rehearsal-pass
+      POSTGRES_DB: superserver
+    volumes: [pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U superserver -d superserver"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [internal]
+
+  schema-init:
+    image: ${REHEARSAL_IMAGE:-superserver:rehearsal}
+    entrypoint: ["/app/ops/pg_init.sh"]
+    environment:
+      PG_DSN: postgresql://superserver:rehearsal-pass@postgres:5432/superserver
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [internal]
+    restart: "no"
+
+  edge:
+    image: ${REHEARSAL_IMAGE:-superserver:rehearsal}
+    environment:
+      METADATA_BACKEND: postgres
+      PG_DSN: postgresql://superserver:rehearsal-pass@postgres:5432/superserver
+      EDGE_BIND: 0.0.0.0
+      EDGE_PORT: 8080
+      EDGE_DEV_MODE: "1"
+      ADMIN_USERNAME: siteadmin
+      ADMIN_PASSWORD: rehearsal-admin-pass
+      DEPLOY_SECRET: rehearsal-deploy-secret
+      CRM_MASTER_KEY: 7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b
+      STRIPE_ENABLED: "false"
+      LLM_ENABLED: "false"
+      EDGE_RATE_LIMIT_MAX: "1000"
+    volumes: [sites:/app/ai-landing-engine/output]
+    ports: ["127.0.0.1:${REHEARSAL_PORT:-18580}:8080"]
+    depends_on:
+      schema-init: {condition: service_completed_successfully}
+    networks: [internal]
+    stop_grace_period: 30s
+
+networks:
+  internal:
+volumes:
+  pg:
+  sites:

@@ -22,7 +22,7 @@ import unittest
 import uuid
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-BINARY = os.path.join(REPO, "edge-host", "edge_host")
+BINARY = os.environ.get("EDGE_BINARY") or os.path.join(REPO, "edge-host", "edge_host")
 OUTPUT = os.path.join(REPO, "ai-landing-engine", "output")
 PORT = int(os.environ.get("TEST_PLANS_PORT", "18190"))
 ADMIN_USER = "plansadmin"

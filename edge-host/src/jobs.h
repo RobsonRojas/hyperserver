@@ -8,7 +8,7 @@
 // the code. Tunables come from the environment (see below).
 
 #include <functional>
-#include <sqlite3.h>
+#include "store.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -43,37 +43,11 @@ inline long backoff_seconds(long attempts) {
     return delay > 300 ? 300 : delay;
 }
 
-// Opens the shared database file with a busy timeout, so concurrent writers wait briefly.
-inline sqlite3* open_db() {
-    sqlite3* db = nullptr;
-    if (sqlite3_open_v2("hosting_admin.sqlite", &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
-        return nullptr;
-    }
-    sqlite3_busy_timeout(db, 5000);
-    return db;
-}
+// The connection type lives in store.h; these names stay for the modules that already use them.
+using Db = store::Db;
+inline store::Handle open_db() { return store::Db::open_default(); }
 
-// Owns one connection. Movable, not copyable: two owners of one handle would close it twice.
-struct Db {
-    sqlite3* db = nullptr;
-    Db() : db(open_db()) {}
-    Db(Db&& other) noexcept : db(other.db) { other.db = nullptr; }
-    Db& operator=(Db&& other) noexcept {
-        if (this != &other) {
-            if (db) sqlite3_close(db);
-            db = other.db;
-            other.db = nullptr;
-        }
-        return *this;
-    }
-    Db(const Db&) = delete;
-    Db& operator=(const Db&) = delete;
-    ~Db() { if (db) sqlite3_close(db); }
-    explicit operator bool() const { return db != nullptr; }
-};
-
-inline void exec(sqlite3* db, const char* sql) { sqlite3_exec(db, sql, nullptr, nullptr, nullptr); }
+inline void exec(store::Handle db, const char* sql) { store::exec(db, sql); }
 
 inline long long now_seconds() { return static_cast<long long>(api::now_epoch()); }
 
@@ -87,14 +61,14 @@ inline Db& process_connection() {
 }
 
 // Number of jobs waiting to run. Used for backpressure and for /metrics.
-inline long long queued_count(sqlite3* db) {
-    sqlite3_stmt* st = nullptr;
+inline long long queued_count(store::Handle db) {
+    store::Stmt st;
     long long n = 0;
-    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM generation_jobs WHERE status = 'queued'", -1, &st, nullptr) == SQLITE_OK &&
-        sqlite3_step(st) == SQLITE_ROW) {
-        n = sqlite3_column_int64(st, 0);
+    if (st.prepare(db, "SELECT COUNT(*) FROM generation_jobs WHERE status = 'queued'") &&
+        st.row()) {
+        n = st.i64(0);
     }
-    sqlite3_finalize(st);
+    st.finalize();
     return n;
 }
 
@@ -106,22 +80,25 @@ struct Enqueued {
 
 // Queues a re-render of `site_id`. A request with the same idempotency key, or a request
 // while a job for the site is still waiting, returns that job instead of adding another.
-inline Enqueued enqueue(sqlite3* db, long long site_id, const std::string& idempotency_key) {
+inline Enqueued enqueue(store::Handle db, long long site_id, const std::string& idempotency_key) {
     Enqueued out;
+    // Look, decide and insert as one step across every process and node: otherwise concurrent requests for one site
+    // each see "nothing waiting" and each queue a job, and the queue limit can be overrun the same way.
+    const bool own_tx = store::begin_write(db);
+    struct End { store::Handle db; bool own; ~End() { if (own) store::commit(db); } } end{db, own_tx};
     if (!idempotency_key.empty()) {
-        sqlite3_stmt* st = nullptr;
-        sqlite3_prepare_v2(db, "SELECT id FROM generation_jobs WHERE idempotency_key = ?", -1, &st, nullptr);
-        sqlite3_bind_text(st, 1, idempotency_key.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(st) == SQLITE_ROW) out.id = sqlite3_column_int64(st, 0);
-        sqlite3_finalize(st);
+        store::Stmt st;
+        st.prepare(db, "SELECT id FROM generation_jobs WHERE idempotency_key = ?");
+        st.bind(1, idempotency_key);
+        if (st.row()) out.id = st.i64(0);
+        st.finalize();
         if (out.id) return out;
     }
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "SELECT id FROM generation_jobs WHERE site_id = ? AND status = 'queued' ORDER BY id DESC LIMIT 1",
-                       -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, site_id);
-    if (sqlite3_step(st) == SQLITE_ROW) out.id = sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
+    store::Stmt st;
+    st.prepare(db, "SELECT id FROM generation_jobs WHERE site_id = ? AND status = 'queued' ORDER BY id DESC LIMIT 1");
+    st.bind(1, site_id);
+    if (st.row()) out.id = st.i64(0);
+    st.finalize();
     if (out.id) return out;
 
     if (queued_count(db) >= queue_max()) {
@@ -129,21 +106,20 @@ inline Enqueued enqueue(sqlite3* db, long long site_id, const std::string& idemp
         return out;
     }
     std::string now = api::now_string();
-    sqlite3_stmt* ins = nullptr;
-    sqlite3_prepare_v2(db,
-        "INSERT INTO generation_jobs (site_id, kind, status, max_attempts, idempotency_key, run_after, created_at, updated_at) "
-        "VALUES (?, 'rerender', 'queued', ?, ?, 0, ?, ?)", -1, &ins, nullptr);
-    sqlite3_bind_int64(ins, 1, site_id);
-    sqlite3_bind_int64(ins, 2, max_attempts());
-    if (idempotency_key.empty()) sqlite3_bind_null(ins, 3);
-    else sqlite3_bind_text(ins, 3, idempotency_key.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(ins, 4, now.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(ins, 5, now.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(ins) == SQLITE_DONE) {
-        out.id = sqlite3_last_insert_rowid(db);
+    store::Stmt ins;
+    ins.prepare(db, "INSERT INTO generation_jobs (site_id, kind, status, max_attempts, idempotency_key, run_after, created_at, updated_at) "
+        "VALUES (?, 'rerender', 'queued', ?, ?, 0, ?, ?)");
+    ins.bind(1, site_id);
+    ins.bind(2, max_attempts());
+    if (idempotency_key.empty()) ins.bind_null(3);
+    else ins.bind(3, idempotency_key);
+    ins.bind(4, now);
+    ins.bind(5, now);
+    if (ins.run()) {
+        out.id = store::last_insert_id(db);
         out.created = true;
     }
-    sqlite3_finalize(ins);
+    ins.finalize();
     return out;
 }
 
@@ -155,95 +131,88 @@ struct Claimed {
 
 // Claims the oldest runnable job in one IMMEDIATE transaction: a queued job whose backoff has
 // passed, or a running job whose lease expired (its runner died).
-inline std::optional<Claimed> claim_next(sqlite3* db) {
+inline std::optional<Claimed> claim_next(store::Handle db) {
     long long now = now_seconds();
     const char* find =
         "SELECT id, site_id, attempts FROM generation_jobs "
         "WHERE (status = 'queued' AND run_after <= ?) OR (status = 'running' AND lease_until < ?) "
         "ORDER BY id LIMIT 1";
     // Look first without a write lock: idle runners must not take the database lock every second.
-    sqlite3_stmt* pick = nullptr;
-    sqlite3_prepare_v2(db, find, -1, &pick, nullptr);
-    sqlite3_bind_int64(pick, 1, now);
-    sqlite3_bind_int64(pick, 2, now);
-    if (sqlite3_step(pick) != SQLITE_ROW) {
-        sqlite3_finalize(pick);
+    store::Stmt pick;
+    pick.prepare(db, find);
+    pick.bind(1, now);
+    pick.bind(2, now);
+    if (!pick.row()) {
+        pick.finalize();
         return std::nullopt;
     }
-    sqlite3_finalize(pick);
+    pick.finalize();
 
     // A candidate exists: take the write lock and claim it, re-checking inside the transaction.
-    exec(db, "BEGIN IMMEDIATE");
-    pick = nullptr;
-    sqlite3_prepare_v2(db, find, -1, &pick, nullptr);
-    sqlite3_bind_int64(pick, 1, now);
-    sqlite3_bind_int64(pick, 2, now);
+    store::begin_write(db);
+    pick.finalize();
+    pick.prepare(db, find);
+    pick.bind(1, now);
+    pick.bind(2, now);
     std::optional<Claimed> claimed;
-    if (sqlite3_step(pick) == SQLITE_ROW) {
+    if (pick.row()) {
         Claimed c;
-        c.id = sqlite3_column_int64(pick, 0);
-        c.site_id = sqlite3_column_int64(pick, 1);
-        c.attempts = sqlite3_column_int64(pick, 2) + 1;
+        c.id = pick.i64(0);
+        c.site_id = pick.i64(1);
+        c.attempts = pick.i64(2) + 1;
         claimed = c;
     }
-    sqlite3_finalize(pick);
+    pick.finalize();
     if (claimed) {
-        sqlite3_stmt* up = nullptr;
-        sqlite3_prepare_v2(db,
-            "UPDATE generation_jobs SET status = 'running', attempts = ?, lease_until = ?, updated_at = ? WHERE id = ?",
-            -1, &up, nullptr);
-        sqlite3_bind_int64(up, 1, claimed->attempts);
-        sqlite3_bind_int64(up, 2, now + lease_seconds());
+        store::Stmt up;
+        up.prepare(db, "UPDATE generation_jobs SET status = 'running', attempts = ?, lease_until = ?, updated_at = ? WHERE id = ?");
+        up.bind(1, claimed->attempts);
+        up.bind(2, now + lease_seconds());
         std::string ts = api::now_string();
-        sqlite3_bind_text(up, 3, ts.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(up, 4, claimed->id);
-        sqlite3_step(up);
-        sqlite3_finalize(up);
+        up.bind(3, ts);
+        up.bind(4, claimed->id);
+        up.run();
+        up.finalize();
     }
-    exec(db, "COMMIT");
+    store::commit(db);
     return claimed;
 }
 
 // Records the outcome of a run. Success publishes the release and supersedes older waiting
 // jobs for the site. Failure retries with backoff until max_attempts, then marks the job failed.
-inline void finish(sqlite3* db, const Claimed& job, bool ok, const std::string& error, const std::string& release) {
+inline void finish(store::Handle db, const Claimed& job, bool ok, const std::string& error, const std::string& release) {
     std::string ts = api::now_string();
-    sqlite3_stmt* st = nullptr;
+    store::Stmt st;
     if (ok) {
-        sqlite3_prepare_v2(db,
-            "UPDATE generation_jobs SET status = 'done', error = '', release = ?, lease_until = 0, updated_at = ? WHERE id = ?",
-            -1, &st, nullptr);
-        sqlite3_bind_text(st, 1, release.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, ts.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 3, job.id);
-        sqlite3_step(st);
-        sqlite3_finalize(st);
+        st.prepare(db, "UPDATE generation_jobs SET status = 'done', error = '', release = ?, lease_until = 0, updated_at = ? WHERE id = ?");
+        st.bind(1, release);
+        st.bind(2, ts);
+        st.bind(3, job.id);
+        st.run();
+        st.finalize();
         // A newer render supersedes older jobs for the same site that have not started yet.
-        sqlite3_prepare_v2(db,
-            "UPDATE generation_jobs SET status = 'superseded', updated_at = ? "
-            "WHERE site_id = ? AND status = 'queued' AND id < ?", -1, &st, nullptr);
-        sqlite3_bind_text(st, 1, ts.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 2, job.site_id);
-        sqlite3_bind_int64(st, 3, job.id);
-        sqlite3_step(st);
-        sqlite3_finalize(st);
+        st.prepare(db, "UPDATE generation_jobs SET status = 'superseded', updated_at = ? "
+            "WHERE site_id = ? AND status = 'queued' AND id < ?");
+        st.bind(1, ts);
+        st.bind(2, job.site_id);
+        st.bind(3, job.id);
+        st.run();
+        st.finalize();
         return;
     }
     bool retry = job.attempts < max_attempts();
-    sqlite3_prepare_v2(db,
-        "UPDATE generation_jobs SET status = ?, error = ?, run_after = ?, lease_until = 0, updated_at = ? WHERE id = ?",
-        -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, retry ? "queued" : "failed", -1, SQLITE_STATIC);
-    sqlite3_bind_text(st, 2, error.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 3, now_seconds() + (retry ? backoff_seconds(job.attempts) : 0));
-    sqlite3_bind_text(st, 4, ts.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 5, job.id);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    st.prepare(db, "UPDATE generation_jobs SET status = ?, error = ?, run_after = ?, lease_until = 0, updated_at = ? WHERE id = ?");
+    st.bind(1, retry ? "queued" : "failed");
+    st.bind(2, error);
+    st.bind(3, now_seconds() + (retry ? backoff_seconds(job.attempts) : 0));
+    st.bind(4, ts);
+    st.bind(5, job.id);
+    st.run();
+    st.finalize();
 }
 
 // Runs one claimed job: the engine re-renders the site into staging and publishes it only on success.
-inline void run_one(sqlite3* db, const Claimed& job, const std::string& engine_dir, const std::string& domain) {
+inline void run_one(store::Handle db, const Claimed& job, const std::string& engine_dir, const std::string& domain) {
     // One publisher per site across processes and nodes (openspec: plan-scale-out, 4.2). The engine checks the fencing
     // token right before it swaps the release, so a holder that stalled past its lease cannot publish.
     locks::Lease lease = locks::acquire(db, "site:" + domain, locks::owner_id(), lease_seconds());
@@ -253,7 +222,14 @@ inline void run_one(sqlite3* db, const Claimed& job, const std::string& engine_d
     }
     if (lease.held) {
         std::error_code ec;
-        setenv("SS_FENCE_DB", std::filesystem::absolute("hosting_admin.sqlite", ec).string().c_str(), 1);
+        if (store::configured_backend() == store::Backend::Postgres) {
+            // The engine asks this binary (which reaches the database through the environment it inherits).
+            char exe[4096] = {0};
+            ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+            setenv("SS_FENCE_EDGE", n > 0 ? exe : "", 1);
+        } else {
+            setenv("SS_FENCE_DB", std::filesystem::absolute("hosting_admin.sqlite", ec).string().c_str(), 1);
+        }
         setenv("SS_FENCE_RESOURCE", lease.resource.c_str(), 1);
         setenv("SS_FENCE_OWNER", lease.owner.c_str(), 1);
         setenv("SS_FENCE_TOKEN", std::to_string(lease.token).c_str(), 1);
@@ -262,6 +238,7 @@ inline void run_one(sqlite3* db, const Claimed& job, const std::string& engine_d
     std::string out = api::run_process({"python3", engine_dir + "/site_render.py", "rerender", "--site-dir",
                                         engine_dir + "/output/" + domain}, 120, rc);
     unsetenv("SS_FENCE_DB");
+    unsetenv("SS_FENCE_EDGE");
     unsetenv("SS_FENCE_RESOURCE");
     unsetenv("SS_FENCE_OWNER");
     unsetenv("SS_FENCE_TOKEN");
@@ -276,7 +253,7 @@ inline void run_one(sqlite3* db, const Claimed& job, const std::string& engine_d
 // Runner loop, one per runner process forked by the master. Sleeps when the queue is empty.
 // `idle` runs on the runner's own connection whenever the queue is empty (every second). It is how
 // the lead notices and retention run without a second process forking children from the master.
-inline void runner_loop(const std::function<void(sqlite3*)>& idle = {}) {
+inline void runner_loop(const std::function<void(store::Handle )>& idle = {}) {
     // One connection for the life of the runner. Opening and closing a connection every second
     // would make SQLite checkpoint the WAL each time, and that competes with the master and the
     // workers for the write lock.
@@ -287,18 +264,19 @@ inline void runner_loop(const std::function<void(sqlite3*)>& idle = {}) {
             conn = jobs::Db();
             continue;
         }
+        if (store::read_only()) { sleep(1); continue; }   // maintenance: no jobs are claimed, nothing is written
         auto job = claim_next(conn.db);
         if (!job) {
             if (idle) idle(conn.db);
             sleep(1);
             continue;
         }
-        sqlite3_stmt* st = nullptr;
+        store::Stmt st;
         std::string domain;
-        sqlite3_prepare_v2(conn.db, "SELECT domain FROM user_sites WHERE id = ?", -1, &st, nullptr);
-        sqlite3_bind_int64(st, 1, job->site_id);
-        if (sqlite3_step(st) == SQLITE_ROW) domain = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
-        sqlite3_finalize(st);
+        st.prepare(conn.db, "SELECT domain FROM user_sites WHERE id = ?");
+        st.bind(1, job->site_id);
+        if (st.row()) domain = st.text(0);
+        st.finalize();
         std::string engine = api::engine_dir();
         if (domain.empty() || engine.empty() || !api::valid_domain(domain)) {
             finish(conn.db, *job, false, "site not found", "");
