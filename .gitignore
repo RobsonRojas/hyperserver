@@ -23,3 +23,7 @@ edge-host/Testing/
 
 # Generated sites from test runs and manual use (the engine recreates them)
 ai-landing-engine/output/
+
+# pSEO: dados baixados e banco gerado
+pseo/data/
+!pseo/assets/

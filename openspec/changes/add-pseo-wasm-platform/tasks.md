@@ -1,0 +1,48 @@
+## 1. Banco geográfico
+
+- [x] 1.1 Criar schema `pseo_geo.db` (WAL, FKs, índices `idx_cities_slug`, `idx_neighborhoods_city`)
+- [x] 1.2 Implementar ingestão idempotente do IBGE (municípios BR) e do GeoNames (demais países)
+- [x] 1.3 Implementar normalização de slug e desambiguação dentro do estado
+- [x] 1.4 Definir e ingerir a fonte de bairros (Censo/GeoNames) e documentar a cobertura
+- [x] 1.5 Testes: idempotência, acentos, slug duplicado, plano de consulta usa o índice
+
+## 2. CLI de conteúdo (C++20)
+
+- [x] 2.1 Esqueleto da CLI `pseo` e CMake (opção `PSEO=ON`, sem afetar o edge-host)
+- [x] 2.2 Seleção de alvos por nicho + escopo (país/estado/cidade) com JOIN único
+- [x] 2.3 Cliente LLM com interfaces OpenAI e Google AI Studio, concorrência configurável, retry com backoff, teto de custo
+- [x] 2.4 Cache em disco por (nicho, localidade, versão do prompt) e retomada de lote
+- [x] 2.5 Prompt mestre e JSON schema de saída (FAQs, descrição, dados locais)
+- [x] 2.6 Validação: JSON, limites, placeholders, idioma, duplicidade quase-exata entre páginas
+- [x] 2.7 Testes com provedor simulado: falha parcial, resposta malformada, retomada, escopo inexistente
+
+## 3. Build Wasm AOT
+
+- [ ] 3.1 Template HTML/CSS base de landing page hiper-local, com SEO (title, meta, JSON-LD, canonical)
+- [ ] 3.2 Gerador que embute HTML/CSS/JSON (pré-comprimidos) em fonte C++ e exporta `handle`
+- [ ] 3.3 Toolchain wasi-sdk (wasm32, sem WASI) e passo `wasmtime compile` gerando `.cwasm` por tenant
+- [ ] 3.4 Metadados do artefato (hash de conteúdo, versão do Wasmtime, features de CPU) e build reprodutível
+- [ ] 3.5 Testes: mesmo input → mesmo hash; artefato abre e devolve a página esperada
+
+## 4. Daemon hospedeiro
+
+- [ ] 4.1 Daemon C++ com Wasmtime C API, socket Unix, loop epoll e HTTP/1.1 mínimo
+- [ ] 4.2 Roteamento por headers de tenant/slug confiáveis; 404 para desconhecidos; rejeitar sem headers
+- [ ] 4.3 Pool LRU por orçamento de bytes, descarte de ociosos e carga sob demanda por `mmap`
+- [ ] 4.4 Sandbox: sem WASI, limites de memória e época/combustível; descarte da instância em falha
+- [ ] 4.5 Verificação de compatibilidade do artefato (versão/CPU) no carregamento
+- [ ] 4.6 Métricas (instâncias residentes, hits/misses, latência) integradas à observabilidade existente
+- [ ] 4.7 Testes: página residente, carga fria, eviction, instância runaway, artefato incompatível, header forjado
+
+## 5. Borda (Caddy)
+
+- [ ] 5.1 Configurar certificado wildcard (DNS-01) para o domínio base pSEO
+- [ ] 5.2 `reverse_proxy` para `unix//` com extração de tenant/slug e sobrescrita de headers do cliente
+- [ ] 5.3 Resposta 502 com daemon fora do ar sem afetar as demais rotas
+- [ ] 5.4 Teste de integração ponta a ponta (TLS → Caddy → daemon)
+
+## 6. Benchmark e documentação
+
+- [ ] 6.1 Gerar 3.000+ páginas sintéticas e medir memória residente, p50/p99 no daemon e no Caddy em 1 vCPU/1 GB
+- [ ] 6.2 Comparar com arquivos estáticos em mmap e registrar a decisão sobre manter o Wasm
+- [ ] 6.3 Documentar operação (ingestão, lote, build, deploy, rollback) e atribuição GeoNames

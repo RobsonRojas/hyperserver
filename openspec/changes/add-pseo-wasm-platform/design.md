@@ -1,0 +1,45 @@
+## Context
+
+Ver proposal.md (Why). O edge-host (C++) já serve os sites atuais e o terminador TLS (spec `tls-termination`) fica à frente. O módulo pSEO é um segundo caminho de serving, independente, para páginas hiper-locais pré-geradas. Restrições: VPS de 1 vCPU / 1 GB; sem APIs de mapas externas; conteúdo gerado por LLM com custo controlado.
+
+## Goals / Non-Goals
+
+**Goals:**
+- Pipeline reprodutível: geo DB → LLM → JSON validado → `.cwasm` → serving.
+- Isolamento por tenant e pegada de memória limitada por orçamento.
+- Medir (e não presumir) densidade e latência.
+
+**Non-Goals:**
+- Substituir o edge-host ou o motor Python.
+- Editor visual ou painel de edição das páginas pSEO (fora desta mudança).
+- Servir conteúdo dinâmico por requisição (formulários/CRM ficam nos sistemas existentes; a página apenas aponta para eles).
+
+## Decisions
+
+1. **Um módulo Wasm por tenant (nicho+cidade), com bairros como slugs dentro dele.** Alternativa: um módulo por página (milhares de instâncias, mais memória e overhead) ou um módulo único (sem isolamento). Escolha equilibra isolamento e contagem de instâncias.
+2. **Wasmtime C API, AOT `.cwasm` via `wasmtime compile`.** Alternativa: WAMR/WasmEdge. Wasmtime tem AOT maduro, `mmap` de artefatos e limites por época/combustível. Artefatos só são válidos para a mesma versão do Wasmtime e conjunto de CPU; versão e features são gravadas no cabeçalho de metadados e verificadas no carregamento.
+3. **Assets embutidos via `constexpr`/`#embed`/`xxd -i` em C++ compilado com wasi-sdk (wasm32, sem WASI).** O módulo exporta `handle(slug_ptr, slug_len) -> (ptr,len)` apontando para dados estáticos; o host copia ou escreve direto do ponteiro de memória linear no socket (zero-copy lógico). Resposta já comprimida (brotli/gzip pré-computada) junto ao HTML.
+4. **Socket Unix com HTTP/1.1 mínimo entre Caddy e daemon**, loop de eventos epoll de uma thread (1 vCPU). Alternativa: FastCGI. HTTP é o que o `reverse_proxy` do Caddy fala sem módulos extras.
+5. **LRU por orçamento de bytes**, não por contagem: o custo de uma instância é sua memória linear + metadados. Instâncias ociosas são descartadas; o `.cwasm` permanece em `mmap` (páginas do kernel reclamáveis).
+6. **SQLite só no build/CLI**, nunca no caminho de serving. Páginas já contêm tudo.
+7. **LLM por interface de provedor** (OpenAI, Google AI Studio), com cache em disco por `(nicho, localidade, versão do prompt)`, para idempotência e retomada. Segue o preflight de soluções existentes: SQLite, Wasmtime e Caddy são reutilizados; apenas a CLI e o daemon são custom.
+
+## Risks / Trade-offs
+
+- **Ganho do Wasm é discutível**: HTML estático em mmap serviria igual; o Wasm entrega isolamento e um contrato de artefato único. → Task de benchmark compara com arquivos estáticos e é critério de decisão para seguir.
+- **Metas de 3.000–5.000 páginas/1 GB e TTFB em µs não garantidas**: o TTFB no cliente é dominado por rede/TLS. → Medir no daemon e no terminador separadamente; falhar o check se estourar memória.
+- **Conteúdo fino/duplicado de pSEO pode ser penalizado pelo Google** → validação de duplicidade e dados locais reais; amostragem manual antes de publicar.
+- **LLM pode alucinar dados locais** (telefones, regulamentos) → prompt proíbe dados de contato/legais inventados; schema rejeita; revisão por amostragem.
+- **Build/ABI**: compatibilidade `.cwasm` ↔ Wasmtime → fixar versão, recompilar tudo ao atualizar.
+- **Certificado wildcard** exige DNS-01 e credenciais do provedor DNS → documentar; limites de taxa do Let's Encrypt.
+- **Licenças**: GeoNames exige atribuição CC-BY; IBGE é dado público.
+
+## Migration Plan
+
+Aditivo: novo diretório `pseo/` e novo vhost no Caddy. Rollback = remover o vhost e parar o daemon; nada existente é alterado.
+
+## Open Questions
+
+- Domínio base do pSEO e provedor DNS para o desafio DNS-01.
+- Provedor de LLM padrão e teto de custo por lote.
+- Fonte de bairros para o BR (IBGE não publica bairros para todos os municípios; alternativas: malha de bairros do Censo, OSM/GeoNames).
