@@ -30,6 +30,14 @@ Ver proposal.md (Why). O edge-host (C++) já serve os sites atuais e o terminado
 - Páginas de bairro saem com `noindex` por padrão: o conteúdo da IA é por cidade, então páginas de bairro com o mesmo texto seriam doorway pages. Só indexam com `--index-neighborhoods 1`, depois de haver conteúdo próprio por bairro.
 - `wasmtime_module_deserialize_file` confia no arquivo como código nativo: o daemon deve checar o hash do `.meta.json` antes de carregar.
 
+**Achados da implementação (seção 4):**
+- `pseo-hostd` é single-thread com epoll (1 vCPU): o pool não precisa de locks e o ponteiro para a página na memória linear vale até a resposta ser copiada para o buffer da conexão (uma cópia por requisição, aceita).
+- Verificação preguiçosa: a varredura lê só os `.meta.json`; o sha256 do `.cwasm` é conferido na primeira carga. Reinício com milhares de artefatos é instantâneo. Artefato adulterado ou de outra versão do Wasmtime é recusado (502) e lembrado, sem reler o arquivo. Falha por combustível ao instanciar é erro da requisição (500), não veredito sobre o artefato.
+- Custo no pool = tamanho do `.cwasm` + memória linear, contado por orçamento de bytes. O mapeamento do `.cwasm` é do Wasmtime e pode ser recuperado pelo kernel, então o RSS real tende a ficar abaixo do contado; o benchmark (6.1) mede.
+- Roteamento só por `X-Pseo-Tenant`/`X-Pseo-Slug`: cabeçalho ausente, vazio, duplicado ou fora de `[a-z0-9-]` dá 400; a URL nunca escolhe o tenant. O socket de páginas é 0660 e há `--allow-uid` (SO_PEERCRED); métricas ficam em outro socket 0600.
+- Runaway coberto por teste com um módulo que nunca retorna (`tests/wasm/module_runaway.cpp`): combustível aborta, 500, instância descartada, demais tenants intactos.
+- Reload: SIGHUP reescaneia; artefato com hash novo é recarregado na próxima requisição.
+
 ## Risks / Trade-offs
 
 - **Ganho do Wasm é discutível**: HTML estático em mmap serviria igual; o Wasm entrega isolamento e um contrato de artefato único. → Task de benchmark compara com arquivos estáticos e é critério de decisão para seguir.

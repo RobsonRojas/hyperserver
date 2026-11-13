@@ -26,13 +26,13 @@
 
 ## 4. Daemon hospedeiro
 
-- [ ] 4.1 Daemon C++ com Wasmtime C API, socket Unix, loop epoll e HTTP/1.1 mínimo
-- [ ] 4.2 Roteamento por headers de tenant/slug confiáveis; 404 para desconhecidos; rejeitar sem headers
-- [ ] 4.3 Pool LRU por orçamento de bytes, descarte de ociosos e carga sob demanda por `mmap`
-- [ ] 4.4 Sandbox: sem WASI, limites de memória e época/combustível; descarte da instância em falha
-- [ ] 4.5 Verificação de compatibilidade do artefato (versão/CPU) no carregamento
-- [ ] 4.6 Métricas (instâncias residentes, hits/misses, latência) integradas à observabilidade existente
-- [ ] 4.7 Testes: página residente, carga fria, eviction, instância runaway, artefato incompatível, header forjado
+- [x] 4.1 Daemon C++ com Wasmtime C API, socket Unix, loop epoll e HTTP/1.1 mínimo
+- [x] 4.2 Roteamento por headers de tenant/slug confiáveis; 404 para desconhecidos; rejeitar sem headers
+- [x] 4.3 Pool LRU por orçamento de bytes, descarte de ociosos e carga sob demanda por `mmap`
+- [x] 4.4 Sandbox: sem WASI, limites de memória e época/combustível; descarte da instância em falha
+- [x] 4.5 Verificação de compatibilidade do artefato (versão/CPU) no carregamento
+- [x] 4.6 Métricas (instâncias residentes, hits/misses, latência) em formato Prometheus num socket próprio (integração com o painel existente fica para a seção 6)
+- [x] 4.7 Testes: página residente, carga fria, eviction, instância runaway, artefato incompatível, header forjado
 
 ## 5. Borda (Caddy)
 

@@ -54,3 +54,18 @@ wasm32 with wasi-sdk (freestanding, no imports) and AOT-compiled to `<tenant>.cw
 
 A `.cwasm` only loads in the Wasmtime version and with the engine flags it was compiled for; rebuild every artifact when
 `WASMTIME` in `fetch_toolchain.sh` changes. Neighborhood pages are `noindex` unless `--index-neighborhoods 1`.
+
+## Host daemon
+
+`pseo-hostd` serves the built `.cwasm` modules over a Unix socket (single thread, epoll, minimal HTTP/1.1).
+
+```
+pseo-hostd --artifacts DIR --socket /run/pseo/pages.sock --metrics-socket /run/pseo/metrics.sock \
+           --budget-mb 512 [--allow-uid UID] [--max-instance-mb 16] [--fuel 20000000]
+```
+
+- Routing: `X-Pseo-Tenant` and `X-Pseo-Slug` headers set by the terminator (empty slug = city page). Missing, duplicate or malformed headers give 400, unknown tenant or slug 404, a refused artifact 502, a runaway or trapped module 500. Only GET and HEAD.
+- Pool: LRU bounded by `--budget-mb` (artifact size + linear memory per resident tenant). Evicted tenants load again from disk on demand.
+- Safety: each artifact is checked against its `.meta.json` (sha256, ABI, Wasmtime version) before Wasmtime loads it, because a `.cwasm` is native code. Keep the artifact directory writable only by the build user.
+- `SIGHUP` rescans the directory (new or rebuilt artifacts); `SIGTERM` stops.
+- Metrics (Prometheus text) on the metrics socket: `curl --unix-socket /run/pseo/metrics.sock http://x/metrics`.

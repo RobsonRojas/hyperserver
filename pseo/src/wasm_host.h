@@ -158,7 +158,8 @@ private:
             !func("pseo_html_len", f_html_len_, error) || !func("pseo_gzip_ptr", f_gz_ptr_, error) || !func("pseo_gzip_len", f_gz_len_, error))
             return false;
         int v = 0;
-        if (!call(abi, nullptr, 0, v) || v != 1) { error = "unsupported module ABI version " + std::to_string(v); return false; }
+        if (!call(abi, nullptr, 0, v)) { error = "module start failed: " + last_error_; return false; }
+        if (v != 1) { error = "unsupported module ABI version " + std::to_string(v); return false; }
         if (!call(buf, nullptr, 0, slug_off_) || !call(cap, nullptr, 0, slug_cap_) || slug_off_ <= 0 || slug_cap_ <= 0) { error = "bad slug buffer"; return false; }
         return true;
     }
