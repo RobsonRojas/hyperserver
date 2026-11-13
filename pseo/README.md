@@ -1,7 +1,8 @@
 # pseo - programmatic local SEO (openspec change `add-pseo-wasm-platform`)
 
-Status: all sections of the change are implemented (geo database, content CLI, Wasm build, host daemon, Caddy edge, benchmark).
-Operations runbook: `OPERATIONS.md`. Benchmark and the Wasm-vs-static decision: `docs/pseo-benchmark.md`.
+Status: all sections of the change are implemented (geo database, content CLI, page packs, host daemon, Caddy edge, benchmark). Pages are served as static
+packs through mmap; an earlier WebAssembly backend was replaced after the benchmark (see `docs/pseo-benchmark.md`).
+Operations runbook: `OPERATIONS.md`.
 
 ## Build and test
 
@@ -30,48 +31,44 @@ a slug are counted as `skipped` in the output. Run `pseo select` to see the neig
 
 ## Content batch
 
-    export OPENAI_API_KEY=...            # or GOOGLE_API_KEY with --provider google
+    export ANTHROPIC_API_KEY=...         # default provider claude (model claude-opus-5-5); --provider openai|google also exist
     pseo select   --db pseo_geo.db --niche "encanador 24h" --state PR
     pseo generate --db pseo_geo.db --niche "encanador 24h" --state PR --out pages --cache pseo-cache \
-                  --concurrency 4 --max-cost-usd 5
+                  --concurrency 4 --max-cost-usd 2
 
 - An unknown scope exits with status 3 before any LLM call.
 - Valid answers are cached by (niche, location, prompt version); a re-run skips them.
 - Every answer is validated (JSON schema, lengths, placeholders, city mentioned, language) and compared with the other
   pages of the batch; near-duplicates are regenerated. Rejected answers are retried, then reported as failed.
 - `--max-cost-usd` is an estimate from token counts and per-model prices (`BatchOptions`), not a billing figure.
-- Output: `pages/<country>/<state>/<city_slug>.json`, the input of the (pending) Wasm build step.
+- Output: `pages/<country>/<state>/<city_slug>.json`, the input of the build step.
 
-## Wasm build
+## Page packs
 
-    pseo/tools/fetch_toolchain.sh            # Wasmtime 50.0.1 + wasi-sdk 34 into pseo/third_party (git-ignored, ~220 MB)
-    pseo build --pages pages --out artifacts --base-domain paginas.example.com [--contact-url URL] [--index-neighborhoods 1]
+    pseo build --pages pages --out artifacts --base-domain pseo.ideiasemacao.com.br [--contact-url https://wa.me/55...] [--index-neighborhoods 1]
 
-Each city JSON becomes one tenant `<niche>-<city>` with one page per neighborhood: HTML (inline CSS, no JavaScript,
-canonical, Open Graph, FAQPage JSON-LD, GeoNames/OSM attribution) and its gzip variant are embedded in C++, compiled to
-wasm32 with wasi-sdk (freestanding, no imports) and AOT-compiled to `<tenant>.cwasm` plus `<tenant>.meta.json`
-(content and artifact SHA-256, Wasmtime version, compile flags). The same input always gives the same artifact hash.
-
-A `.cwasm` only loads in the Wasmtime version and with the engine flags it was compiled for; rebuild every artifact when
-`WASMTIME` in `fetch_toolchain.sh` changes. Neighborhood pages are `noindex` unless `--index-neighborhoods 1`.
+For each `pages/.../<city>.json` the build renders every page (city and neighborhoods: HTML without JavaScript, inline CSS,
+canonical, Open Graph, FAQPage JSON-LD, GeoNames/OSM attribution) and its gzip variant, and writes them into one
+`<niche>-<city>.pack` (format in `src/pack.h`) plus `<niche>-<city>.meta.json` (format, pages, sha256, size). The same input
+always gives the same bytes. Neighborhood pages are `noindex` unless `--index-neighborhoods 1`.
 
 ## Host daemon
 
-`pseo-hostd` serves the built `.cwasm` modules over a Unix socket (single thread, epoll, minimal HTTP/1.1).
+`pseo-hostd` serves the packs over a Unix socket (single thread, epoll, minimal HTTP/1.1).
 
 ```
 pseo-hostd --artifacts DIR --socket /run/pseo/pages.sock --metrics-socket /run/pseo/metrics.sock \
-           --budget-mb 512 [--allow-uid UID] [--max-instance-mb 16] [--fuel 20000000]
+           --budget-mb 128 [--allow-uid UID]
 ```
 
-- Routing: `X-Pseo-Tenant` and `X-Pseo-Slug` headers set by the terminator (empty slug = city page). Missing, duplicate or malformed headers give 400, unknown tenant or slug 404, a refused artifact 502, a runaway or trapped module 500. Only GET and HEAD.
-- Pool: LRU bounded by `--budget-mb` (artifact size + linear memory per resident tenant). Evicted tenants load again from disk on demand.
-- Safety: each artifact is checked against its `.meta.json` (sha256, ABI, Wasmtime version) before Wasmtime loads it, because a `.cwasm` is native code. Keep the artifact directory writable only by the build user.
-- `SIGHUP` rescans the directory (new or rebuilt artifacts); `SIGTERM` stops.
+- Routing: `X-Pseo-Tenant` and `X-Pseo-Slug` headers set by the terminator (slug `/` or empty = city page). Missing, duplicate or malformed headers give 400, unknown tenant or slug 404, a refused pack 502, a pack that cannot be mapped 500. Only GET and HEAD.
+- Pool: LRU of mapped packs bounded by `--budget-mb` of mapped bytes, which bounds the RSS. Unmapped packs are mapped again on demand.
+- Safety: each pack is checked against its `.meta.json` (format, size, sha256) and its structure is bounds-checked before it is served. Never rewrite a pack in place under a running daemon; publish a new release directory (`ops/pseo-release.sh`).
+- `SIGHUP` rescans the directory (new or rebuilt packs); `SIGTERM` stops.
 - Metrics (Prometheus text) on the metrics socket: `curl --unix-socket /run/pseo/metrics.sock http://x/metrics`.
 
 ## Edge (Caddy)
 
-`ops/pseo/routes.caddy` maps `https://<tenant>.<base>/<slug>` to the daemon's headers over the Unix socket; `ops/pseo/site.caddy` is the production wildcard site (DNS-01). To enable it, copy `site.caddy` into `ops/pseo/enabled/`, set `PSEO_BASE_DOMAIN`, and share the daemon's socket directory with the Caddy container (`PSEO_RUN_DIR`, mounted at `/run/pseo`). Use a domain separate from the platform and customer domains.
+`ops/pseo/routes.caddy` maps `https://<tenant>.<base>/<slug>` to the daemon's headers over the Unix socket; `ops/pseo/site.caddy` is the production wildcard site (DNS-01). To enable it, copy `site.caddy` into `ops/pseo/enabled/`, set `PSEO_BASE_DOMAIN`, and share the daemon's socket directory with the Caddy container (`PSEO_RUN_DIR`, mounted at `/run/pseo`). The base domain is one level below the platform's (`pseo.ideiasemacao.com.br`): a wildcard covers one label, so both wildcards coexist.
 
-End to end test (TLS -> Caddy -> daemon, local CA): run `tools/fetch_caddy.sh`, build, then `ctest -R e2e_edge`.
+End to end test (TLS -> Caddy -> daemon, local CA): run `tools/fetch_caddy.sh`, build, then `ctest -R e2e_edge`. The pSEO base domain is `pseo.ideiasemacao.com.br`, one level below the platform wildcard.

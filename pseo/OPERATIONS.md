@@ -5,16 +5,16 @@ root. Design background is in `openspec/changes/add-pseo-wasm-platform/design.md
 
 ## Pipeline at a glance
 
-    geo database -> select targets -> LLM content (JSON) -> build (HTML -> wasm -> .cwasm) -> release -> pseo-hostd <- Caddy
+    geo database -> select targets -> LLM content (JSON) -> build (HTML -> .pack per tenant) -> release -> pseo-hostd <- Caddy
 
 ## 0. One-time setup
 
     cmake -S pseo -B build-pseo -DCMAKE_BUILD_TYPE=Release && cmake --build build-pseo -j
-    pseo/tools/fetch_toolchain.sh        # Wasmtime 50.0.1 and wasi-sdk 34 into pseo/third_party (git-ignored)
     (cd build-pseo && ctest --output-on-failure)
+    pseo/tools/fetch_caddy.sh            # optional: stock Caddy for the end-to-end test (ctest -R e2e_edge)
 
-The Wasmtime version is pinned: a `.cwasm` only loads in the exact version that compiled it. To upgrade, change `WASMTIME` in
-`fetch_toolchain.sh`, rebuild the daemon and rebuild every artifact (the daemon refuses artifacts from another version).
+There is no external toolchain: the build needs only a C++20 compiler, zlib, `curl` (for the LLM) and, for the release script,
+`jq`. The daemon is `build-pseo/pseo-hostd`.
 
 ## 1. Geo database (ingestion)
 
@@ -40,10 +40,10 @@ Neighborhood coverage is partial (about 42% of the municipalities have any). Aft
 
 ## 2. Content batch (LLM)
 
-    export OPENAI_API_KEY=...            # or GOOGLE_API_KEY for the Google provider
+    export ANTHROPIC_API_KEY=...         # default provider is claude; --provider openai|google need OPENAI_API_KEY|GOOGLE_API_KEY
     pseo select   --db pseo_geo.db --niche "encanador 24h" --state PR          # what would be generated, no cost
     pseo generate --db pseo_geo.db --niche "encanador 24h" --state PR --out out/pages --cache out/cache \
-                  --provider openai --concurrency 4 --max-cost-usd 5          # --limit 3 for a first dry run
+                  --concurrency 4 --max-cost-usd 2                            # --limit 3 for a first dry run
 
 - `select` first: it is free and shows how many cities will be sent. An unknown scope (country, state or city) exits with status 3 before any LLM call. The cost cap is an estimate from token counts, not a billing figure.
 - The batch stops when the cost cap is reached, retries with backoff, and caches answers on disk by (niche, location, prompt
@@ -52,6 +52,13 @@ Neighborhood coverage is partial (about 42% of the municipalities have any). Aft
   listed in the run summary; nothing invalid reaches the build.
 - **Review a sample by hand before publishing.** The validator catches structure and duplication, not truth: a model can
   invent local facts. The prompt forbids inventing phone numbers and regulations, but a sample read-through is the control.
+- **Cost with the default model.** The provider is Claude through the Messages API (raw HTTP via `curl`; there is no C++ SDK), model
+  `claude-opus-5-5` at $4 / $20 per million tokens, thinking left to the model's default. A city page uses roughly 1.5 to 3
+  thousand output tokens, so a rough estimate is $0.04 to $0.07 per city and **a $2 cap covers on the order of 30 to 50
+  cities**, not a state (Paraná has 399). The cap is enforced on estimated plus actual spend and the run stops cleanly when it
+  is reached; cached answers are free on resume. To go further per dollar pass `--model claude-haiku-5-5` ($0.10 / $0.50, about
+  forty times cheaper; quality unverified for this prompt) or `--effort low`. Compare a few pages before choosing. Unknown
+  models are priced as the most expensive tier so the cap never under-counts.
 - API keys are passed to `curl` through a 0600 header file and never appear in process arguments or logs. A real LLM
   run has not yet been executed against this code (only simulated providers in tests): do a first run with `--limit 3`.
 
@@ -59,8 +66,10 @@ Neighborhood coverage is partial (about 42% of the municipalities have any). Aft
 
     pseo build --pages out/pages --out build/artifacts --base-domain <base> [--contact-url https://wa.me/55...] [--index-neighborhoods 1]
 
-Writes `<niche>-<city>.cwasm` and `<niche>-<city>.meta.json` (hashes, ABI, Wasmtime version, flags) per tenant. Builds are
-reproducible: the same input gives the same hash. Neighborhood pages are `noindex,follow` unless
+Writes `<niche>-<city>.pack` (HTML and gzip of every page of the tenant) and `<niche>-<city>.meta.json` (format, page count,
+sha256, size) per tenant, each through a temporary name and a rename. Builds are reproducible: the same input gives the same
+hash. Never overwrite a pack in place under a running daemon (a truncated mapped file faults the process): publish a new
+release directory instead, which is what `ops/pseo-release.sh` does. Neighborhood pages are `noindex,follow` unless
 `--index-neighborhoods 1` is passed: the content is per city, so indexing near-identical neighborhood pages risks being
 treated as doorway pages. Only enable it once neighborhoods have their own content.
 
@@ -73,7 +82,7 @@ One-time host setup (the paths in the unit are a convention; adjust as needed):
     sudo cp ops/pseo-hostd.service /etc/systemd/system/ && sudo systemctl daemon-reload
     # Caddy must reach /run/pseo/pages.sock: run it as user or group `pseo`, or in the docker setup share
     # PSEO_RUN_DIR with the daemon and keep the socket directory group-accessible.
-    cp ops/pseo/site.caddy ops/pseo/enabled/       # then set PSEO_BASE_DOMAIN (see ops/pseo/site.caddy)
+    cp ops/pseo/site.caddy ops/pseo/enabled/       # and set PSEO_BASE_DOMAIN=pseo.ideiasemacao.com.br in the Caddy environment
 
 Publish a build:
 
@@ -81,12 +90,19 @@ Publish a build:
     ops/pseo-release.sh list
     sudo systemctl enable --now pseo-hostd
 
-Every artifact is checked against its metadata (sha256 and size) before it is published, and again by the daemon before
-Wasmtime loads it, because a `.cwasm` is native code. **Keep `/var/lib/pseo` writable only by the deploy user.**
+Every pack is checked against its metadata (sha256 and size) before it is published, and again by the daemon the first
+time it serves it, followed by a bounds check of the whole file. A pack is data, not code, but keep `/var/lib/pseo`
+writable only by the deploy user anyway.
+
+Domain: tenants are served at `https://<niche>-<city>.pseo.ideiasemacao.com.br/<neighborhood>`. The pSEO wildcard sits one
+level below the platform's `*.ideiasemacao.com.br` (which already exists), because a wildcard matches exactly one label;
+using the platform domain itself would make Caddy refuse the duplicate site. The certificate is a separate wildcard for
+`*.pseo.ideiasemacao.com.br` through ACME DNS-01 with the GoDaddy module and `DNS_API_TOKEN` the platform already uses. That
+issuance has not been exercised yet (see the tasks): check `docker compose logs caddy` after the first start.
 
 Checks after a publish:
 
-    curl --unix-socket /run/pseo/metrics.sock http://x/metrics | grep -E 'artifacts|rejected|resident|traps'
+    curl --unix-socket /run/pseo/metrics.sock http://x/metrics | grep -E 'artifacts|rejected|resident|load_fail'
     curl -sI https://<tenant>.<base>/              # expect 200, Content-Encoding only if you send Accept-Encoding: gzip
 
 ## 5. Rollback
@@ -94,32 +110,33 @@ Checks after a publish:
     ops/pseo-release.sh rollback                    # points `current` at the previous release and reloads
 
 The switch is one atomic symlink rename plus SIGHUP, so there is no window with a missing directory, and the daemon keeps
-serving resident instances during it. A tenant whose artifact changed is reloaded on its next request. The script keeps
+serving mapped packs during it. A tenant whose pack changed is mapped again on its next request. The script keeps
 the newest `PSEO_KEEP` (default 5) releases. A rollback needs no rebuild.
 
 ## 6. Monitoring and sizing
 
 - Metrics (Prometheus text) on the owner-only socket `/run/pseo/metrics.sock`: `pseo_pool_hits_total`, `pseo_pool_misses_total`,
-  `pseo_pool_evictions_total`, `pseo_pool_resident_instances`, `pseo_pool_resident_bytes`, `pseo_artifacts_rejected`,
-  `pseo_instance_traps_total`, `pseo_load_failures_total`, `pseo_request_duration_seconds`. They are not yet scraped by the
+  `pseo_pool_evictions_total`, `pseo_pool_resident_tenants`, `pseo_pool_resident_bytes`, `pseo_artifacts_rejected`,
+  `pseo_load_failures_total`, `pseo_request_duration_seconds`. They are not yet scraped by the
   existing monitoring: add a scrape of that socket (or a small exporter) where the other metrics are collected.
-- Alert on: `pseo_artifacts_rejected > 0` (a bad or incompatible artifact), `pseo_instance_traps_total` rising (a runaway
-  or corrupt module), a falling hit rate, and a 502 rate at Caddy (daemon down).
-- Sizing: with the default budget, plan ~270 KB of resident memory per active tenant and ~0.6 ms to load a tenant that is
-  not resident. At 3,000 tenants all resident the daemon uses ~800 MB: on a 1 GB host set `--budget-mb` so the pool evicts
-  (the shipped unit uses 512) and keep `MemoryMax` as a backstop. Do not set an address-space limit: Wasmtime reserves
-  10+ GB of virtual space.
+- Alert on: `pseo_artifacts_rejected > 0` (a bad pack), `pseo_load_failures_total` rising (mmap failing or a
+  file changing under the daemon), a falling hit rate, and a 502 rate at Caddy (daemon down).
+- Sizing: `--budget-mb` is the budget of mapped pack bytes and bounds the daemon's RSS (a pack is ~145 KB for a city with
+  12 neighborhoods). Measured with 3,000 tenants: 439 MB when everything is mapped, 63 MB with a 64 MB budget (69% hits under
+  zipf traffic), 19 MB with 16 MB. A miss costs a few microseconds once the pack was verified; the first load of each pack
+  costs ~0.5 ms (checksum). The default is 128 MB and the shipped unit uses 256 MB with `MemoryMax=512M` as a backstop. The
+  page cache of the OS holds the hot files and is not counted in the budget.
 
 ## 7. Failure modes
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
 | 502 from Caddy for every pSEO host | daemon down or socket not reachable by Caddy | `systemctl status pseo-hostd`; check socket mode and the user/group of Caddy; other sites keep working |
-| 502 for one tenant, `pseo_artifacts_rejected` > 0 | artifact adulterated, truncated, or built by another Wasmtime | read the daemon log line `refusing artifact`; rebuild and publish, or roll back |
-| 500 for one tenant | the module trapped or ran out of fuel; the instance was dropped | check `pseo_instance_traps_total`; rebuild that tenant |
+| 502 for one tenant, `pseo_artifacts_rejected` > 0 | pack adulterated, truncated, structurally invalid or of another format version | read the daemon log line `refusing artifact`; rebuild and publish, or roll back |
+| 500 for one tenant | the pack could not be mapped, or changed after it was verified | check `pseo_load_failures_total` and the daemon log; republish the release |
 | 404 for a page that should exist | tenant or slug not in the release, or uppercase/odd characters in the URL | `ops/pseo-release.sh list`; confirm the slug in the `.meta.json` |
 | 400 in the daemon log | something other than Caddy is writing to the socket | check who can open `/run/pseo/pages.sock` |
-| Memory near the limit | budget too high for the host | lower `--budget-mb`; the pool evicts the least recently used |
+| Memory near the limit | budget too high for the host | lower `--budget-mb`; the pool unmaps the least recently used packs |
 
 ## 8. Data attribution and licenses
 

@@ -22,6 +22,7 @@ struct BatchOptions {
     int max_retries = 3;                 // retries after the first attempt
     double max_cost_usd = 5.0;           // hard cap on estimated + actual spend
     double usd_per_mtok_in = 0.15, usd_per_mtok_out = 0.60;
+    double est_out_tokens = 1200;        // reserved per call before it is made (thinking models need more)
     double dup_threshold = 0.85;         // sketch Jaccard at or above this means "same page, other city"
     std::filesystem::path cache_dir;     // empty disables the cache
     std::function<void(int)> sleep_ms = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
@@ -111,7 +112,7 @@ inline BatchSummary run_batch(const std::vector<Target>& targets, Provider& prov
                 std::string prompt = master_prompt(opt.niche, t, lang, opt.prompt_version);
                 if (attempt > 0) prompt += "\nPrevious answer was rejected (" + last_error + "). Write a distinct version.";
                 // Cost cap: reserve an estimate before spending.
-                double est = (static_cast<double>(prompt.size()) / 4.0 * opt.usd_per_mtok_in + 1200.0 * opt.usd_per_mtok_out) / 1e6;
+                double est = (static_cast<double>(prompt.size()) / 4.0 * opt.usd_per_mtok_in + opt.est_out_tokens * opt.usd_per_mtok_out) / 1e6;
                 {
                     std::lock_guard<std::mutex> g(mu);
                     if (sum.spent_usd + est > opt.max_cost_usd) { res.status = Status::OverBudget; res.error = "cost cap reached"; done = true; break; }

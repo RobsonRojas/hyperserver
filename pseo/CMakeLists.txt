@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 project(pseo C CXX)
 
-# pSEO tools: geo database, content CLI, Wasm build and host (openspec: add-pseo-wasm-platform).
+# pSEO tools: geo database, content CLI, page packs and host daemon (openspec: add-pseo-wasm-platform).
 # Standalone on purpose: it reuses the vendored SQLite and nlohmann/json of edge-host without touching its build.
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,27 +30,17 @@ target_link_libraries(pseo_core INTERFACE ZLIB::ZLIB)
 add_executable(pseo src/main.cpp)
 target_link_libraries(pseo PRIVATE pseo_core)
 
-# Wasm host pieces need the Wasmtime C API: run tools/fetch_toolchain.sh first (see README).
-set(PSEO_TP ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-if(EXISTS ${PSEO_TP}/wasmtime-c-api/lib/libwasmtime.a)
-  add_library(pseo_wasmtime INTERFACE)
-  target_include_directories(pseo_wasmtime SYSTEM INTERFACE ${PSEO_TP}/wasmtime-c-api/include)
-  target_link_libraries(pseo_wasmtime INTERFACE ${PSEO_TP}/wasmtime-c-api/lib/libwasmtime.a)
-  foreach(t wasm_build hostd)
-    add_executable(test_pseo_${t} tests/test_${t}.cpp)
-    target_link_libraries(test_pseo_${t} PRIVATE pseo_core pseo_wasmtime)
-    target_compile_definitions(test_pseo_${t} PRIVATE PSEO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME pseo_${t} COMMAND test_pseo_${t})
-    set_tests_properties(pseo_${t} PROPERTIES SKIP_RETURN_CODE 77)
-  endforeach()
-  add_executable(pseo-hostd src/hostd.cpp)
-  target_link_libraries(pseo-hostd PRIVATE pseo_core pseo_wasmtime)
-  add_executable(pseo-bench tools/bench.cpp)
-  target_link_libraries(pseo-bench PRIVATE pseo_core pseo_wasmtime)
-  target_include_directories(pseo-bench PRIVATE src)
-  # TLS -> Caddy -> daemon; skipped unless tools/fetch_caddy.sh was run.
-  add_test(NAME pseo_e2e_edge COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e_edge.sh ${CMAKE_CURRENT_BINARY_DIR})
-  set_tests_properties(pseo_e2e_edge PROPERTIES SKIP_RETURN_CODE 77)
-else()
-  message(STATUS "pseo: Wasmtime not found in third_party; run pseo/tools/fetch_toolchain.sh to build the Wasm tests")
-endif()
+# Host daemon, benchmark tool and the pack/host tests (no external toolchain needed).
+foreach(t pack_build hostd)
+  add_executable(test_pseo_${t} tests/test_${t}.cpp)
+  target_link_libraries(test_pseo_${t} PRIVATE pseo_core)
+  add_test(NAME pseo_${t} COMMAND test_pseo_${t})
+endforeach()
+add_executable(pseo-hostd src/hostd.cpp)
+target_link_libraries(pseo-hostd PRIVATE pseo_core)
+add_executable(pseo-bench tools/bench.cpp)
+target_link_libraries(pseo-bench PRIVATE pseo_core)
+
+# TLS -> Caddy -> daemon; skipped unless tools/fetch_caddy.sh was run.
+add_test(NAME pseo_e2e_edge COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e_edge.sh ${CMAKE_CURRENT_BINARY_DIR})
+set_tests_properties(pseo_e2e_edge PROPERTIES SKIP_RETURN_CODE 77)

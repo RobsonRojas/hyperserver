@@ -93,6 +93,22 @@ int main() {
     EXPECT_TRUE(parse_openai_response(200, R"({"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":3,"completion_tokens":4}})").ok);
     EXPECT_TRUE(parse_openai_response(429, "{}").retryable);
     EXPECT_TRUE(!parse_openai_response(401, R"({"error":{"message":"bad key"}})").retryable);
+    // Anthropic: thinking block (empty) before the text block, usage with cache tokens, refusal, truncation, errors.
+    {
+        auto r = parse_anthropic_response(200, R"({"stop_reason":"end_turn","content":[{"type":"thinking","thinking":""},{"type":"text","text":"{\"a\":1}"}],"usage":{"input_tokens":10,"cache_read_input_tokens":5,"output_tokens":20}})");
+        EXPECT_TRUE(r.ok); EXPECT_EQ(r.text, "{\"a\":1}"); EXPECT_EQ(r.in_tokens, 15); EXPECT_EQ(r.out_tokens, 20);
+        EXPECT_TRUE(!parse_anthropic_response(200, R"({"stop_reason":"refusal","content":[]})").retryable);
+        EXPECT_TRUE(!parse_anthropic_response(200, R"({"stop_reason":"refusal","content":[{"type":"text","text":"x"}]})").ok);
+        EXPECT_TRUE(!parse_anthropic_response(200, R"({"stop_reason":"max_tokens","content":[{"type":"text","text":"{"}]})").ok);
+        EXPECT_TRUE(parse_anthropic_response(200, R"({"stop_reason":"end_turn","content":[{"type":"thinking","thinking":""}]})").retryable);
+        EXPECT_TRUE(parse_anthropic_response(429, "{}").retryable);
+        EXPECT_TRUE(parse_anthropic_response(529, R"({"error":{"type":"overloaded_error","message":"Overloaded"}})").retryable);
+        EXPECT_TRUE(!parse_anthropic_response(401, R"({"error":{"type":"authentication_error","message":"invalid x-api-key"}})").retryable);
+        EXPECT_TRUE(parse_anthropic_response(401, R"({"error":{"message":"invalid x-api-key"}})").error.find("invalid x-api-key") != std::string::npos);
+        EXPECT_TRUE(!parse_anthropic_response(200, "not json").ok);
+        EXPECT_EQ(anthropic_price("claude-opus-5-5").second, 20.0);
+        EXPECT_EQ(anthropic_price("claude-unknown-9").second, 50.0);  // unknown model: priced high, never under-counted
+    }
     EXPECT_EQ(parse_google_response(200, R"({"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2}})").text, "hi");
     EXPECT_TRUE(!parse_google_response(200, R"({"candidates":[]})").ok);
     EXPECT_TRUE(parse_google_response(503, "").retryable);

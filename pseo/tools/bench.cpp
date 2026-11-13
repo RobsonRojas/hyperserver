@@ -4,10 +4,10 @@
 //       (--host-suffix: talk to Caddy instead of the daemon: sends Host: <tenant>.d and the slug as the path)
 //       Sends keep-alive HTTP requests over a Unix socket (to pseo-hostd, or to Caddy's socket) and reports
 //       client side latency percentiles and the server's memory (/proc/PID).
-//   pseo-bench inproc --backend wasm|static-mmap|static-open --artifacts DIR --pages DIR --static DIR
+//   pseo-bench inproc --backend pack|static-mmap|static-open --artifacts DIR --pages DIR --static DIR
 //                     [--requests N] [--zipf S] [--budget-mb M]
-//       Compares the page backends without the HTTP layer: Wasm pool vs the same pages as static files
-//       (kept mmap'd, or opened per request). Reports lookup latency and process memory.
+//       Compares page backends without the HTTP layer: the daemon's pack pool vs one file per page (kept mmap'd, or
+//       opened per request). Reports lookup latency and process memory.
 //
 // Synthetic tenants only (see tools/bench_gen.py): slugs are "/" and bairro-0..11.
 #include <fcntl.h>
@@ -171,19 +171,19 @@ static int run_inproc(int argc, char** argv) {
     std::string sink; size_t bytes = 0;
 
     std::printf("backend=%s tenants=%zu requests=%zu zipf=%.2f\n", backend.c_str(), tenants.size(), total, zipf);
-    if (backend == "wasm") {
-        wasm::Engine engine; host::Catalog cat; cat.scan(arts);
-        host::Pool pool(engine, cat, budget, {});
+    if (backend == "pack") {
+        host::Catalog cat; cat.scan(arts);
+        host::Pool pool(cat, budget);
         print_rss(self, "before");
         for (size_t i = 0; i < total; ++i) {
             const std::string& t = tenants[pk.tenant()]; std::string s = pk.slug(); if (s == "/") s.clear();
-            auto t0 = Clock::now(); wasm::PageRef pr;
-            if (pool.serve(t, s, pr) == host::Outcome::Page) { sink.assign(reinterpret_cast<const char*>(pr.gzip), pr.gzip_len); bytes += sink.size(); }
+            auto t0 = Clock::now(); pack::Ref pr;
+            if (pool.serve(t, s, pr) == host::Outcome::Page) { sink.assign(reinterpret_cast<const char*>(pr.gz), pr.gz_len); bytes += sink.size(); }
             lat.push_back(us_since(t0));
         }
         print_pct(lat, "lookup latency");
         const auto& st = pool.stats();
-        std::printf("pool: resident=%zu (%.1f MB counted of %.0f MB budget) hits=%llu misses=%llu evictions=%llu avg cold load=%.0f us\n", pool.resident(),
+        std::printf("pool: mapped=%zu packs (%.1f MB of %.0f MB budget) hits=%llu misses=%llu evictions=%llu avg cold load=%.0f us\n", pool.resident(),
                     static_cast<double>(pool.resident_bytes()) / 1048576.0, static_cast<double>(budget) / 1048576.0, (unsigned long long)st.hits, (unsigned long long)st.misses,
                     (unsigned long long)st.evictions, st.misses ? static_cast<double>(st.cold_load_us) / static_cast<double>(st.misses) : 0.0);
         print_rss(self, "after");

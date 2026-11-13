@@ -26,7 +26,7 @@ http://*.pseo.test {
 	import $REPO/ops/pseo/routes.caddy
 }
 EOF2
-taskset -c 0 "$BUILD/pseo-hostd" --artifacts arts --socket "$PSEO_SOCKET" --budget-mb 1024 2>/dev/null & H=$!
+taskset -c 0 "$BUILD/pseo-hostd" --artifacts arts --socket "$PSEO_SOCKET" --budget-mb 256 2>/dev/null & H=$!
 XDG_DATA_HOME=$D/xdg taskset -c 0 "$CADDY" run --config "$D/Caddyfile" --adapter caddyfile 2>/dev/null & C=$!
 trap 'kill $C $H 2>/dev/null; wait 2>/dev/null; rm -rf "$D"' EXIT
 sleep 2; chmod 666 "$D/c.sock" 2>/dev/null
@@ -35,7 +35,7 @@ taskset -c 1 "$BUILD/pseo-bench" socket --socket "$D/c.sock" --host-suffix .pseo
 echo "caddy $(grep VmRSS /proc/$C/status)"
 echo "== over TLS, curl, one HTTP/2 connection, 300 tenants (each also a cold load)"
 args=(); res=()
-for t in $(ls arts | grep cwasm | head -300 | sed 's/.cwasm//'); do args+=(-o /dev/null "https://$t.pseo.test:18445/bairro-1"); res+=(--resolve "$t.pseo.test:18445:127.0.0.1"); done
+for t in $(ls arts | grep '\.pack$' | head -300 | sed 's/\.pack$//'); do args+=(-o /dev/null "https://$t.pseo.test:18445/bairro-1"); res+=(--resolve "$t.pseo.test:18445:127.0.0.1"); done
 LC_ALL=C taskset -c 1 curl -sk "${res[@]}" -w '%{time_starttransfer} %{http_code}\n' "${args[@]}" > "$D/tls.txt"
 LC_ALL=C awk '{print $1*1e6}' "$D/tls.txt" | sort -n | LC_ALL=C awk '{a[NR]=$1} END{printf "n=%d p50=%.0f us p90=%.0f p99=%.0f max=%.0f (time to first byte)\n", NR, a[int(NR*.5)+1], a[int(NR*.9)+1], a[int(NR*.99)+1], a[NR]}'
 awk '{print "status " $2}' "$D/tls.txt" | sort | uniq -c

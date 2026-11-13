@@ -1,11 +1,10 @@
-// pSEO host daemon pieces: artifact catalog, LRU instance pool, minimal HTTP/1.1 and the epoll server
-// (openspec: add-pseo-wasm-platform, section 4). Single threaded on purpose: the target is 1 vCPU, and a single loop
-// means the pool needs no locks and a page pointer into linear memory stays valid until the response is copied.
+// pSEO host daemon pieces: artifact catalog, LRU pool of mapped packs, minimal HTTP/1.1 and the epoll server
+// (openspec: add-pseo-wasm-platform, sections 4 and 7). Single threaded on purpose: the target is 1 vCPU, and a single
+// loop means the pool needs no locks and a page pointer into a mapping stays valid until the response is copied.
 //
 // Trust model: tenant and slug come from headers set by the terminator (Caddy) and the daemon only listens on a Unix
-// socket, so the public port never reaches it. Artifacts are native code: each one is verified against its
-// .meta.json (sha256, ABI, Wasmtime version) before the first load, and the artifact directory must be writable only
-// by the build user (builds publish with an atomic rename).
+// socket, so the public port never reaches it. A pack is data, not code, but it is still checked before it is served:
+// sha256 and size against its .meta.json, then a full bounds validation (pack.h).
 #pragma once
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -28,8 +27,10 @@
 #include <string>
 #include <unordered_map>
 
+#include <sys/mman.h>
+
+#include "pack.h"
 #include "sha256.h"
-#include "wasm_host.h"
 #include <json.hpp>
 
 namespace pseo::host {
@@ -52,9 +53,9 @@ inline bool slurp(const fs::path& p, std::string& out) {
 // ---------------------------------------------------------------- catalog
 
 struct Artifact {
-    std::string tenant, sha256, wasmtime;
-    fs::path cwasm;
-    int abi = 0, pages = 0;
+    std::string tenant, sha256, format;
+    fs::path file;
+    int pages = 0;
     uint64_t bytes = 0;
     bool verified = false;
     std::string reject;  // non-empty: refused for good (until the artifact changes); reported in metrics and logs
@@ -62,7 +63,7 @@ struct Artifact {
 
 class Catalog {
 public:
-    // Reads every <tenant>.meta.json in `dir`. Cheap: no .cwasm is read here (verification is lazy, at first load), so
+    // Reads every <tenant>.meta.json in `dir`. Cheap: no .pack is read here (verification is lazy, at first load), so
     // a restart with thousands of artifacts is instant. Entries keep their verified/rejected state while unchanged.
     size_t scan(const fs::path& dir) {
         std::unordered_map<std::string, Artifact> fresh;
@@ -78,11 +79,11 @@ public:
                 if (!slurp(e.path(), text)) continue;
                 auto m = nlohmann::json::parse(text);
                 Artifact a;
-                a.tenant = tenant; a.cwasm = dir / (tenant + ".cwasm");
-                a.sha256 = m.at("cwasm_sha256").get<std::string>(); a.wasmtime = m.at("wasmtime").get<std::string>();
-                a.abi = m.at("abi").get<int>(); a.pages = m.value("pages", 0); a.bytes = m.at("cwasm_bytes").get<uint64_t>();
+                a.tenant = tenant; a.file = dir / (tenant + ".pack");
+                a.sha256 = m.at("pack_sha256").get<std::string>(); a.format = m.at("format").get<std::string>();
+                a.pages = m.value("pages", 0); a.bytes = m.at("pack_bytes").get<uint64_t>();
                 if (m.at("tenant").get<std::string>() != tenant) continue;  // metadata of another tenant
-                if (!fs::exists(a.cwasm)) continue;
+                if (!fs::exists(a.file)) continue;
                 auto old = map_.find(tenant);
                 if (old != map_.end() && old->second.sha256 == a.sha256) { a.verified = old->second.verified; a.reject = old->second.reject; }
                 fresh.emplace(tenant, std::move(a));
@@ -96,17 +97,16 @@ public:
     size_t size() const { return map_.size(); }
     size_t rejected() const { size_t n = 0; for (auto& [k, a] : map_) n += !a.reject.empty(); return n; }
 
-    // Checks the artifact before it is handed to Wasmtime (which trusts it as native code).
+    // Checks the artifact before it is mapped: format version, then size and sha256 against the metadata.
     static void verify(Artifact& a) {
         if (a.verified || !a.reject.empty()) return;
-        if (a.abi != 1) { a.reject = "unsupported module ABI " + std::to_string(a.abi); return; }
-        if (a.wasmtime.find(std::string("wasmtime ") + WASMTIME_VERSION) != 0) {
-            a.reject = "built by '" + a.wasmtime + "', host runs Wasmtime " + WASMTIME_VERSION; return;
-        }
+        if (a.format != pack::kFormat) { a.reject = "unsupported pack format '" + a.format + "'"; return; }
         std::string bytes;
-        if (!slurp(a.cwasm, bytes)) { a.reject = "cannot read artifact"; return; }
+        if (!slurp(a.file, bytes)) { a.reject = "cannot read artifact"; return; }
         if (bytes.size() != a.bytes) { a.reject = "size does not match metadata"; return; }
         if (Sha256::of(bytes) != a.sha256) { a.reject = "sha256 does not match metadata"; return; }
+        std::string err;
+        if (!pack::View::validate(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), err)) { a.reject = "invalid pack: " + err; return; }
         a.verified = true;
     }
 
@@ -119,15 +119,38 @@ private:
 enum class Outcome { Page, UnknownTenant, UnknownSlug, Rejected, Failed };
 
 struct PoolStats {
-    uint64_t hits = 0, misses = 0, evictions = 0, rejects = 0, load_failures = 0, traps = 0, cold_load_us = 0;
+    uint64_t hits = 0, misses = 0, evictions = 0, rejects = 0, load_failures = 0, cold_load_us = 0;
+};
+
+// A read-only mapping of one pack file. Only the pages that are actually served become resident.
+class Mapped {
+public:
+    static std::unique_ptr<Mapped> open(const fs::path& path, std::string& error) {
+        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { error = std::string("cannot open: ") + std::strerror(errno); return nullptr; }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); error = "cannot stat or empty"; return nullptr; }
+        void* p = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) { error = std::string("mmap failed: ") + std::strerror(errno); return nullptr; }
+        return std::unique_ptr<Mapped>(new Mapped(static_cast<const uint8_t*>(p), static_cast<size_t>(st.st_size)));
+    }
+    ~Mapped() { ::munmap(const_cast<uint8_t*>(p_), n_); }
+    Mapped(const Mapped&) = delete;
+    Mapped& operator=(const Mapped&) = delete;
+    const uint8_t* data() const { return p_; }
+    size_t size() const { return n_; }
+private:
+    Mapped(const uint8_t* p, size_t n) : p_(p), n_(n) {}
+    const uint8_t* p_; size_t n_;
 };
 
 class Pool {
 public:
-    Pool(wasm::Engine& e, Catalog& c, size_t budget_bytes, wasm::Limits lim) : engine_(e), catalog_(c), budget_(budget_bytes), lim_(lim) {}
+    Pool(Catalog& c, size_t budget_bytes) : catalog_(c), budget_(budget_bytes) {}
 
-    // `page` points into the instance's linear memory: copy it before the next call.
-    Outcome serve(const std::string& tenant, const std::string& slug, wasm::PageRef& page, std::string* why = nullptr) {
+    // `page` points into the mapping: copy it before the next call (a later call may evict that mapping).
+    Outcome serve(const std::string& tenant, const std::string& slug, pack::Ref& page, std::string* why = nullptr) {
         Artifact* a = catalog_.find(tenant);
         if (!a) { drop(tenant); return Outcome::UnknownTenant; }
         Node* n = nullptr;
@@ -137,7 +160,7 @@ public:
             ++stats_.hits;
             n = &*it->second;
         } else {
-            if (it != idx_.end()) drop(tenant);  // artifact was replaced: reload
+            if (it != idx_.end()) drop(tenant);  // artifact was replaced: map the new file
             ++stats_.misses;
             auto t0 = std::chrono::steady_clock::now();
             n = load(*a, why);
@@ -145,52 +168,43 @@ public:
             stats_.cold_load_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
             evict(tenant);
         }
-        bool failed = false;
-        auto r = n->inst->lookup(slug, &failed);
-        if (failed) {  // trap, fuel exhausted or corrupt result: the instance is discarded, others are unaffected
-            ++stats_.traps;
-            if (why) *why = n->inst->last_error();
-            drop(tenant);
-            return Outcome::Failed;
-        }
+        auto r = n->view.find(slug);
         if (!r) return Outcome::UnknownSlug;
         page = *r;
         return Outcome::Page;
     }
 
     size_t resident() const { return lru_.size(); }
-    size_t resident_bytes() const { return resident_bytes_; }
+    size_t resident_bytes() const { return resident_bytes_; }  // mapped bytes, an upper bound of the resident memory
     size_t budget() const { return budget_; }
     const PoolStats& stats() const { return stats_; }
     bool is_resident(const std::string& tenant) const { return idx_.count(tenant) != 0; }
 
 private:
-    struct Node { std::string tenant, sha; std::unique_ptr<wasm::Module> mod; std::unique_ptr<wasm::Instance> inst; size_t cost = 0; };
+    struct Node { std::string tenant, sha; std::unique_ptr<Mapped> map; pack::View view; size_t cost = 0; };
 
     Node* load(Artifact& a, std::string* why) {
         if (!a.reject.empty()) { if (why) *why = a.reject; return nullptr; }  // already refused: no re-read, no new log line
         Catalog::verify(a);
-        std::string err = a.reject;
         if (a.reject.empty()) {
-            auto mod = wasm::Module::open(engine_, a.cwasm.string(), err);  // mmap of the .cwasm
-            if (mod) {
-                auto inst = wasm::Instance::create(engine_, *mod, lim_, err);
-                if (inst) {
-                    Node n; n.tenant = a.tenant; n.sha = a.sha256; n.cost = static_cast<size_t>(a.bytes) + inst->memory_bytes();
-                    n.mod = std::move(mod); n.inst = std::move(inst);
-                    lru_.push_front(std::move(n));
+            std::string err;
+            auto map = Mapped::open(a.file, err);
+            if (map) {
+                // The file could have changed between verify() and mmap: validate what is actually mapped.
+                if (map->size() == a.bytes && pack::View::validate(map->data(), map->size(), err)) {
+                    pack::View view(map->data(), map->size());
+                    size_t cost = map->size();
+                    lru_.push_front(Node{a.tenant, a.sha256, std::move(map), view, cost});
                     idx_[a.tenant] = lru_.begin();
-                    resident_bytes_ += lru_.front().cost;
+                    resident_bytes_ += cost;
                     return &lru_.front();
                 }
-                // The module is valid but could not start under the current limits: a failed request (500), not a
-                // verdict on the artifact, so it is retried instead of being remembered as rejected.
-                ++stats_.load_failures;
-                if (why) *why = err;
-                std::fprintf(stderr, "pseo-hostd: cannot instantiate %s: %s\n", a.tenant.c_str(), err.c_str());
-                return nullptr;
+                if (err.empty()) err = "file changed after verification";
             }
-            a.reject = err.empty() ? "load failed" : err;  // incompatible CPU/version or corrupt file
+            ++stats_.load_failures;  // a failed request, not a verdict on the artifact: retried on the next one
+            if (why) *why = err;
+            std::fprintf(stderr, "pseo-hostd: cannot load %s: %s\n", a.tenant.c_str(), err.c_str());
+            return nullptr;
         }
         ++stats_.rejects;
         if (why) *why = a.reject;
@@ -198,7 +212,7 @@ private:
         return nullptr;
     }
 
-    // Evicts least recently used instances until under budget; `keep` (the one being served) is never evicted.
+    // Evicts least recently used mappings until under budget; `keep` (the one being served) is never evicted.
     void evict(const std::string& keep) {
         while (resident_bytes_ > budget_ && lru_.size() > 1) {
             auto last = std::prev(lru_.end());
@@ -210,10 +224,8 @@ private:
     void drop(const std::string& tenant) { auto it = idx_.find(tenant); if (it != idx_.end()) erase(it->second); }
     void erase(std::list<Node>::iterator it) { resident_bytes_ -= it->cost; idx_.erase(it->tenant); lru_.erase(it); }
 
-    wasm::Engine& engine_;
     Catalog& catalog_;
     size_t budget_;
-    wasm::Limits lim_;
     std::list<Node> lru_;
     std::unordered_map<std::string, std::list<Node>::iterator> idx_;
     size_t resident_bytes_ = 0;
@@ -460,7 +472,7 @@ inline std::string Server::handle(const Request& r) {
     const std::string slug = r.slug == "/" ? std::string() : r.slug;
     if (!valid_id(r.tenant, 200) || !valid_id(slug)) return reply(400, "Bad Request", "invalid routing headers\n");
 
-    wasm::PageRef page; std::string why;
+    pack::Ref page; std::string why;
     switch (pool_.serve(r.tenant, slug, page, &why)) {
         case Outcome::UnknownTenant:
         case Outcome::UnknownSlug: return reply(404, "Not Found", "not found\n");
@@ -469,7 +481,7 @@ inline std::string Server::handle(const Request& r) {
         case Outcome::Page: break;
     }
     bool gz = accepts_gzip(r.accept_encoding);
-    std::string_view body = gz ? std::string_view(reinterpret_cast<const char*>(page.gzip), page.gzip_len)
+    std::string_view body = gz ? std::string_view(reinterpret_cast<const char*>(page.gz), page.gz_len)
                                : std::string_view(reinterpret_cast<const char*>(page.html), page.html_len);
     std::string out = response(200, "OK", "text/html; charset=utf-8", body, r.method == "HEAD", r.keep_alive,
                                gz ? "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nCache-Control: public, max-age=300\r\n"
@@ -488,9 +500,8 @@ inline std::string Server::metrics_text() const {
       << "# TYPE pseo_pool_evictions_total counter\npseo_pool_evictions_total " << s.evictions << "\n"
       << "# TYPE pseo_artifact_rejects_total counter\npseo_artifact_rejects_total " << s.rejects << "\n"
       << "# TYPE pseo_load_failures_total counter\npseo_load_failures_total " << s.load_failures << "\n"
-      << "# TYPE pseo_instance_traps_total counter\npseo_instance_traps_total " << s.traps << "\n"
       << "# TYPE pseo_cold_load_seconds_total counter\npseo_cold_load_seconds_total " << static_cast<double>(s.cold_load_us) / 1e6 << "\n"
-      << "# TYPE pseo_pool_resident_instances gauge\npseo_pool_resident_instances " << pool_.resident() << "\n"
+      << "# TYPE pseo_pool_resident_tenants gauge\npseo_pool_resident_tenants " << pool_.resident() << "\n"
       << "# TYPE pseo_pool_resident_bytes gauge\npseo_pool_resident_bytes " << pool_.resident_bytes() << "\n"
       << "# TYPE pseo_pool_budget_bytes gauge\npseo_pool_budget_bytes " << pool_.budget() << "\n"
       << "# TYPE pseo_artifacts gauge\npseo_artifacts " << catalog_.size() << "\n"

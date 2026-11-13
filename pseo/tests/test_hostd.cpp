@@ -1,5 +1,4 @@
-// Host daemon: pool, routing, sandbox and the Unix socket server (openspec: add-pseo-wasm-platform, 4.1 to 4.7).
-// Skips (exit 77) when the toolchain was not fetched.
+// Host daemon: pool, routing, bad artifacts and the Unix socket server (openspec: add-pseo-wasm-platform, sections 4 and 7).
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -48,10 +47,7 @@ static std::string talk(const std::string& path, const std::string& payload, boo
 }
 
 int main() {
-    fs::path root = PSEO_ROOT;
     BuildOptions bo;
-    bo.wasi_sdk = root / "third_party/wasi-sdk"; bo.wasmtime = root / "third_party/wasmtime-cli/wasmtime"; bo.module_stub = root / "src/wasm/module_stub.cpp";
-    if (!fs::exists(bo.wasmtime) || !fs::exists(bo.wasi_sdk / "bin/clang++")) { std::puts("skip: run pseo/tools/fetch_toolchain.sh"); return 77; }
     bo.render.base_domain = "paginas.test";
 
     fs::path dir = fs::temp_directory_path() / ("pseo-hostd-" + std::to_string(getpid()));
@@ -63,39 +59,29 @@ int main() {
         if (!built.back().ok) { std::fprintf(stderr, "build failed: %s\n", built.back().error.c_str()); return 1; }
     }
     const std::string A = built[0].tenant, B = built[1].tenant, C = built[2].tenant;
-    BuildOptions bo_run = bo; bo_run.module_stub = root / "tests/wasm/module_runaway.cpp";
-    BuildResult runaway = build_tenant(city("Runaway", "runaway"), bo_run, arts);
-    if (!runaway.ok) { std::fprintf(stderr, "build failed: %s\n", runaway.error.c_str()); return 1; }
-    const std::string RUN = runaway.tenant;
 
-    // Incompatible artifacts: another Wasmtime version, and a tampered file (hash mismatch, never deserialized).
-    auto write_variant = [&](const std::string& name, const std::string& wasmtime_ver, bool tamper) {
-        std::string bytes; host::slurp(built[0].cwasm, bytes);
-        std::string text; host::slurp(built[0].meta, text);
-        auto m = nlohmann::json::parse(text);
-        m["tenant"] = name; m["wasmtime"] = wasmtime_ver;
-        if (tamper) bytes[bytes.size() / 2] ^= 0x5a;
-        std::ofstream(arts / (name + ".cwasm"), std::ios::binary) << bytes;
+    // Bad artifacts, each as its own tenant: tampered bytes (hash mismatch), a pack of another format version, and a
+    // pack whose hash matches its metadata but whose structure is hostile (offset past the end).
+    std::string good_bytes, good_meta;
+    host::slurp(built[0].pack_file, good_bytes); host::slurp(built[0].meta, good_meta);
+    auto write_variant = [&](const std::string& name, const std::string& bytes, bool fix_hash, const std::string& format) {
+        auto m = nlohmann::json::parse(good_meta);
+        m["tenant"] = name; m["format"] = format;
+        if (fix_hash) { m["pack_sha256"] = Sha256::of(bytes); m["pack_bytes"] = bytes.size(); }
+        std::ofstream(arts / (name + ".pack"), std::ios::binary) << bytes;
         std::ofstream(arts / (name + ".meta.json")) << m.dump();
     };
-    write_variant("old-wasmtime", "wasmtime 49.0.0 (deadbeef)", false);
-    { std::string t; host::slurp(built[0].meta, t); write_variant("tampered", nlohmann::json::parse(t)["wasmtime"].get<std::string>(), true); }
+    { std::string t = good_bytes; t[t.size() / 2] ^= 0x5a; write_variant("tampered", t, false, "pack1"); }
+    write_variant("other-format", good_bytes, true, "pack9");
+    { std::string h = good_bytes; for (int i = 0; i < 8; ++i) h[8 + pack::kSlugMax + i] = char(0xff); write_variant("hostile", h, true, "pack1"); }
 
-    wasm::Engine engine;
     host::Catalog catalog;
     EXPECT_EQ(catalog.scan(arts), 6u);
     EXPECT_TRUE(catalog.find("../etc/passwd") == nullptr);
 
-    // Budget for roughly two resident tenants.
-    size_t one = 0;
-    {   // measure what one resident tenant costs in this build
-        host::Catalog probe_cat; probe_cat.scan(arts);
-        host::Pool probe(engine, probe_cat, 64 << 20, {});
-        wasm::PageRef pr; probe.serve(A, "", pr);
-        one = probe.resident_bytes();
-        EXPECT_TRUE(one > static_cast<size_t>(fs::file_size(built[0].cwasm)));
-    }
-    host::Pool pool(engine, catalog, one * 2 + one / 2, {});
+    // Budget for roughly two resident tenants (the cost of a tenant is the size of its pack).
+    size_t one = static_cast<size_t>(fs::file_size(built[0].pack_file));
+    host::Pool pool(catalog, one * 2 + one / 2);
     host::Options opt; opt.socket_path = (dir / "pseo.sock").string(); opt.metrics_path = (dir / "metrics.sock").string();
     host::Server server(pool, catalog, opt);
 
@@ -146,46 +132,47 @@ int main() {
     EXPECT_TRUE(pool.is_resident(B) && pool.is_resident(C));
     EXPECT_TRUE(pool.stats().evictions >= 1);
     EXPECT_TRUE(pool.resident_bytes() <= pool.budget());
-    EXPECT_TRUE(fs::exists(built[0].cwasm));
+    EXPECT_TRUE(fs::exists(built[0].pack_file));
     // Cold load: a request to the evicted tenant maps it again and it re-enters the pool.
     uint64_t m2 = pool.stats().misses;
     EXPECT_EQ(status_of(server.handle(req(A, ""))), 200);
     EXPECT_EQ(pool.stats().misses, m2 + 1);
     EXPECT_TRUE(pool.is_resident(A));
 
-    // Incompatible or tampered artifacts: refused with 502, reported, other tenants unaffected.
-    EXPECT_EQ(status_of(server.handle(req("old-wasmtime", ""))), 502);
+    // Bad artifacts: refused with 502, reported, remembered, other tenants unaffected.
     EXPECT_EQ(status_of(server.handle(req("tampered", ""))), 502);
     EXPECT_EQ(status_of(server.handle(req("tampered", ""))), 502);  // remembered, not re-read
-    EXPECT_EQ(pool.stats().rejects, 2u);
-    EXPECT_EQ(catalog.rejected(), 2u);
-    EXPECT_TRUE(!pool.is_resident("tampered") && !pool.is_resident("old-wasmtime"));
+    EXPECT_EQ(status_of(server.handle(req("other-format", ""))), 502);
+    EXPECT_EQ(status_of(server.handle(req("hostile", ""))), 502);
+    EXPECT_EQ(pool.stats().rejects, 3u);
+    EXPECT_EQ(catalog.rejected(), 3u);
+    EXPECT_EQ(catalog.find("hostile")->reject.rfind("invalid pack", 0), 0u);
+    EXPECT_TRUE(!pool.is_resident("tampered") && !pool.is_resident("other-format") && !pool.is_resident("hostile"));
     EXPECT_EQ(status_of(server.handle(req(A, ""))), 200);
 
-    // Runaway page: the module never returns for slug "loop". Fuel aborts it (500), the instance is discarded and the
-    // other tenants, and the same tenant's next request, are served normally.
-    EXPECT_EQ(status_of(server.handle(req(RUN, ""))), 200);
-    EXPECT_TRUE(pool.is_resident(RUN));
-    uint64_t traps = pool.stats().traps;
-    EXPECT_EQ(status_of(server.handle(req(RUN, "loop"))), 500);
-    EXPECT_EQ(pool.stats().traps, traps + 1);
-    EXPECT_TRUE(!pool.is_resident(RUN));
-    EXPECT_EQ(status_of(server.handle(req(A, ""))), 200);
-    EXPECT_EQ(status_of(server.handle(req(RUN, ""))), 200);  // fresh instance
-    // Starved of fuel the module cannot even start: a failed request, not a crash, and not remembered as rejected.
+    // A file that changes after it was verified (same size, hostile content) is caught when it is mapped. Done in a private
+    // directory: rewriting a pack in place under a live mapping is exactly what the build never does (it renames).
     {
-        wasm::Limits lim; lim.fuel_per_call = 1;
-        host::Pool p2(engine, catalog, 64 << 20, lim);
-        wasm::PageRef pr; std::string why;
-        EXPECT_TRUE(p2.serve(A, "", pr, &why) == host::Outcome::Failed);
+        fs::path d2 = dir / "arts2"; fs::create_directories(d2);
+        fs::copy_file(built[1].pack_file, d2 / built[1].pack_file.filename()); fs::copy_file(built[1].meta, d2 / built[1].meta.filename());
+        host::Catalog c2; c2.scan(d2);
+        host::Artifact* art = c2.find(B);
+        host::Catalog::verify(*art);
+        EXPECT_TRUE(art->verified);
+        std::string swapped = read_file(d2 / built[1].pack_file.filename());
+        for (int i = 0; i < 8; ++i) swapped[8 + pack::kSlugMax + i] = char(0xff);
+        std::ofstream(d2 / built[1].pack_file.filename(), std::ios::binary | std::ios::trunc) << swapped;
+        host::Pool p2(c2, 64 << 20);
+        pack::Ref pr; std::string w;
+        EXPECT_TRUE(p2.serve(B, "", pr, &w) == host::Outcome::Failed);
         EXPECT_EQ(p2.stats().load_failures, 1u);
-        EXPECT_EQ(catalog.find(A)->reject, std::string());
+        EXPECT_EQ(c2.find(B)->reject, std::string());  // not a verdict on the artifact: retried on the next request
     }
 
     // Replaced artifact: a rebuild with new content is picked up by a rescan (SIGHUP) and the resident instance reloads.
     auto changed = city("Alfa", "alfa"); changed["content"]["description"] = "Texto novo e totalmente diferente sobre Alfa. " + std::string(200, 'z');
     BuildResult a2 = build_tenant(changed, bo, arts);
-    EXPECT_TRUE(a2.ok && a2.cwasm_sha256 != built[0].cwasm_sha256);
+    EXPECT_TRUE(a2.ok && a2.pack_sha256 != built[0].pack_sha256);
     EXPECT_EQ(catalog.scan(arts), 6u);
     uint64_t m3 = pool.stats().misses;
     std::string fresh = server.handle(req(A, ""));
@@ -194,7 +181,7 @@ int main() {
     EXPECT_EQ(pool.stats().misses, m3 + 1);
     // Unchanged artifacts keep their state across a rescan (verified and rejected flags are not lost).
     EXPECT_EQ(catalog.scan(arts), 6u);
-    EXPECT_EQ(catalog.rejected(), 2u);
+    EXPECT_EQ(catalog.rejected(), 3u);
 
     // ---- socket server
     std::string err;
@@ -225,7 +212,7 @@ int main() {
     std::string met = talk(opt.metrics_path, "GET /metrics HTTP/1.1\r\n\r\n");
     EXPECT_TRUE(met.find("pseo_pool_hits_total") != std::string::npos);
     EXPECT_TRUE(met.find("pseo_requests_total{status=\"200\"}") != std::string::npos);
-    EXPECT_TRUE(met.find("pseo_artifacts_rejected 2") != std::string::npos);
+    EXPECT_TRUE(met.find("pseo_artifacts_rejected 3") != std::string::npos);
     EXPECT_TRUE(met.find("pseo_request_duration_seconds_bucket{le=\"+Inf\"}") != std::string::npos);
 
     stop = true; loop.join();

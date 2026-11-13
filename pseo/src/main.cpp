@@ -5,10 +5,9 @@
 //   pseo ingest-admin1  --db D --file admin1CodesASCII.txt
 //   pseo ingest-neighborhoods --db D --file bairros.csv
 //   pseo build          --pages DIR --out DIR --base-domain D [--contact-url U] [--index-neighborhoods 1]
-//                       [--toolchain pseo/third_party]
 //   pseo select         --db D --niche N [--country BR] [--state PR] [--city slug]
-//   pseo generate       --db D --niche N --out DIR [--cache DIR] [--provider openai|google] [--model M]
-//                       [--concurrency 4] [--max-cost-usd 5] [--limit N] [--scope flags as select]
+//   pseo generate       --db D --niche N --out DIR [--cache DIR] [--provider claude|openai|google] [--model M]
+//                       [--concurrency 4] [--max-cost-usd 2] [--effort low|medium|high] [--limit N] [--scope flags as select]
 #include <cstdlib>
 #include <algorithm>
 #include <filesystem>
@@ -56,10 +55,7 @@ int main(int argc, char** argv) {
         auto f = parse_flags(argc, argv, 2);
         if (cmd == "build") {  // does not need the geo database
             namespace fs = std::filesystem;
-            fs::path tc = opt(f, "toolchain", "pseo/third_party");
             BuildOptions bo;
-            bo.wasi_sdk = tc / "wasi-sdk"; bo.wasmtime = tc / "wasmtime-cli" / "wasmtime";
-            bo.module_stub = opt(f, "module-stub", "pseo/src/wasm/module_stub.cpp");
             bo.render.base_domain = need(f, "base-domain");
             bo.render.contact_url = opt(f, "contact-url");
             bo.render.index_neighborhoods = opt(f, "index-neighborhoods", "0") == "1";
@@ -71,7 +67,7 @@ int main(int argc, char** argv) {
                 json page = json::parse(std::ifstream(file), nullptr, false);
                 if (page.is_discarded()) { std::cerr << "skip (invalid json): " << file << "\n"; ++bad; continue; }
                 BuildResult r = build_tenant(page, bo, need(f, "out"));
-                if (r.ok) { ++ok; std::cout << r.tenant << " pages=" << r.pages << " sha256=" << r.cwasm_sha256.substr(0, 12) << "\n"; }
+                if (r.ok) { ++ok; std::cout << r.tenant << " pages=" << r.pages << " sha256=" << r.pack_sha256.substr(0, 12) << "\n"; }
                 else { ++bad; std::cerr << r.tenant << ": " << r.error << "\n"; }
             }
             std::cout << "built=" << ok << " failed=" << bad << "\n";
@@ -96,11 +92,18 @@ int main(int argc, char** argv) {
             BatchOptions o;
             o.niche = need(f, "niche");
             o.concurrency = static_cast<int>(to_int(opt(f, "concurrency", "4")));
-            o.max_cost_usd = std::stod(opt(f, "max-cost-usd", "5"));
+            o.max_cost_usd = std::stod(opt(f, "max-cost-usd", "2"));
             o.cache_dir = opt(f, "cache", "pseo-cache");
-            std::string provider = opt(f, "provider", "openai");
+            std::string provider = opt(f, "provider", "claude");
             std::unique_ptr<Provider> p;
-            if (provider == "openai") {
+            if (provider == "claude") {
+                const char* key = std::getenv("ANTHROPIC_API_KEY");
+                if (!key || !*key) throw std::runtime_error("ANTHROPIC_API_KEY is not set");
+                std::string model = opt(f, "model", "claude-opus-5-5");
+                p = std::make_unique<AnthropicProvider>(key, model, opt(f, "effort", ""));
+                auto [pin, pout] = anthropic_price(model);
+                o.usd_per_mtok_in = pin; o.usd_per_mtok_out = pout; o.est_out_tokens = 3000;  // answer plus thinking
+            } else if (provider == "openai") {
                 const char* key = std::getenv("OPENAI_API_KEY");
                 if (!key || !*key) throw std::runtime_error("OPENAI_API_KEY is not set");
                 p = std::make_unique<OpenAiProvider>(key, opt(f, "model", "gpt-4o-mini"));

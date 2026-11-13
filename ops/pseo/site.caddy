@@ -2,7 +2,8 @@
 # ops/pseo/enabled/, which Caddyfile.compose imports, and by setting PSEO_BASE_DOMAIN in the environment.
 # The certificate is a wildcard for *.PSEO_BASE_DOMAIN issued by ACME DNS-01, with the same DNS module and token as the
 # platform wildcard in Caddyfile.compose, so the base domain must be on the DNS provider that module supports.
-# Use a domain separate from the platform and customer domains: its cookies, reputation and Search Console stay apart.
+# PSEO_BASE_DOMAIN=pseo.ideiasemacao.com.br: one level below the platform wildcard (*.ideiasemacao.com.br), because a wildcard
+# covers exactly one label and the same address twice is a Caddy error. Cookies and Search Console stay apart as well.
 *.{$PSEO_BASE_DOMAIN} {
 	tls {
 		dns godaddy {env.DNS_API_TOKEN}

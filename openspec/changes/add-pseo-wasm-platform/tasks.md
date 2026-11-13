@@ -46,3 +46,15 @@
 - [x] 6.1 Gerar 3.000+ páginas sintéticas e medir memória residente, p50/p99 no daemon e no Caddy em 1 vCPU/1 GB
 - [x] 6.2 Comparar com arquivos estáticos em mmap e registrar a decisão sobre manter o Wasm (recomendação registrada em docs/pseo-benchmark.md; a decisão final é do dono do produto)
 - [x] 6.3 Documentar operação (ingestão, lote, build, deploy, rollback) e atribuição GeoNames
+
+## 7. Backend estático (decisão de 2026-11-13: substitui o Wasm das seções 3 e 4)
+
+- [x] 7.1 Formato `pack1` com validação de limites (`pack.h`) e build que grava `<tenant>.pack` + `.meta.json` de forma atômica e reprodutível
+- [x] 7.2 Daemon com pool LRU de packs mapeados, verificação de hash/formato/estrutura e rejeição de pack adulterado ou hostil
+- [x] 7.3 Remover o caminho Wasm (host, módulo stub, toolchain) e ajustar testes, release, unit do systemd e scripts de benchmark
+- [x] 7.4 Reexecutar o benchmark com o novo backend e atualizar `docs/pseo-benchmark.md`
+- [x] 7.5 Provedor Claude (Messages API) como padrão, com teto de US$ 2 e preço por modelo
+- [x] 7.6 Domínio `pseo.ideiasemacao.com.br` ao lado do curinga da plataforma, coberto no teste ponta a ponta
+- [ ] 7.7 Executar um lote real com `ANTHROPIC_API_KEY` (começar com `--limit 3`) e revisar as páginas por amostragem
+- [ ] 7.8 Emitir o certificado wildcard real por DNS-01 no GoDaddy e conferir o roteamento em produção
+

@@ -12,7 +12,7 @@ The `pseo` CLI SHALL accept a niche and a geographic scope (country, state or ci
 - **THEN** the CLI exits with a non-zero status and an error naming the scope, without calling any LLM
 
 ### Requirement: Concurrent LLM enrichment
-For each target the CLI SHALL request unique FAQs, a contextual description and local technical data from an LLM provider (OpenAI or Google AI Studio) using a master prompt, with a configurable concurrency limit, retries with backoff and a cap on total estimated cost.
+For each target the CLI SHALL request unique FAQs, a contextual description and local technical data from an LLM provider (Anthropic Claude by default; OpenAI or Google AI Studio as alternatives) using a master prompt, with a configurable concurrency limit, retries with backoff and a cap on total estimated cost.
 
 #### Scenario: Provider failure on one target
 - **WHEN** the provider returns an error for one location after the configured retries
@@ -33,13 +33,14 @@ The CLI SHALL validate each LLM response against a JSON schema (required fields,
 - **WHEN** a response is nearly identical to another page of the same batch
 - **THEN** it is flagged and regenerated so that pages are not thin or duplicated content
 
-### Requirement: AOT compilation of pages
-The build SHALL embed the HTML template, CSS and validated JSON into C++ sources at build time, compile them to `.wasm` and then to `.cwasm` with the Wasmtime AOT compiler, producing one artifact per tenant with a content hash.
+### Requirement: Page pack build
+The build SHALL render the HTML template, CSS and validated JSON into static pages and write them, with their gzip variants, into one `.pack` file per tenant with a content hash, plus a `.meta.json` recording the format version, page count and sha256.
 
 #### Scenario: Successful build
 - **WHEN** a batch passes validation
-- **THEN** a `.cwasm` artifact is produced per tenant and records the Wasmtime version and target CPU features it was compiled for
+- **THEN** a `.pack` and a `.meta.json` are produced per tenant, written to temporary names and renamed so a scanning daemon never sees metadata for a missing pack
 
 #### Scenario: Reproducible build
 - **WHEN** the same inputs are built twice
-- **THEN** the artifact content hash is identical
+- **THEN** the pack content hash is identical
+

@@ -1,4 +1,5 @@
-// LLM providers (OpenAI and Google AI Studio) over the curl binary (openspec: add-pseo-wasm-platform, 2.3).
+// LLM providers (Anthropic Claude, OpenAI and Google AI Studio) over the curl binary (openspec: add-pseo-wasm-platform, 2.3).
+// Claude goes through the Messages API over raw HTTP because there is no official C++ SDK.
 // curl is spawned instead of linking libcurl; the API key goes through a 0600 header file, never argv.
 #pragma once
 #include <stdlib.h>
@@ -70,6 +71,43 @@ inline LlmResult parse_google_response(int http, const std::string& body) {
     return r;
 }
 
+// Messages API response. Content is a list of blocks: with adaptive thinking (the default on current models) a `thinking`
+// block (empty text unless display is requested) can come before the `text` block, so take the text blocks only.
+inline LlmResult parse_anthropic_response(int http, const std::string& body) {
+    LlmResult r;
+    nlohmann::json j = nlohmann::json::parse(body, nullptr, false);
+    if (http != 200) {
+        r.retryable = retryable_status(http);  // 429 rate limit, 5xx including 529 overloaded
+        r.error = "anthropic http " + std::to_string(http);
+        if (!j.is_discarded() && j.contains("error") && j["error"].is_object() && j["error"].contains("message") && j["error"]["message"].is_string())
+            r.error += ": " + j["error"]["message"].get<std::string>();
+        return r;
+    }
+    if (j.is_discarded() || !j.contains("content") || !j["content"].is_array()) { r.error = "anthropic: unexpected response shape"; r.retryable = true; return r; }
+    if (j.contains("usage") && j["usage"].is_object()) {  // cache tokens are billed too; count them as input
+        auto& u = j["usage"];
+        r.in_tokens = u.value("input_tokens", 0) + u.value("cache_creation_input_tokens", 0) + u.value("cache_read_input_tokens", 0);
+        r.out_tokens = u.value("output_tokens", 0);  // includes thinking tokens
+    }
+    std::string stop = j.value("stop_reason", std::string());
+    if (stop == "refusal") { r.error = "anthropic: the model declined this request (stop_reason refusal)"; return r; }  // not retryable: same prompt, same answer
+    if (stop == "max_tokens") { r.error = "anthropic: output was cut at max_tokens"; return r; }
+    for (auto& b : j["content"])
+        if (b.is_object() && b.value("type", std::string()) == "text" && b.contains("text") && b["text"].is_string()) r.text += b["text"].get<std::string>();
+    if (r.text.empty()) { r.error = "anthropic: no text in response"; r.retryable = true; return r; }
+    r.ok = true;
+    return r;
+}
+
+// USD per million tokens (input, output) for the models this tool is configured for; unknown models are priced as the most
+// expensive one so the cost cap errs on the safe side.
+inline std::pair<double, double> anthropic_price(const std::string& model) {
+    if (model == "claude-haiku-5-5") return {0.10, 0.50};
+    if (model == "claude-sonnet-5-5" || model == "claude-sonnet-5") return {2.0, 10.0};
+    if (model == "claude-opus-5-5") return {4.0, 20.0};
+    return {10.0, 50.0};
+}
+
 // POST json through curl. Returns false on transport failure.
 inline bool curl_post(const std::string& url, const std::string& header_line, const std::string& body,
                       int& http, std::string& response, std::string& err) {
@@ -79,7 +117,7 @@ inline bool curl_post(const std::string& url, const std::string& header_line, co
     if (!mkdtemp(dir.data())) { err = "cannot create temp dir"; return false; }  // mode 0700
     std::string hdr = dir + "/h", bod = dir + "/b";
     { std::ofstream(hdr) << header_line << "\nContent-Type: application/json\n"; std::ofstream(bod) << body; }
-    std::string cmd = "curl -sS --max-time 120 -X POST -H @'" + hdr + "' --data-binary @'" + bod + "' -w '\\n%{http_code}' '" + url + "' 2>&1";
+    std::string cmd = "curl -sS --max-time 300 -X POST -H @'" + hdr + "' --data-binary @'" + bod + "' -w '\\n%{http_code}' '" + url + "' 2>&1";
     FILE* p = popen(cmd.c_str(), "r");
     std::string out;
     if (p) { char buf[4096]; size_t n; while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n); pclose(p); }
@@ -91,6 +129,24 @@ inline bool curl_post(const std::string& url, const std::string& header_line, co
     if (http == 0) { err = "transport error: " + response; return false; }
     return true;
 }
+
+class AnthropicProvider : public Provider {
+public:
+    // effort: "" (API default) or low|medium|high. Thinking is left to the model's default (adaptive).
+    AnthropicProvider(std::string key, std::string model, std::string effort = "") : key_(std::move(key)), model_(std::move(model)), effort_(std::move(effort)) {}
+    std::string name() const override { return "anthropic"; }
+    LlmResult complete(const std::string& prompt) override {
+        nlohmann::json body = {{"model", model_}, {"max_tokens", 8000}, {"messages", {{{"role", "user"}, {"content", prompt}}}}};
+        if (!effort_.empty()) body["output_config"] = {{"effort", effort_}};
+        int http = 0; std::string resp, err; LlmResult r;
+        if (!curl_post("https://api.anthropic.com/v1/messages", "x-api-key: " + key_ + "\nanthropic-version: 2023-06-01", body.dump(), http, resp, err)) {
+            r.error = err; r.retryable = true; return r;
+        }
+        return parse_anthropic_response(http, resp);
+    }
+private:
+    std::string key_, model_, effort_;
+};
 
 class OpenAiProvider : public Provider {
 public:

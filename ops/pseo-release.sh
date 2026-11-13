@@ -4,8 +4,9 @@
 #   pseo-release.sh rollback                point `current` at the previous release, reload
 #   pseo-release.sh list                    releases, the active one marked
 # pseo-hostd runs with --artifacts $PSEO_HOME/current. The switch is one atomic symlink rename, and SIGHUP makes the
-# daemon rescan: resident instances keep serving from the old files they have mapped until the next request for that
-# tenant sees a new hash. PSEO_RELOAD_CMD overrides how the daemon is signalled (default: systemd unit pseo-hostd).
+# daemon rescan: mapped packs keep serving from the old files until the next request for that tenant sees a new hash.
+# Packs are never rewritten in place (a live mapping of a truncated file would fault): releases are new directories.
+# PSEO_RELOAD_CMD overrides how the daemon is signalled (default: systemd unit pseo-hostd).
 set -euo pipefail
 HOME_DIR=${PSEO_HOME:-/var/lib/pseo}
 KEEP=${PSEO_KEEP:-5}
@@ -19,14 +20,14 @@ switch() {  # release id
   $RELOAD || echo "warning: could not signal the daemon; run: $RELOAD" >&2
   echo "active release: $1"
 }
-verify() {  # dir: every .meta.json has a .cwasm with the recorded sha256 and size
+verify() {  # dir: every .meta.json has a .pack with the recorded sha256 and size
   local dir=$1 n=0 m t want got size
   for m in "$dir"/*.meta.json; do
     [ -e "$m" ] || { echo "no artifacts in $dir" >&2; return 1; }
     t=${m%.meta.json}
-    [ -f "$t.cwasm" ] || { echo "missing $t.cwasm" >&2; return 1; }
-    want=$(jq -r .cwasm_sha256 "$m"); size=$(jq -r .cwasm_bytes "$m"); got=$(sha256sum "$t.cwasm" | cut -d' ' -f1)
-    [ "$want" = "$got" ] && [ "$size" = "$(stat -c %s "$t.cwasm")" ] || { echo "artifact does not match its metadata: $t" >&2; return 1; }
+    [ -f "$t.pack" ] || { echo "missing $t.pack" >&2; return 1; }
+    want=$(jq -r .pack_sha256 "$m"); size=$(jq -r .pack_bytes "$m"); got=$(sha256sum "$t.pack" | cut -d' ' -f1)
+    [ "$want" = "$got" ] && [ "$size" = "$(stat -c %s "$t.pack")" ] || { echo "artifact does not match its metadata: $t" >&2; return 1; }
     n=$((n + 1))
   done
   echo "verified $n artifacts"
