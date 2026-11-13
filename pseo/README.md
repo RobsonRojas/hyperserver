@@ -69,3 +69,9 @@ pseo-hostd --artifacts DIR --socket /run/pseo/pages.sock --metrics-socket /run/p
 - Safety: each artifact is checked against its `.meta.json` (sha256, ABI, Wasmtime version) before Wasmtime loads it, because a `.cwasm` is native code. Keep the artifact directory writable only by the build user.
 - `SIGHUP` rescans the directory (new or rebuilt artifacts); `SIGTERM` stops.
 - Metrics (Prometheus text) on the metrics socket: `curl --unix-socket /run/pseo/metrics.sock http://x/metrics`.
+
+## Edge (Caddy)
+
+`ops/pseo/routes.caddy` maps `https://<tenant>.<base>/<slug>` to the daemon's headers over the Unix socket; `ops/pseo/site.caddy` is the production wildcard site (DNS-01). To enable it, copy `site.caddy` into `ops/pseo/enabled/`, set `PSEO_BASE_DOMAIN`, and share the daemon's socket directory with the Caddy container (`PSEO_RUN_DIR`, mounted at `/run/pseo`). Use a domain separate from the platform and customer domains.
+
+End to end test (TLS -> Caddy -> daemon, local CA): run `tools/fetch_caddy.sh`, build, then `ctest -R e2e_edge`.

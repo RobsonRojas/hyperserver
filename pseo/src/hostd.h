@@ -456,10 +456,12 @@ inline std::string Server::handle(const Request& r) {
     if (r.method != "GET" && r.method != "HEAD") return reply(405, "Method Not Allowed", "method not allowed\n");
     // Routing comes from the terminator's headers only; the URL is never used to pick a tenant.
     if (!r.has_tenant || !r.has_slug || r.dup_routing || r.tenant.empty()) return reply(400, "Bad Request", "missing routing headers\n");
-    if (!valid_id(r.tenant, 200) || !valid_id(r.slug)) return reply(400, "Bad Request", "invalid routing headers\n");
+    // The city page has the empty slug, but proxies drop empty header values, so "/" (never a valid slug) means the same.
+    const std::string slug = r.slug == "/" ? std::string() : r.slug;
+    if (!valid_id(r.tenant, 200) || !valid_id(slug)) return reply(400, "Bad Request", "invalid routing headers\n");
 
     wasm::PageRef page; std::string why;
-    switch (pool_.serve(r.tenant, r.slug, page, &why)) {
+    switch (pool_.serve(r.tenant, slug, page, &why)) {
         case Outcome::UnknownTenant:
         case Outcome::UnknownSlug: return reply(404, "Not Found", "not found\n");
         case Outcome::Rejected: return reply(502, "Bad Gateway", "page module unavailable\n");

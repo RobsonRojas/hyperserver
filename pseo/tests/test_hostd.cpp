@@ -119,6 +119,9 @@ int main() {
     EXPECT_TRUE(head.size() < 400 && head.find("Content-Length: ") != std::string::npos);
     EXPECT_EQ(status_of(server.handle(req(A, "", "", "POST"))), 405);
 
+    // "/" is the city page for proxies that cannot send an empty header value.
+    EXPECT_TRUE(server.handle(req(A, "/")).find("<h1>Encanador em Alfa</h1>") != std::string::npos);
+
     // Unknown tenant/slug: 404 and nothing is instantiated.
     size_t before = pool.resident(); uint64_t misses = pool.stats().misses;
     EXPECT_EQ(status_of(server.handle(req("nao-existe", ""))), 404);

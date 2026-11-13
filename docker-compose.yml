@@ -78,11 +78,14 @@ services:
       ADMIN_HOST: ${ADMIN_HOST:-admin.ideiasemacao.com.br}
       USER_HOST: ${USER_HOST:-usuario.ideiasemacao.com.br}
       DNS_API_TOKEN: ${DNS_API_TOKEN:?set DNS_API_TOKEN (DNS-01 for the wildcard certificate)}
+      PSEO_BASE_DOMAIN: ${PSEO_BASE_DOMAIN:-}
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - ./ops/Caddyfile.compose:/etc/caddy/Caddyfile:ro
+      - ./ops/pseo:/etc/caddy/pseo:ro
+      - ${PSEO_RUN_DIR:-./run/pseo}:/run/pseo
       - caddy_data:/data
       - caddy_config:/config
       - superserver_logs:/var/log/caddy

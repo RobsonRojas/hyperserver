@@ -1,0 +1,46 @@
+# pSEO routes, imported inside a site block (openspec: add-pseo-wasm-platform, 5.2 and 5.3).
+# The tenant is the first label of the host and the slug is the single path segment; both are computed here and set
+# on the request to pseo-hostd, replacing whatever the client sent. The daemon trusts those headers because it only
+# listens on a Unix socket that Caddy can reach.
+#
+#   https://encanador-curitiba.<base>/        -> tenant encanador-curitiba, slug "/" (the city page; a proxy drops an
+#                                                empty header value, and "/" is never a valid slug)
+#   https://encanador-curitiba.<base>/batel   -> tenant encanador-curitiba, slug batel
+#
+# Anything that is not a lowercase tenant label plus an empty or single-segment lowercase slug is a 404 here and never
+# reaches the daemon. Uppercase hosts and slugs, dots, deeper paths and encoded characters all fall in that group.
+# PSEO_SOCKET must be the daemon's --socket path (default /run/pseo/pages.sock, a volume shared with the daemon).
+
+@pseo_method not method GET HEAD
+handle @pseo_method {
+	respond "method not allowed" 405
+}
+
+@pseo_page {
+	header_regexp pseo_tenant Host ^([a-z0-9-]{1,100})\.
+	path_regexp pseo_slug ^/([a-z0-9-]{1,100})/?$
+}
+handle @pseo_page {
+	reverse_proxy unix/{$PSEO_SOCKET:/run/pseo/pages.sock} {
+		# `header_up Name value` replaces any client-supplied value of that header.
+		header_up X-Pseo-Tenant {http.regexp.pseo_tenant.1}
+		header_up X-Pseo-Slug {http.regexp.pseo_slug.1}
+	}
+}
+
+@pseo_city {
+	header_regexp pseo_tenant Host ^([a-z0-9-]{1,100})\.
+	path /
+}
+handle @pseo_city {
+	# A dead socket gives 502 for pSEO hosts only; other site blocks do not depend on it. The daemon itself rejects
+	# request bodies.
+	reverse_proxy unix/{$PSEO_SOCKET:/run/pseo/pages.sock} {
+		header_up X-Pseo-Tenant {http.regexp.pseo_tenant.1}
+		header_up X-Pseo-Slug /
+	}
+}
+
+handle {
+	respond "not found" 404
+}

@@ -36,10 +36,10 @@
 
 ## 5. Borda (Caddy)
 
-- [ ] 5.1 Configurar certificado wildcard (DNS-01) para o domínio base pSEO
-- [ ] 5.2 `reverse_proxy` para `unix//` com extração de tenant/slug e sobrescrita de headers do cliente
-- [ ] 5.3 Resposta 502 com daemon fora do ar sem afetar as demais rotas
-- [ ] 5.4 Teste de integração ponta a ponta (TLS → Caddy → daemon)
+- [x] 5.1 Configurar certificado wildcard (DNS-01) para o domínio base pSEO (`ops/pseo/site.caddy`, opt-in; emissão real depende do domínio e do token DNS, ainda não testada)
+- [x] 5.2 `reverse_proxy` para `unix//` com extração de tenant/slug e sobrescrita de headers do cliente
+- [x] 5.3 Resposta 502 com daemon fora do ar sem afetar as demais rotas
+- [x] 5.4 Teste de integração ponta a ponta (TLS → Caddy → daemon)
 
 ## 6. Benchmark e documentação
 

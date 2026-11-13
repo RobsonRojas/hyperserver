@@ -52,3 +52,7 @@ https:// {
 http:// {
   redir https://{host}{uri} permanent
 }
+
+# pSEO wildcard sites (openspec: add-pseo-wasm-platform, 5). Opt-in: nothing is served until a file is placed in
+# ops/pseo/enabled/ (see ops/pseo/site.caddy). An empty directory matches no file and is ignored.
+import /etc/caddy/pseo/enabled/*.caddy

@@ -38,6 +38,14 @@ Ver proposal.md (Why). O edge-host (C++) já serve os sites atuais e o terminado
 - Runaway coberto por teste com um módulo que nunca retorna (`tests/wasm/module_runaway.cpp`): combustível aborta, 500, instância descartada, demais tenants intactos.
 - Reload: SIGHUP reescaneia; artefato com hash novo é recarregado na próxima requisição.
 
+**Achados da implementação (seção 5):**
+- O Caddy do projeto já existia (`ops/Caddyfile.compose`, wildcard DNS-01 da plataforma). O pSEO entra como arquivo opt-in em `ops/pseo/enabled/` (importado por glob; diretório vazio = nada muda) e as rotas ficam em `ops/pseo/routes.caddy`, o mesmo arquivo usado pelo teste.
+- Tenant = primeiro label do host; slug = um segmento de caminho. Caddy valida `[a-z0-9-]` e responde 404 sozinho para o resto, então o daemon só vê entrada já saneada. Caddy não envia header de valor vazio, então a página da cidade usa o slug `/` (nunca é slug válido); o daemon aceita `/` e vazio.
+- `map` com regex do Caddy 2.8 não expande grupos de captura nas saídas; as rotas usam `header_regexp`/`path_regexp` nomeados (`{http.regexp.<nome>.N}`).
+- `header_up` substitui o header do cliente; testado com tenant e slug forjados. Sem `encode` no Caddy: o gzip é o do próprio módulo e passa sem alteração.
+- Caminho `/batel%2f..` é normalizado pelo Caddy para `/` e serve a página da cidade do próprio tenant (sem escalada). Socket em volume compartilhado (`PSEO_RUN_DIR`); caminhos de socket Unix têm limite de 107 bytes.
+- Teste ponta a ponta (`pseo/tests/e2e_edge.sh`) usa Caddy stock 2.8.4 com CA local (`tls internal`): não cobre DNS-01 nem Let's Encrypt, que exigem domínio e token reais.
+
 ## Risks / Trade-offs
 
 - **Ganho do Wasm é discutível**: HTML estático em mmap serviria igual; o Wasm entrega isolamento e um contrato de artefato único. → Task de benchmark compara com arquivos estáticos e é critério de decisão para seguir.
