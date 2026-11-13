@@ -27,3 +27,4 @@ ai-landing-engine/output/
 # pSEO: dados baixados e banco gerado
 pseo/data/
 !pseo/assets/
+pseo/third_party/

@@ -4,14 +4,19 @@
 //   pseo ingest-geonames --db D --file cities15000.txt [--skip-country BR]
 //   pseo ingest-admin1  --db D --file admin1CodesASCII.txt
 //   pseo ingest-neighborhoods --db D --file bairros.csv
+//   pseo build          --pages DIR --out DIR --base-domain D [--contact-url U] [--index-neighborhoods 1]
+//                       [--toolchain pseo/third_party]
 //   pseo select         --db D --niche N [--country BR] [--state PR] [--city slug]
 //   pseo generate       --db D --niche N --out DIR [--cache DIR] [--provider openai|google] [--model M]
 //                       [--concurrency 4] [--max-cost-usd 5] [--limit N] [--scope flags as select]
 #include <cstdlib>
+#include <algorithm>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <map>
 
+#include "build.h"
 #include "pipeline.h"
 
 using namespace pseo;
@@ -49,6 +54,29 @@ int main(int argc, char** argv) {
     std::string cmd = argv[1];
     try {
         auto f = parse_flags(argc, argv, 2);
+        if (cmd == "build") {  // does not need the geo database
+            namespace fs = std::filesystem;
+            fs::path tc = opt(f, "toolchain", "pseo/third_party");
+            BuildOptions bo;
+            bo.wasi_sdk = tc / "wasi-sdk"; bo.wasmtime = tc / "wasmtime-cli" / "wasmtime";
+            bo.module_stub = opt(f, "module-stub", "pseo/src/wasm/module_stub.cpp");
+            bo.render.base_domain = need(f, "base-domain");
+            bo.render.contact_url = opt(f, "contact-url");
+            bo.render.index_neighborhoods = opt(f, "index-neighborhoods", "0") == "1";
+            size_t ok = 0, bad = 0;
+            std::vector<fs::path> files;
+            for (auto& e : fs::recursive_directory_iterator(need(f, "pages"))) if (e.path().extension() == ".json") files.push_back(e.path());
+            std::sort(files.begin(), files.end());
+            for (auto& file : files) {
+                json page = json::parse(std::ifstream(file), nullptr, false);
+                if (page.is_discarded()) { std::cerr << "skip (invalid json): " << file << "\n"; ++bad; continue; }
+                BuildResult r = build_tenant(page, bo, need(f, "out"));
+                if (r.ok) { ++ok; std::cout << r.tenant << " pages=" << r.pages << " sha256=" << r.cwasm_sha256.substr(0, 12) << "\n"; }
+                else { ++bad; std::cerr << r.tenant << ": " << r.error << "\n"; }
+            }
+            std::cout << "built=" << ok << " failed=" << bad << "\n";
+            return bad ? 1 : 0;
+        }
         GeoDb db(need(f, "db"));
         if (cmd == "init-db") { std::cout << "ok journal_mode=" << db.journal_mode() << "\n"; return 0; }
         if (cmd == "ingest-ibge") { print_stats("ibge", ingest_ibge(db, need(f, "file"))); return 0; }

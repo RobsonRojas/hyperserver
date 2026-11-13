@@ -24,6 +24,12 @@ Ver proposal.md (Why). O edge-host (C++) já serve os sites atuais e o terminado
 6. **SQLite só no build/CLI**, nunca no caminho de serving. Páginas já contêm tudo.
 7. **LLM por interface de provedor** (OpenAI, Google AI Studio), com cache em disco por `(nicho, localidade, versão do prompt)`, para idempotência e retomada. Segue o preflight de soluções existentes: SQLite, Wasmtime e Caddy são reutilizados; apenas a CLI e o daemon são custom.
 
+**Achados da implementação (seção 3):**
+- O CLI `wasmtime compile` e o motor da C API têm padrões diferentes (coletor de lixo, `function_references`). Um `.cwasm` compilado com os padrões do CLI é recusado pelo host. As flags de compilação (`kCompileFlags` em `build.h`) e a configuração do motor (`wasm_host.h`) precisam espelhar-se: GC desligado, combustível ligado, `--target x86_64-unknown-linux-gnu` (código base portável, sem recursos da CPU de build).
+- Custo medido (cidade com 12 bairros, 13 páginas): `.cwasm` de 130 KB; memória linear de 192 KB por instância; HTML de 7 KB por página, 1,4 KB em gzip. Há ~19 KB de custo fixo por módulo. Em 3.000 tenants residentes isso dá ~580 MB só de memória linear, fora o custo de store/instância do Wasmtime: a meta de 3.000 a 5.000 só fecha com o LRU descartando ociosos; o benchmark (6.1) deve confirmar.
+- Páginas de bairro saem com `noindex` por padrão: o conteúdo da IA é por cidade, então páginas de bairro com o mesmo texto seriam doorway pages. Só indexam com `--index-neighborhoods 1`, depois de haver conteúdo próprio por bairro.
+- `wasmtime_module_deserialize_file` confia no arquivo como código nativo: o daemon deve checar o hash do `.meta.json` antes de carregar.
+
 ## Risks / Trade-offs
 
 - **Ganho do Wasm é discutível**: HTML estático em mmap serviria igual; o Wasm entrega isolamento e um contrato de artefato único. → Task de benchmark compara com arquivos estáticos e é critério de decisão para seguir.

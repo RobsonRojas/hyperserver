@@ -1,7 +1,7 @@
 # pseo - programmatic local SEO (openspec change `add-pseo-wasm-platform`)
 
-Status: sections 1 (geo database) and 2 (content CLI) are implemented. The Wasm build, the host daemon and the edge
-configuration (sections 3 to 6) are pending.
+Status: sections 1 (geo database), 2 (content CLI) and 3 (Wasm build) are implemented, plus the Wasmtime host loader
+(`src/wasm_host.h`). The host daemon and the edge configuration (sections 4 to 6) are pending.
 
 ## Build and test
 
@@ -41,3 +41,16 @@ a slug are counted as `skipped` in the output. Run `pseo select` to see the neig
   pages of the batch; near-duplicates are regenerated. Rejected answers are retried, then reported as failed.
 - `--max-cost-usd` is an estimate from token counts and per-model prices (`BatchOptions`), not a billing figure.
 - Output: `pages/<country>/<state>/<city_slug>.json`, the input of the (pending) Wasm build step.
+
+## Wasm build
+
+    pseo/tools/fetch_toolchain.sh            # Wasmtime 50.0.1 + wasi-sdk 34 into pseo/third_party (git-ignored, ~220 MB)
+    pseo build --pages pages --out artifacts --base-domain paginas.example.com [--contact-url URL] [--index-neighborhoods 1]
+
+Each city JSON becomes one tenant `<niche>-<city>` with one page per neighborhood: HTML (inline CSS, no JavaScript,
+canonical, Open Graph, FAQPage JSON-LD, GeoNames/OSM attribution) and its gzip variant are embedded in C++, compiled to
+wasm32 with wasi-sdk (freestanding, no imports) and AOT-compiled to `<tenant>.cwasm` plus `<tenant>.meta.json`
+(content and artifact SHA-256, Wasmtime version, compile flags). The same input always gives the same artifact hash.
+
+A `.cwasm` only loads in the Wasmtime version and with the engine flags it was compiled for; rebuild every artifact when
+`WASMTIME` in `fetch_toolchain.sh` changes. Neighborhood pages are `noindex` unless `--index-neighborhoods 1`.

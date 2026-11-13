@@ -18,11 +18,11 @@
 
 ## 3. Build Wasm AOT
 
-- [ ] 3.1 Template HTML/CSS base de landing page hiper-local, com SEO (title, meta, JSON-LD, canonical)
-- [ ] 3.2 Gerador que embute HTML/CSS/JSON (pré-comprimidos) em fonte C++ e exporta `handle`
-- [ ] 3.3 Toolchain wasi-sdk (wasm32, sem WASI) e passo `wasmtime compile` gerando `.cwasm` por tenant
-- [ ] 3.4 Metadados do artefato (hash de conteúdo, versão do Wasmtime, features de CPU) e build reprodutível
-- [ ] 3.5 Testes: mesmo input → mesmo hash; artefato abre e devolve a página esperada
+- [x] 3.1 Template HTML/CSS base de landing page hiper-local, com SEO (title, meta, JSON-LD, canonical)
+- [x] 3.2 Gerador que embute HTML/CSS/JSON (pré-comprimidos) em fonte C++ e exporta `handle`
+- [x] 3.3 Toolchain wasi-sdk (wasm32, sem WASI) e passo `wasmtime compile` gerando `.cwasm` por tenant
+- [x] 3.4 Metadados do artefato (hash de conteúdo, versão do Wasmtime, features de CPU) e build reprodutível
+- [x] 3.5 Testes: mesmo input → mesmo hash; artefato abre e devolve a página esperada
 
 ## 4. Daemon hospedeiro
 
