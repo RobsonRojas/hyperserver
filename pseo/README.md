@@ -1,7 +1,7 @@
 # pseo - programmatic local SEO (openspec change `add-pseo-wasm-platform`)
 
-Status: sections 1 (geo database), 2 (content CLI) and 3 (Wasm build) are implemented, plus the Wasmtime host loader
-(`src/wasm_host.h`). The host daemon and the edge configuration (sections 4 to 6) are pending.
+Status: all sections of the change are implemented (geo database, content CLI, Wasm build, host daemon, Caddy edge, benchmark).
+Operations runbook: `OPERATIONS.md`. Benchmark and the Wasm-vs-static decision: `docs/pseo-benchmark.md`.
 
 ## Build and test
 

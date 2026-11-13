@@ -43,6 +43,6 @@
 
 ## 6. Benchmark e documentação
 
-- [ ] 6.1 Gerar 3.000+ páginas sintéticas e medir memória residente, p50/p99 no daemon e no Caddy em 1 vCPU/1 GB
-- [ ] 6.2 Comparar com arquivos estáticos em mmap e registrar a decisão sobre manter o Wasm
-- [ ] 6.3 Documentar operação (ingestão, lote, build, deploy, rollback) e atribuição GeoNames
+- [x] 6.1 Gerar 3.000+ páginas sintéticas e medir memória residente, p50/p99 no daemon e no Caddy em 1 vCPU/1 GB
+- [x] 6.2 Comparar com arquivos estáticos em mmap e registrar a decisão sobre manter o Wasm (recomendação registrada em docs/pseo-benchmark.md; a decisão final é do dono do produto)
+- [x] 6.3 Documentar operação (ingestão, lote, build, deploy, rollback) e atribuição GeoNames

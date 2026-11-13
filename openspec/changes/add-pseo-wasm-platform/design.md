@@ -46,6 +46,11 @@ Ver proposal.md (Why). O edge-host (C++) já serve os sites atuais e o terminado
 - Caminho `/batel%2f..` é normalizado pelo Caddy para `/` e serve a página da cidade do próprio tenant (sem escalada). Socket em volume compartilhado (`PSEO_RUN_DIR`); caminhos de socket Unix têm limite de 107 bytes.
 - Teste ponta a ponta (`pseo/tests/e2e_edge.sh`) usa Caddy stock 2.8.4 com CA local (`tls internal`): não cobre DNS-01 nem Let's Encrypt, que exigem domínio e token reais.
 
+**Resultado do benchmark (seção 6, detalhes em `docs/pseo-benchmark.md`):**
+- 3.000 tenants residentes: 799 MB de RSS (94% mapeado de arquivo, recuperável), dentro de 1 GB num cgroup de 1 GB, mas sem folga; 5.000 só cabem com o LRU evictando. Acerto warm: ~2,5 µs no daemon, ~10 µs no cliente; carga fria de instância ~0,6 ms domina o p99.
+- Mesmas páginas como arquivos estáticos: mesma latência warm, sem cauda fria (p99,9 de 13 µs contra 874 µs) e 8 MB contra 800 MB de memória. O Wasm só se justifica se houver lógica dinâmica por tenant ou código não confiável; hoje o módulo é sempre o mesmo stub e o único dado por tenant é HTML gerado por nós. **Recomendação: servir páginas estáticas por um backend de arquivos, mantendo roteamento, Caddy e release; manter Wasm só se houver lógica dinâmica por tenant no roadmap.** Decisão pendente do dono do produto.
+- Medido nesta máquina de 16 núcleos com 2 fixados, cache de página quente, conteúdo sintético e tráfego zipf assumido; não substitui medição na VPS real.
+
 ## Risks / Trade-offs
 
 - **Ganho do Wasm é discutível**: HTML estático em mmap serviria igual; o Wasm entrega isolamento e um contrato de artefato único. → Task de benchmark compara com arquivos estáticos e é critério de decisão para seguir.
@@ -64,4 +69,5 @@ Aditivo: novo diretório `pseo/` e novo vhost no Caddy. Rollback = remover o vho
 
 - Domínio base do pSEO e provedor DNS para o desafio DNS-01.
 - Provedor de LLM padrão e teto de custo por lote.
+- Manter o backend Wasm ou trocar por arquivos estáticos (recomendação no benchmark).
 - Fonte de bairros para o BR (IBGE não publica bairros para todos os municípios; alternativas: malha de bairros do Censo, OSM/GeoNames).

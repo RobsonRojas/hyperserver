@@ -1,0 +1,29 @@
+# systemd unit for the pSEO host daemon (openspec: add-pseo-wasm-platform, 6.3).
+# Install as /etc/systemd/system/pseo-hostd.service, then: sudo systemctl daemon-reload && sudo systemctl enable --now pseo-hostd
+# Artifacts are native code: /var/lib/pseo must be writable only by the build/deploy user (the daemon only reads it).
+# Caddy reaches /run/pseo/pages.sock (mode 0660, so Caddy must run as user or group pseo); metrics are on
+# /run/pseo/metrics.sock (owner only).
+[Unit]
+Description=pSEO Wasm host daemon
+After=network.target
+
+[Service]
+User=pseo
+Group=pseo
+RuntimeDirectory=pseo
+RuntimeDirectoryMode=0750
+ExecStart=/opt/superserver/current/pseo/pseo-hostd --artifacts /var/lib/pseo/current --socket /run/pseo/pages.sock --metrics-socket /run/pseo/metrics.sock --budget-mb 512
+Restart=on-failure
+RestartSec=2
+# Wasmtime reserves a lot of virtual address space per instance, so do not set LimitAS. Cap the real memory instead.
+MemoryMax=900M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/var/lib/pseo
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
