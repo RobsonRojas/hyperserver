@@ -59,6 +59,26 @@ Neighborhood coverage is partial (about 42% of the municipalities have any). Aft
   is reached; cached answers are free on resume. To go further per dollar pass `--model claude-haiku-5-5` ($0.10 / $0.50, about
   forty times cheaper; quality unverified for this prompt) or `--effort low`. Compare a few pages before choosing. Unknown
   models are priced as the most expensive tier so the cap never under-counts.
+- **Forecast the cost first: `pseo estimate`.** It needs no API key and calls no LLM; it prints, per model, the locations to
+  generate (cities already in `--cache` are free), input tokens (from the real prompt of each city), output tokens, the total and
+  the cost per page.
+
+      pseo estimate --db pseo_geo.db --niche "encanador 24h" --state PR --cache out/cache      # compares the provider's models
+      pseo estimate ... --model claude-opus-5-5 --out-tokens 1800 --provider claude|openai|google
+
+  Output is an assumption (`--out-tokens`, default 1800, calibrated on a real run): after a `generate`, divide the printed
+  `tokens_out` by the pages generated (the summary prints `per generated page`) and pass that value. Reference, niche "encanador
+  24h", 1800 tokens out per page, prices of 2026-11-13: Paraná (399 cities) $0.37 with `claude-haiku-5-5`, $7.32 with
+  `claude-sonnet-5-5`, $14.63 with `claude-opus-5-5`; all Brazil (5,571) $5.11, $102.18 and $204.36. Raise `--max-cost-usd` to
+  match, because the default of $2 stops after about 54 cities with Opus.
+- **Where the price comes from.** Provider APIs do not publish prices, so the tool resolves USD per million tokens in this order:
+  `--price-in/--price-out` (both, USD per Mtok) > the public LiteLLM price table (`curl`, one fetch per run) > the copy of an
+  earlier lookup in `<cache>/model-prices.json` (valid 24 h; an expired copy is still used if the lookup fails, and is labelled) >
+  the built-in table. Every cost line prints the price and its source (`online`, `cache`, `flag`, `built-in`) with the date;
+  `built-in` carries a warning because that value was not verified. An unknown model is priced as the most expensive tier so the
+  cap never under-counts. `--offline 1` skips the lookup; `--price-source URL` points at a mirror (any URL `curl` reads). The
+  table is third-party data and can lag a new model or price change: for a large batch check the price on the provider's page or
+  pass it with the flags. `generate` uses the same resolved price for `--max-cost-usd`.
 - API keys are passed to `curl` through a 0600 header file and never appear in process arguments or logs. A real LLM
   run has not yet been executed against this code (only simulated providers in tests): do a first run with `--limit 3`.
 

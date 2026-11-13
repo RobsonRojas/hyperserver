@@ -106,8 +106,6 @@ int main() {
         EXPECT_TRUE(!parse_anthropic_response(401, R"({"error":{"type":"authentication_error","message":"invalid x-api-key"}})").retryable);
         EXPECT_TRUE(parse_anthropic_response(401, R"({"error":{"message":"invalid x-api-key"}})").error.find("invalid x-api-key") != std::string::npos);
         EXPECT_TRUE(!parse_anthropic_response(200, "not json").ok);
-        EXPECT_EQ(anthropic_price("claude-opus-5-5").second, 20.0);
-        EXPECT_EQ(anthropic_price("claude-unknown-9").second, 50.0);  // unknown model: priced high, never under-counted
     }
     EXPECT_EQ(parse_google_response(200, R"({"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2}})").text, "hi");
     EXPECT_TRUE(!parse_google_response(200, R"({"candidates":[]})").ok);
@@ -135,6 +133,22 @@ int main() {
         BatchSummary s2 = run_batch(ts, p, opts(dir / "c1"));
         EXPECT_EQ(s2.count(Status::Cached), 3u); EXPECT_EQ(s2.count(Status::Generated), 1u);
         EXPECT_EQ(p.calls.load() - before, 1);
+
+        // Token accounting: only successful calls are billed; a cached page costs nothing.
+        EXPECT_EQ(s.in_tokens, 1500u); EXPECT_EQ(s.out_tokens, 1800u);
+        EXPECT_EQ(s2.in_tokens, 500u); EXPECT_EQ(s2.out_tokens, 600u);
+
+        // Estimate: everything cached is free; an empty cache prices every page from its real prompt.
+        BatchOptions eo = opts(dir / "c1"); eo.usd_per_mtok_in = 4.0; eo.usd_per_mtok_out = 20.0;
+        Estimate warm = estimate_batch(ts, eo, 1800);
+        EXPECT_EQ(warm.cached, 4u); EXPECT_EQ(warm.to_generate, 0u); EXPECT_EQ(warm.usd, 0.0);
+        eo.cache_dir = dir / "c-empty";
+        Estimate cold = estimate_batch(ts, eo, 1800);
+        EXPECT_EQ(cold.to_generate, 4u); EXPECT_EQ(cold.out_tokens, 7200.0);
+        EXPECT_TRUE(cold.in_tokens > 4 * 50);  // the real prompt is counted, not a constant
+        EXPECT_TRUE(std::abs(cold.usd - (cold.in_tokens * 4.0 + 7200.0 * 20.0) / 1e6) < 1e-12);
+        eo.cache_dir.clear();                  // cache disabled: nothing counts as cached
+        EXPECT_EQ(estimate_batch(ts, eo, 1800).cached, 0u);
     }
 
     // Malformed answer: retried up to the limit, then failed, nothing written.

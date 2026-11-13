@@ -99,15 +99,6 @@ inline LlmResult parse_anthropic_response(int http, const std::string& body) {
     return r;
 }
 
-// USD per million tokens (input, output) for the models this tool is configured for; unknown models are priced as the most
-// expensive one so the cost cap errs on the safe side.
-inline std::pair<double, double> anthropic_price(const std::string& model) {
-    if (model == "claude-haiku-5-5") return {0.10, 0.50};
-    if (model == "claude-sonnet-5-5" || model == "claude-sonnet-5") return {2.0, 10.0};
-    if (model == "claude-opus-5-5") return {4.0, 20.0};
-    return {10.0, 50.0};
-}
-
 // POST json through curl. Returns false on transport failure.
 inline bool curl_post(const std::string& url, const std::string& header_line, const std::string& body,
                       int& http, std::string& response, std::string& err) {

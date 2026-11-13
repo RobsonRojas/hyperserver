@@ -18,7 +18,7 @@ target_include_directories(pseo_core INTERFACE src ${EDGE_VENDOR}/nlohmann)
 target_link_libraries(pseo_core INTERFACE pseo_sqlite3 Threads::Threads ${CMAKE_DL_LIBS})
 
 enable_testing()
-foreach(t geo_db pipeline)
+foreach(t geo_db pipeline price)
   add_executable(test_pseo_${t} tests/test_${t}.cpp)
   target_link_libraries(test_pseo_${t} PRIVATE pseo_core)
   add_test(NAME pseo_${t} COMMAND test_pseo_${t})

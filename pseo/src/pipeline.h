@@ -40,6 +40,7 @@ struct PageResult { Target target; Status status = Status::Failed; std::string e
 struct BatchSummary {
     std::vector<PageResult> pages;
     double spent_usd = 0;
+    uint64_t in_tokens = 0, out_tokens = 0;   // what the provider billed (successful calls only)
     size_t count(Status s) const { return static_cast<size_t>(std::count_if(pages.begin(), pages.end(), [&](auto& p) { return p.status == s; })); }
 };
 
@@ -70,6 +71,34 @@ inline double sketch_similarity(const std::vector<uint64_t>& a, const std::vecto
     return static_cast<double>(both) / static_cast<double>(u.size());
 }
 
+// Cache file of a (niche, location, prompt version); empty path when the cache is disabled.
+inline std::filesystem::path cache_path(const BatchOptions& opt, const Target& t) {
+    if (opt.cache_dir.empty()) return {};
+    return opt.cache_dir / (fnv1a_hex(opt.niche + "|" + t.country + "/" + t.state_code + "/" + t.city_slug + "|v" + std::to_string(opt.prompt_version)) + ".json");
+}
+
+// Cost forecast for a batch, without calling any provider. Input tokens come from the real prompt of each location
+// (bytes / 4, the same rule the cost cap uses); output tokens per page are an assumption, calibrate it from the
+// tokens_out of a real run. Locations whose cache file exists are free (resume).
+struct Estimate {
+    size_t pages = 0, cached = 0, to_generate = 0;
+    double in_tokens = 0, out_tokens = 0;     // for the pages still to generate
+    double usd = 0;
+};
+inline Estimate estimate_batch(const std::vector<Target>& targets, const BatchOptions& opt, double out_tokens_per_page) {
+    Estimate e;
+    e.pages = targets.size();
+    for (auto& t : targets) {
+        auto cf = cache_path(opt, t);
+        if (!cf.empty() && std::filesystem::exists(cf)) { ++e.cached; continue; }
+        ++e.to_generate;
+        e.in_tokens += static_cast<double>(master_prompt(opt.niche, t, language_for(t.country), opt.prompt_version).size()) / 4.0;
+        e.out_tokens += out_tokens_per_page;
+    }
+    e.usd = (e.in_tokens * opt.usd_per_mtok_in + e.out_tokens * opt.usd_per_mtok_out) / 1e6;
+    return e;
+}
+
 inline BatchSummary run_batch(const std::vector<Target>& targets, Provider& provider, const BatchOptions& opt) {
     namespace fs = std::filesystem;
     BatchSummary sum;
@@ -88,8 +117,7 @@ inline BatchSummary run_batch(const std::vector<Target>& targets, Provider& prov
             PageResult& res = sum.pages[i];
             res.target = t;
 
-            std::string key = fnv1a_hex(opt.niche + "|" + t.country + "/" + t.state_code + "/" + t.city_slug + "|v" + std::to_string(opt.prompt_version));
-            fs::path cache_file = opt.cache_dir.empty() ? fs::path() : opt.cache_dir / (key + ".json");
+            fs::path cache_file = cache_path(opt, t);
 
             // Resume: a valid cached answer is reused without calling the provider.
             if (!cache_file.empty() && fs::exists(cache_file)) {
@@ -122,7 +150,10 @@ inline BatchSummary run_batch(const std::vector<Target>& targets, Provider& prov
                 {
                     std::lock_guard<std::mutex> g(mu);
                     sum.spent_usd -= est;
-                    if (r.ok) sum.spent_usd += (static_cast<double>(r.in_tokens) * opt.usd_per_mtok_in + static_cast<double>(r.out_tokens) * opt.usd_per_mtok_out) / 1e6;
+                    if (r.ok) {
+                        sum.spent_usd += (static_cast<double>(r.in_tokens) * opt.usd_per_mtok_in + static_cast<double>(r.out_tokens) * opt.usd_per_mtok_out) / 1e6;
+                        sum.in_tokens += static_cast<uint64_t>(r.in_tokens); sum.out_tokens += static_cast<uint64_t>(r.out_tokens);
+                    }
                 }
                 if (!r.ok) {
                     last_error = r.error;
