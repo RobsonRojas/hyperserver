@@ -23,6 +23,7 @@ re-ingest to refresh the data. Ingestion is idempotent and runs in one transacti
 never changes the slug of an existing city.
 
     pseo init-db --db pseo_geo.db
+    python3 -I pseo/tools/ibge_municipios.py pseo/data/municipios.csv   # IBGE API + SIDRA 6579, fails rather than write a partial file
     pseo ingest-ibge --db pseo_geo.db --file municipios.csv            # codigo_ibge;nome;uf;populacao
     pseo ingest-geonames --db pseo_geo.db --file cities15000.txt       # BR rows are skipped: IBGE wins
     pseo ingest-admin1 --db pseo_geo.db --file admin1CodesASCII.txt    # readable state names outside BR
@@ -30,9 +31,9 @@ never changes the slug of an existing city.
     pseo ingest-neighborhoods --db pseo_geo.db --file pseo/data/bairros.csv        # pais;uf;cidade_slug;bairro
 
 Inputs: `cities15000.txt` and `admin1CodesASCII.txt` are the GeoNames dumps (download.geonames.org). `municipios.csv` is
-built from the IBGE localities API (`servicodados.ibge.gov.br/api/v1/localidades/municipios`) plus SIDRA table 6579 for
-population; **there is no committed script for that step yet** (it was produced once by hand), so add one before the
-next refresh. The OSM step needs the database first, because it takes city slugs from it.
+built by `pseo/tools/ibge_municipios.py` from the IBGE localities API plus SIDRA table 6579 (resident population estimate,
+newest period published). The script refuses to write a file with fewer than 5,500 municipalities or less than 99% with
+population. The OSM step needs the database first, because it takes city slugs from it.
 
 Neighborhood coverage is partial (about 42% of the municipalities have any). After refreshing, commit the new `.db` and its
 `.sha256`. A fresh clone needs `git lfs pull` to get the real file.
