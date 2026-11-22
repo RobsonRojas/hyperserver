@@ -255,14 +255,36 @@ class PlanEnforcementTests(PlanTestBase):
         self.publish("aicap", {"sites": 9, "ai_customizations": 2},
                      {"custom_domains": True, "form_leads": True, "ai_customizations": True})
         self.subscribe(account, "aicap")
+        domain = self.site(token)[1]["site"]["domain"]
         statuses = []
-        for _ in range(3):
-            status, _ = call("POST", "/api/agent", {"instruction": "mude o título"}, token, port=self.port)
+        for color in ("#111111", "#222222", "#333333"):
+            status, _ = call("POST", "/api/agent", {"domain": domain, "instruction": f"mude a cor do cabeçalho para {color}"},
+                             token, port=self.port)
             statuses.append(status)
-        self.assertEqual(statuses[2], 403, statuses)
-        self.assertNotEqual(statuses[0], 403)
+        self.assertEqual(statuses, [200, 200, 403], statuses)
         status, usage = call("GET", "/api/billing/usage", token=token, port=self.port)
         self.assertEqual(usage["metrics"]["ai_customizations"]["used"], 2)  # the refused attempt is not counted
+
+    def test_09b_an_instruction_that_is_not_understood_has_a_readable_reason_and_costs_nothing(self):
+        # openspec: fix-agent-apply-error. The 422 body must be an object (it was built as an array), carry a code,
+        # and the failed attempt must not consume the cycle quota.
+        token, account = self.account()
+        self.publish("aicap2", {"sites": 9, "ai_customizations": 2},
+                     {"custom_domains": True, "form_leads": True, "ai_customizations": True})
+        self.subscribe(account, "aicap2")
+        domain = self.site(token)[1]["site"]["domain"]
+        for _ in range(3):
+            status, data = call("POST", "/api/agent", {"domain": domain, "instruction": "faça algo que ninguém entende xyzzy"},
+                                token, port=self.port)
+            self.assertEqual(status, 422, data)
+            self.assertIsInstance(data, dict)
+            self.assertIn("instruction not understood", data["error"])
+            self.assertIn(data["code"], ("not_understood", "llm_unavailable"))
+        status, usage = call("GET", "/api/billing/usage", token=token, port=self.port)
+        self.assertEqual(usage["metrics"]["ai_customizations"]["used"], 0)
+        status, data = call("POST", "/api/agent", {"domain": domain, "instruction": "mude a cor do cabeçalho para #444444"},
+                            token, port=self.port)
+        self.assertEqual(status, 200, data)  # the quota is still whole
 
 
 class ObserveModeTests(PlanTestBase):

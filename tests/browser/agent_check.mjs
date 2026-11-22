@@ -1,0 +1,97 @@
+// The AI agent box shows the real reason when an instruction is not applied (openspec: fix-agent-apply-error, 3.2).
+const EDGE = process.env.EDGE || "http://127.0.0.1:18502";
+const CDP = process.env.CDP || "http://127.0.0.1:9334";
+const USER = "ag" + Math.random().toString(36).slice(2, 7);
+const PASS = "senha12345";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function api(path, body, token, method = "POST") {
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = "Bearer " + token;
+  // The edge closes idle keep-alive connections, and node may reuse one that just closed (ECONNRESET): retry once.
+  let res;
+  try { res = await fetch(EDGE + path, { method, headers, body: body ? JSON.stringify(body) : undefined }); }
+  catch (e) { res = await fetch(EDGE + path, { method, headers, body: body ? JSON.stringify(body) : undefined }); }
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (e) { data = text; }
+  return { status: res.status, data };
+}
+
+// The edge rate-limits per worker, so a login right after a burst of requests can be refused: retry briefly.
+async function loginRetry(username, password, tries = 12) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    last = await api("/api/login", { username, password });
+    if (last.status === 200 && last.data && last.data.token) return last;
+    await sleep(1500);
+  }
+  return last;
+}
+
+async function openPage() {
+  // A fresh tab: the previous checks may leave the shared Chrome on an editor with unsaved changes, and
+  // leaving it would raise a "leave site?" dialog that blocks the protocol.
+  const page = await (await fetch(CDP + "/json/new?about:blank", { method: "PUT" })).json();
+  const ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+  let id = 0;
+  const pending = new Map();
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+  };
+  const send = (method, params = {}) => new Promise((resolve) => {
+    const i = ++id; pending.set(i, resolve); ws.send(JSON.stringify({ id: i, method, params }));
+  });
+  const evaluate = async (expr) => {
+    const r = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
+    return r.result && r.result.result ? r.result.result.value : undefined;
+  };
+  await send("Page.enable"); await send("Runtime.enable");
+  return { ws, send, evaluate };
+}
+
+async function waitFor(evaluate, expr, ms = 15000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (await evaluate(expr)) return true; await sleep(200); }
+  return false;
+}
+
+const results = [];
+const check = (name, ok, detail = "") => { results.push({ name, ok, detail }); if (process.env.BROWSER_TEST_VERBOSE) console.error((ok ? "ok   " : "FAIL ") + name + (detail ? "  (" + detail + ")" : "")); };
+const q = (sel) => `document.querySelector(${JSON.stringify(sel)})`;
+
+
+async function main() {
+  await api("/api/register", { username: USER, password: PASS, email: USER + "@example.test", consent: true, privacy_accepted: true });
+  const token = (await loginRetry(USER, PASS)).data.token;
+  const domain = (await api("/api/sites", { name: "Agent " + USER, template: "salon" }, token)).data.site.domain;
+
+  const page = await openPage();
+  const errors = [];
+  await page.send("Network.enable");
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `try { if (location.origin === ${JSON.stringify(EDGE)}) localStorage.setItem('token', ${JSON.stringify(token)}); } catch (e) {}` });
+  await page.send("Page.navigate", { url: EDGE + "/admin/index.html?g=" + Math.random().toString(36).slice(2, 6) + `#/site/${domain}` });
+  await waitFor(page.evaluate, `document.readyState === 'complete'`);
+  await waitFor(page.evaluate, `!!document.querySelector('textarea[placeholder^="Sua instrução"]')`, 10000);
+  await sleep(500);
+  const send = async (text) => {
+    await page.evaluate(`(() => { const t = document.querySelector('textarea[placeholder^="Sua instrução"]'); t.value = ${JSON.stringify(text)}; t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.evaluate(`document.querySelector('textarea[placeholder^="Sua instrução"]').form.querySelector('button[type=submit]').click()`);
+    await sleep(2500);
+    return page.evaluate(`(() => { const p = document.querySelector('p.rounded.p-3'); return p ? p.innerText : ''; })()`);
+  };
+  const bad = await send("xyzzy plugh ninguém entende");
+  check("agente: instrução não entendida mostra o motivo real", bad.includes("instruction not understood"), bad);
+  check("agente: a mensagem não é a genérica", !bad.includes("Ocorreu um erro"), bad);
+  check("agente: a mensagem traz exemplos de instruções", bad.includes("Exemplos"), bad);
+  const good = await send("mude a cor do cabeçalho para #0a7");
+  check("agente: uma instrução válida é aplicada", good.includes("Alteração aplicada"), good);
+
+  const failed = results.filter((r) => !r.ok);
+  for (const r of results) console.log((r.ok ? "PASS " : "FAIL ") + r.name + (r.ok ? "" : "  " + r.detail));
+  console.log(`${results.length - failed.length}/${results.length} agent checks passed`);
+  process.exit(failed.length ? 1 : 0);
+}
+main().catch((e) => { console.error(e); process.exit(1); });

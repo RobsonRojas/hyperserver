@@ -1513,12 +1513,15 @@ const app = createApp({
                 agentForm.instruction = ''
                 frameKey.value += 1
                 notify('Alteração aplicada.')
+            } else if (result.status === 422 && result.data && !Array.isArray(result.data) && result.data.error) {
+                // The reason comes from the server (openspec: fix-agent-apply-error).
+                const code = result.data.code
+                let hint = ''
+                if (code === 'llm_unavailable') hint = ' O modo de IA está desligado ou sem chave neste servidor, então só algumas frases simples são aceitas.'
+                if (code === 'not_understood' || code === 'llm_unavailable') hint += ' Exemplos: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”.'
+                notify(result.data.error + '.' + hint, 'error')
             } else {
-                if (result.status !== 401 && result.data && result.data.error) {
-                    notify(result.data.error, 'error')
-                } else {
-                    handleFailure(result)
-                }
+                handleFailure(result)
             }
         }
 
@@ -1589,6 +1592,7 @@ const app = createApp({
             const params = new URLSearchParams({ q: adminSubs.q, status: adminSubs.status, page: String(adminSubs.page) })
             const result = await api('/api/admin/subscriptions?' + params.toString())
             if (result.ok) { adminSubs.rows = result.data.subscriptions; adminSubs.total = result.data.total; adminSubs.per_page = result.data.per_page }
+            else if (result.status === 404) notify('As rotas de administrador só existem no domínio de administração. Abra o painel por ele.', 'error')
             else handleFailure(result)
         }
         const openAdminSubscription = async (account) => {
@@ -1786,7 +1790,9 @@ const app = createApp({
 
         const loadAdminAffiliates = async () => {
             const result = await api('/api/admin/affiliates')
-            if (result.ok) { adminAff.affiliates = result.data.affiliates; adminAff.payouts = result.data.payouts } else handleFailure(result)
+            if (result.ok) { adminAff.affiliates = result.data.affiliates; adminAff.payouts = result.data.payouts }
+            else if (result.status === 404) notify('As rotas de administrador só existem no domínio de administração. Abra o painel por ele.', 'error')
+            else handleFailure(result)
         }
         const decideAffiliate = async (id, action) => {
             if (action === 'reject' && !window.confirm('Recusar este afiliado? O link deixa de funcionar.')) return

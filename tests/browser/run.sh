@@ -53,5 +53,6 @@ run subscriptions_check
 run tracking_check
 run responsive_check
 run crm_check
+run agent_check
 run a11y_check
 exit $status

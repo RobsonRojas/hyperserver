@@ -481,6 +481,18 @@ class PlatformCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("#123456", page)
 
+    def test_10b_agent_not_understood_is_a_422_object_with_a_code(self):
+        _, _, _, token = self.register()
+        status, data = self.request("POST", "/api/sites", {"name": "Agent Msg", "template": "landing-page"}, token=token)
+        self.assertEqual(status, 201, data)
+        domain = data["site"]["domain"]
+        self.__class__.created_domains.append(domain)
+        status, data = self.request("POST", "/api/agent", {"domain": domain, "instruction": "xyzzy plugh"}, token=token)
+        self.assertEqual(status, 422, data)
+        self.assertIsInstance(data, dict)
+        self.assertIn("error", data)
+        self.assertIn(data["code"], ("not_understood", "llm_unavailable"))
+
     def test_11_agent_denied_for_non_owner(self):
         _, _, _, token = self.register()
         status, data = self.request(

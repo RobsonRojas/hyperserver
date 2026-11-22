@@ -1918,27 +1918,27 @@ void handle_incident_create(Storage& db, int sock, const User& user, const json&
 }
 
 template <class Storage>
-void handle_agent(Storage& db, int sock, const User& user, const json& payload) {
+bool handle_agent(Storage& db, int sock, const User& user, const json& payload) {
     std::string domain = payload.value("domain", "");
     std::string instruction = payload.value("instruction", "");
     if (domain.empty() || instruction.empty()) {
         api::error(sock, 400, "domain and instruction are required");
-        return;
+        return false;
     }
     UserSite site{};
     if (!find_site(db, domain, site)) {
         api::error(sock, 404, "site not found");
-        return;
+        return false;
     }
     // Ownership check: only the owner (or an admin) may customize a site.
     if (site.user_id != user.id && !user_is_admin(db, user)) {
         api::error(sock, 403, "you do not own this site");
-        return;
+        return false;
     }
     std::string engine = api::engine_dir();
     if (engine.empty()) {
         api::error(sock, 500, "site engine is not available");
-        return;
+        return false;
     }
     std::string site_dir = engine + "/output/" + site.domain;
     int rc = -1;
@@ -1947,23 +1947,27 @@ void handle_agent(Storage& db, int sock, const User& user, const json& payload) 
                                        60, rc);
     if (out.empty()) {
         api::error(sock, 500, "agent produced no output");
-        return;
+        return false;
     }
     json result;
     try {
         result = json::parse(out);
     } catch (...) {
         api::error(sock, 500, "agent output was not valid JSON: " + out);
-        return;
+        return false;
     }
     if (rc != 0) {
-        api::send_json(sock, "422 Unprocessable Entity",
-                       json{{"error", result.value("error", "could not apply instruction")},
-                            "result", result});
-        return;
+        // An object on purpose: json{{"error", x}, "result", r} would be built as an array.
+        json body = json::object();
+        body["error"] = result.value("error", "could not apply instruction");
+        body["code"] = result.value("code", "invalid");
+        body["result"] = result;
+        api::send_json(sock, "422 Unprocessable Entity", body);
+        return false;
     }
     api::ok_json(sock, json{{"result", result},
                             {"view_url", "/site/" + site.domain + "/index.html"}});
+    return true;
 }
 
 template <class Storage>
@@ -5145,8 +5149,8 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         jobs::Db queue;
         if (!queue) { api::error(sock, 500, "billing is not available"); return true; }
         if (!billing_gate(queue.db, sock, user.id, "ai_customizations", billing::counter_value(queue.db, user.id, "ai_customizations"))) return true;
-        billing::counter_add(queue.db, user.id, "ai_customizations", 1);
-        handle_agent(db, sock, user, payload);
+        // Only an applied change counts against the quota (openspec: fix-agent-apply-error).
+        if (handle_agent(db, sock, user, payload)) billing::counter_add(queue.db, user.id, "ai_customizations", 1);
         return true;
     }
     if (path == "/api/consents" && method == "GET") {

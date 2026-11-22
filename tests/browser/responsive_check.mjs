@@ -150,6 +150,14 @@ Gerado por \`tests/browser/responsive_check.mjs\` (change \`audit-responsive-gap
 ## Falhas
 
 ${failed.length ? "| Página | Largura | Verificação | Medida |\n|---|---|---|---|\n" + rows.join("\n") : "Nenhuma."}
+
+## Como manter
+
+- Rodar: \`ONLY=responsive_check bash tests/browser/run.sh\` (o conjunto completo roda sem \`ONLY\`). \`RESPONSIVE_FULL=0\` mede só 320, 375, 768 e 1280 px.
+- **Nova tela do painel:** acrescente \`[nome, "#/rota"]\` ao perfil certo em \`ROLES\` dentro de \`tests/browser/responsive_check.mjs\`. O teste falha para qualquer rota do roteador que não esteja ali.
+- **Novo template ou página:** acrescente a página à lista \`pages\` do mesmo arquivo.
+- **Exceções:** só em \`tests/browser/responsive_exceptions.json\`, cada uma com \`match\` (trecho do elemento) e o motivo. Prefira corrigir na origem.
+- Páginas de marketing (\`/galeria\`, \`/segmentos\`) são geradas pelo edge em \`ai-landing-engine/output/.marketing\`; depois de mudar \`segment_pages.py\`, elas só mudam quando o edge as reconstrói.
 `;
   try { fs.writeFileSync(out, text); } catch (e) { console.error("report not written: " + e.message); }
 }

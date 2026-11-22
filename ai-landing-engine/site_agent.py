@@ -37,7 +37,14 @@ import llm_adapter  # noqa: E402
 
 
 class CustomizationError(Exception):
-    """Raised when an instruction or edit cannot be applied."""
+    """Raised when an instruction or edit cannot be applied.
+
+    ``code`` is machine readable: ``not_understood`` (the interpreter could not map the instruction to an
+    edit), ``llm_unavailable`` (not understood and the LLM could not help: off, no key, over budget or down)
+    or ``invalid`` (anything else).
+    """
+
+    code = "invalid"
 
 
 # Shape the embedded site data must conform to after every edit.
@@ -345,7 +352,9 @@ def _apply_deterministic(site_dir: str, text: str) -> dict:
             f"could not determine field/value for item {item_id!r}"
         )
 
-    raise CustomizationError(f"instruction not understood: {text!r}")
+    err = CustomizationError(f"instruction not understood: {text!r}")
+    err.code = "not_understood"
+    raise err
 
 
 # --------------------------------------------------------------------------- #
@@ -409,18 +418,22 @@ def apply_instruction(site_dir: str, instruction: str) -> dict:
     except CustomizationError as deterministic_error:
         if not llm_adapter.is_enabled():
             # Kill switch: never even build the inventory.
+            if getattr(deterministic_error, "code", "") == "not_understood":
+                deterministic_error.code = "llm_unavailable"
             raise deterministic_error
         try:
             return _apply_llm(site_dir, text)
         except llm_adapter.LLMUnavailable:
             # Disabled, unconfigured, over budget or provider down: behave
             # exactly like the pre-LLM agent.
+            if getattr(deterministic_error, "code", "") == "not_understood":
+                deterministic_error.code = "llm_unavailable"
             raise deterministic_error
         except llm_adapter.LLMInterpretError as exc:
             # Schema reject: nothing was applied; keep the error contract.
-            raise CustomizationError(
-                f"instruction not understood: {instruction!r}"
-            ) from exc
+            err = CustomizationError(f"instruction not understood: {instruction!r}")
+            err.code = "not_understood"
+            raise err from exc
 
 
 # Alias: the customization entry point.
@@ -451,10 +464,10 @@ def _cmd_apply(args) -> int:
     try:
         result = apply_instruction(args.site_dir, args.instruction)
     except CustomizationError as exc:
-        print(json.dumps({"error": str(exc)}))
+        print(json.dumps({"error": str(exc), "code": getattr(exc, "code", "invalid")}))
         return 1
     except Exception as exc:  # pragma: no cover - defensive
-        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}", "code": "invalid"}))
         return 1
     print(json.dumps({"ok": True, **result}, ensure_ascii=False))
     return 0
