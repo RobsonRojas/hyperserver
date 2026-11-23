@@ -643,6 +643,157 @@ void handle_create_site(Storage& db, int sock, const User& user, const json& pay
     api::send_json(sock, "201 Created", json{{"site", site_json(site)}});
 }
 
+// POST /api/sites/upload — create a static site with uploaded HTML/CSS/JS and optional custom domain
+template <class Storage>
+void handle_upload_site(Storage& db, int sock, const User& user, const json& payload) {
+    std::string name = payload.value("name", "");
+    std::string custom_domain = lowercase(payload.value("custom_domain", ""));
+    if (name.empty() || name.size() > 64) {
+        api::error(sock, 400, "site name is required (max 64 characters)");
+        return;
+    }
+    if (!payload.contains("files") || !payload["files"].is_array() || payload["files"].empty()) {
+        api::error(sock, 400, "files array is required and must not be empty");
+        return;
+    }
+
+    std::string engine = api::engine_dir();
+    if (engine.empty()) {
+        api::error(sock, 500, "site engine is not available");
+        return;
+    }
+
+    // Check plan limits
+    {
+        jobs::Db queue;
+        if (!queue) { api::error(sock, 500, "billing is not available"); return; }
+        if (!billing_gate(queue.db, sock, user.id, "sites", owned_sites(db, user))) return;
+
+        if (!custom_domain.empty()) {
+            billing::Entitlements e = billing::load_entitlements(queue.db, user.id);
+            if (!billing::feature_enabled(e, "custom_domains") && billing::enforcing()) {
+                api::send_json(sock, "403 Forbidden", json{{"error", "custom domains are not part of this plan"},
+                                                           {"code", "plan_feature_unavailable"}});
+                return;
+            }
+            if (!billing_gate(queue.db, sock, user.id, "custom_domains", owned_domains(db, user))) return;
+        }
+    }
+
+    // If custom domain is requested, validate it early
+    if (!custom_domain.empty()) {
+        if (custom_domain.find('.') == std::string::npos || !api::valid_domain(custom_domain)) {
+            api::error(sock, 400, "invalid custom domain");
+            return;
+        }
+        auto clash = db.template get_all<CustomDomain>(
+            orm::where(orm::c(&CustomDomain::domain) == custom_domain));
+        if (!clash.empty()) {
+            api::error(sock, 409, "custom domain already bound");
+            return;
+        }
+    }
+
+    // Run security validator script
+    int val_rc = -1;
+    json val_in = json{{"files", payload["files"]}};
+    std::string val_out = api::run_process({"python3", engine + "/site_upload_validator.py"},
+                                          30, val_rc, 5 * 1024 * 1024, val_in.dump());
+    if (val_rc != 0 || val_out.empty()) {
+        std::string err_msg = "validation failed";
+        try {
+            json resp = json::parse(val_out);
+            if (resp.contains("error")) err_msg = resp["error"].get<std::string>();
+        } catch (...) {
+            if (!val_out.empty()) err_msg = val_out;
+        }
+        api::error(sock, 400, err_msg);
+        return;
+    }
+
+    json val_result;
+    try {
+        val_result = json::parse(val_out);
+    } catch (...) {
+        api::error(sock, 500, "failed to parse validator response");
+        return;
+    }
+
+    if (!val_result.value("valid", false) || !val_result.contains("sanitized_files")) {
+        api::error(sock, 400, val_result.value("error", "invalid files"));
+        return;
+    }
+
+    // Reserve site domain
+    std::string base = api::slugify(name) + "-u" + std::to_string(user.id);
+    UserSite site{-1, user.id, name, base, "custom", api::now_string(), 1};
+    if (!reserve_site(db, site, base, engine)) {
+        api::error(sock, 409, "could not reserve a domain for this site, try again");
+        return;
+    }
+    const std::string domain = site.domain;
+
+    // Create target directory in output
+    std::string target_dir = engine + "/output/" + domain;
+    std::error_code ec;
+    std::filesystem::create_directories(target_dir, ec);
+    if (ec) {
+        db.template remove<UserSite>(site.id);
+        api::error(sock, 500, "failed to create site directory");
+        return;
+    }
+
+    // Write sanitized files
+    bool write_ok = true;
+    for (const auto& f : val_result["sanitized_files"]) {
+        std::string rel_path = f.value("path", "");
+        std::string content = f.value("content", "");
+        std::filesystem::path full_file = std::filesystem::path(target_dir) / rel_path;
+        std::filesystem::create_directories(full_file.parent_path(), ec);
+        std::ofstream out(full_file, std::ios::binary);
+        if (!out) {
+            write_ok = false;
+            break;
+        }
+        out.write(content.data(), content.size());
+        out.close();
+    }
+
+    if (!write_ok || !std::filesystem::exists(target_dir + "/index.html")) {
+        std::filesystem::remove_all(target_dir, ec);
+        db.template remove<UserSite>(site.id);
+        api::error(sock, 500, "failed to write site files");
+        return;
+    }
+
+    // Handle custom domain binding if requested
+    json domain_resp = nullptr;
+    if (!custom_domain.empty()) {
+        CustomDomain binding{};
+        binding.id = -1;
+        binding.user_id = user.id;
+        binding.site_id = site.id;
+        binding.domain = custom_domain;
+        binding.created_at = api::now_string();
+        binding.verification_status = domain_verify::kStatusPending;
+        binding.verification_token = api::random_token("");
+        binding.verification_method = "dns_txt";
+        binding.verified_at = "";
+        binding.last_checked_at = "";
+        binding.grace_until = 0;
+        binding.id = db.insert(binding);
+        domain_resp = custom_domain_json(binding, site.domain);
+    }
+
+    { jobs::Db badge_db; if (badge_db) growth::queue_badge_refresh(badge_db.db, user.id); }
+
+    json res = json{{"site", site_json(site)}};
+    if (domain_resp != nullptr) {
+        res["domain"] = domain_resp;
+    }
+    api::send_json(sock, "201 Created", res);
+}
+
 template <class Storage>
 void handle_delete_site(Storage& db, int sock, const User& user, const std::string& domain) {
     UserSite site{};
@@ -4984,6 +5135,10 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     }
     if (path == "/api/sites" && method == "POST") {
         handle_create_site(db, sock, user, payload);
+        return true;
+    }
+    if (path == "/api/sites/upload" && method == "POST") {
+        handle_upload_site(db, sock, user, payload);
         return true;
     }
     if (path.rfind("/api/sites/", 0) == 0 && method == "DELETE") {

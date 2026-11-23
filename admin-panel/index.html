@@ -378,6 +378,54 @@
                     </div>
                     <p v-if="importError" role="alert" class="text-red-600 text-sm mt-3">{{ importError }}</p>
                 </div>
+
+                <!-- Upload custom HTML, CSS, JS (openspec: custom-html-site-upload) -->
+                <div class="max-w-lg mt-10 pt-6 border-t" data-testid="upload-site-section">
+                    <h2 class="text-xl font-bold mb-2">Criar com HTML puro</h2>
+                    <p class="text-gray-600 text-sm mb-4">
+                        Envie seu arquivo HTML puro (com CSS e JavaScript opcionais) e vincule diretamente a um domínio próprio. Os arquivos são inspecionados para garantir a segurança da plataforma.
+                    </p>
+
+                    <form @submit.prevent="submitUploadSite">
+                        <div class="mb-3">
+                            <label class="block text-gray-700 font-bold mb-1">Nome do site</label>
+                            <input v-model="uploadForm.name" class="shadow border rounded w-full py-2 px-3" type="text" placeholder="Meu Site Estático" required :disabled="uploadBusy">
+                        </div>
+                        <div class="mb-3">
+                            <label class="block text-gray-700 font-bold mb-1">Domínio próprio (opcional)</label>
+                            <input v-model="uploadForm.customDomain" class="shadow border rounded w-full py-2 px-3" type="text" placeholder="exemplo.com ou meu.site.com" :disabled="uploadBusy">
+                            <span class="text-xs text-gray-500">Se preenchido, geraremos o token de verificação DNS imediatamente.</span>
+                        </div>
+                        <div class="mb-3">
+                            <label class="block text-gray-700 font-bold mb-1">Arquivo HTML principal (index.html) *</label>
+                            <input type="file" accept=".html,.htm" @change="onHtmlFileChange" class="shadow border rounded w-full py-2 px-3 text-sm" required :disabled="uploadBusy">
+                        </div>
+                        <div class="mb-3">
+                            <label class="block text-gray-700 font-bold mb-1">Arquivo CSS (opcional)</label>
+                            <input type="file" accept=".css" @change="onCssFileChange" class="shadow border rounded w-full py-2 px-3 text-sm" :disabled="uploadBusy">
+                        </div>
+                        <div class="mb-3">
+                            <label class="block text-gray-700 font-bold mb-1">Arquivo JavaScript (opcional)</label>
+                            <input type="file" accept=".js" @change="onJsFileChange" class="shadow border rounded w-full py-2 px-3 text-sm" :disabled="uploadBusy">
+                        </div>
+
+                        <div v-if="uploadSuccessDomain" class="p-4 mb-4 bg-green-50 border border-green-200 rounded text-sm text-green-900">
+                            <h4 class="font-bold mb-1">Site criado e domínio vinculado!</h4>
+                            <p class="mb-2">Adicione este registro no seu provedor de DNS:</p>
+                            <ul class="list-disc pl-5 font-mono text-xs mb-2">
+                                <li><strong>Tipo:</strong> {{ uploadSuccessDomain.verification?.record?.type || 'TXT' }}</li>
+                                <li><strong>Nome/Host:</strong> {{ uploadSuccessDomain.verification?.record?.name }}</li>
+                                <li><strong>Conteúdo/Valor:</strong> {{ uploadSuccessDomain.verification?.record?.value }}</li>
+                            </ul>
+                            <p>E configure o registro <strong>A</strong> apontando para o IP deste servidor.</p>
+                        </div>
+
+                        <button :disabled="uploadBusy" class="bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="submit">
+                            {{ uploadBusy ? 'Enviando e validando…' : 'Criar site com arquivos' }}
+                        </button>
+                    </form>
+                    <p v-if="uploadError" role="alert" class="text-red-600 text-sm mt-3">{{ uploadError }}</p>
+                </div>
             </section>
 
             <!-- Site view + AI agent -->
