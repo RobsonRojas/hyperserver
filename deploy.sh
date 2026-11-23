@@ -4,6 +4,24 @@ set -e
 TARGET_DIR="${1:-/tmp/superserver_deploy}"
 echo "Starting deployment process to $TARGET_DIR..."
 
+missing_postgresql_development_files() {
+    echo "Error: PostgreSQL client development files (libpq headers and library) are required." >&2
+    echo "Install libpq-dev (Debian/Ubuntu) or postgresql-devel (Fedora/RHEL), or the equivalent package for your distribution." >&2
+    exit 1
+}
+
+if ! command -v pg_config >/dev/null 2>&1; then
+    missing_postgresql_development_files
+fi
+
+if ! PG_INCLUDEDIR="$(pg_config --includedir)" || ! PG_LIBDIR="$(pg_config --libdir)"; then
+    missing_postgresql_development_files
+fi
+
+if [[ ! -f "$PG_INCLUDEDIR/libpq-fe.h" || ( ! -f "$PG_LIBDIR/libpq.so" && ! -f "$PG_LIBDIR/libpq.a" ) ]]; then
+    missing_postgresql_development_files
+fi
+
 DEPLOY_DIR="/tmp/deploy_$(date +%s)"
 
 # Create deployment directory

@@ -10,7 +10,7 @@ Projeto de hospedagem multi-tenant com um Micro-Host Edge (C++) e um AI Landing 
 ## Requisitos
 
 - Linux
-- CMake, g++ (para compilar o edge-host)
+- CMake, g++ e arquivos de desenvolvimento do cliente PostgreSQL/libpq (para compilar o edge-host; `libpq-dev` no Debian/Ubuntu ou `postgresql-devel` no Fedora/RHEL)
 - Python 3.10+ com virtualenv
 - curl (para testes)
 
