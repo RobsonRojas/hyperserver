@@ -140,6 +140,29 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
         self.assertIn("error", body)
         self.assertIn("cryptomining", body["error"])
 
+    def test_upload_rejected_domain_conflict(self):
+        token = self._login()
+        custom_dom = f"conflict{uuid.uuid4().hex[:8]}.example.com"
+        files = [{"path": "index.html", "content": "<html><body>first</body></html>"}]
+
+        first = self._request("POST", "/api/sites/upload", {
+            "name": "First Conflict Site",
+            "custom_domain": custom_dom,
+            "files": files
+        }, token=token)
+        self.assertEqual(first[0], 201)
+
+        second = self._request("POST", "/api/sites/upload", {
+            "name": "Second Conflict Site",
+            "custom_domain": custom_dom,
+            "files": files
+        }, token=token)
+        self.assertEqual(second[0], 409)
+        self.assertIn("already bound", second[1]["error"])
+
+        site_domain = first[1]["site"]["domain"]
+        shutil.rmtree(os.path.join(OUTPUT, site_domain), ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

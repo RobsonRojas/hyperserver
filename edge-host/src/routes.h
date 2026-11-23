@@ -692,6 +692,12 @@ void handle_upload_site(Storage& db, int sock, const User& user, const json& pay
             api::error(sock, 409, "custom domain already bound");
             return;
         }
+        auto site_clash = db.template get_all<UserSite>(
+            orm::where(orm::c(&UserSite::domain) == custom_domain));
+        if (!site_clash.empty()) {
+            api::error(sock, 409, "custom domain already bound");
+            return;
+        }
     }
 
     // Run security validator script

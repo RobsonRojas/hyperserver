@@ -27,10 +27,7 @@ import sys
 MAX_FILE_SIZE = 2 * 1024 * 1024       # 2 MB per file
 MAX_TOTAL_SIZE = 5 * 1024 * 1024      # 5 MB total package size
 
-ALLOWED_EXTENSIONS = {
-    ".html", ".htm", ".css", ".js", ".png", ".jpg", ".jpeg",
-    ".svg", ".webp", ".ico", ".woff", ".woff2", ".ttf"
-}
+ALLOWED_EXTENSIONS = {".html", ".css", ".js"}
 
 # Regex signatures for potentially dangerous or malicious payloads
 FORBIDDEN_CONTENT_PATTERNS = [
@@ -42,8 +39,15 @@ FORBIDDEN_CONTENT_PATTERNS = [
      "malicious pattern detected: PHP executable tag"),
     (re.compile(r"<%", re.IGNORECASE),
      "malicious pattern detected: ASP/JSP executable tag"),
-    (re.compile(r"\{\{.*(?:exec|eval|system|spawn|import|os\.|subprocess).join.*?\}\}", re.IGNORECASE),
+    (re.compile(r"\{\{.*(?:exec|eval|system|spawn|import|os\.|subprocess).*?\}\}", re.IGNORECASE),
      "malicious pattern detected: dangerous template injection attempt"),
+    (re.compile(r"(?:\{\{|\{%|%\}|\}\})", re.IGNORECASE),
+     "malicious pattern detected: server-side template tag"),
+    # Dangerous external redirects
+    (re.compile(r"<meta\b[^>]*http-equiv=['\"]?refresh['\"]?[^>]*url\s*=\s*['\"]?(?:https?:)?//", re.IGNORECASE),
+     "malicious pattern detected: dangerous external redirect"),
+    (re.compile(r"(?:window|document)\.location\s*=\s*['\"](?:https?:)?//|(?:window\.location|location\.href).*?(?:=|assign\s*\().*(?:https?:)?//", re.IGNORECASE),
+     "malicious pattern detected: dangerous external redirect"),
     # Shell commands or local system access attempts
     (re.compile(r"(?:/bin/sh|/bin/bash|cmd\.exe|powershell\.exe)", re.IGNORECASE),
      "malicious pattern detected: command execution reference"),
@@ -75,14 +79,18 @@ def sanitize_and_validate_path(file_path: str) -> str:
 
 
 def validate_file_content(path: str, content: str) -> None:
-    # Check size
-    size = len(content.encode("utf-8", errors="replace"))
+    # Check size and require valid UTF-8 text.
+    try:
+        encoded = content.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise ValueError(f"file '{path}' is not valid UTF-8")
+    size = len(encoded)
     if size > MAX_FILE_SIZE:
         raise ValueError(f"file '{path}' exceeds max size limit of 2MB (was {size} bytes)")
 
     # Scan for forbidden content in text files (html, css, js)
     ext = os.path.splitext(path)[1].lower()
-    if ext in {".html", ".htm", ".css", ".js", ".svg"}:
+    if ext in {".html", ".css", ".js"}:
         for pattern, msg in FORBIDDEN_CONTENT_PATTERNS:
             if pattern.search(content):
                 raise ValueError(f"file '{path}': {msg}")

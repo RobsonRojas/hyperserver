@@ -394,11 +394,16 @@
                         <div class="mb-3">
                             <label class="block text-gray-700 font-bold mb-1">Domínio próprio (opcional)</label>
                             <input v-model="uploadForm.customDomain" class="shadow border rounded w-full py-2 px-3" type="text" placeholder="exemplo.com ou meu.site.com" :disabled="uploadBusy">
-                            <span class="text-xs text-gray-500">Se preenchido, geraremos o token de verificação DNS imediatamente.</span>
+                            <span v-if="uploadForm.customDomain && !uploadDomainValid" class="text-xs text-red-600">Use um domínio válido, como exemplo.com.br.</span>
+                            <span v-else class="text-xs text-gray-500">Se preenchido, geraremos o token de verificação DNS imediatamente.</span>
                         </div>
                         <div class="mb-3">
                             <label class="block text-gray-700 font-bold mb-1">Arquivo HTML principal (index.html) *</label>
-                            <input type="file" accept=".html,.htm" @change="onHtmlFileChange" class="shadow border rounded w-full py-2 px-3 text-sm" required :disabled="uploadBusy">
+                            <div @dragover.prevent @drop.prevent="onUploadDrop"
+                                 class="border-2 border-dashed rounded p-4 text-sm text-gray-600 bg-gray-50">
+                                Arraste index.html, CSS e JS para cá
+                                <input type="file" accept=".html" @change="onHtmlFileChange" class="block mt-2 w-full text-sm" required :disabled="uploadBusy">
+                            </div>
                         </div>
                         <div class="mb-3">
                             <label class="block text-gray-700 font-bold mb-1">Arquivo CSS (opcional)</label>
@@ -417,7 +422,7 @@
                                 <li><strong>Nome/Host:</strong> {{ uploadSuccessDomain.verification?.record?.name }}</li>
                                 <li><strong>Conteúdo/Valor:</strong> {{ uploadSuccessDomain.verification?.record?.value }}</li>
                             </ul>
-                            <p>E configure o registro <strong>A</strong> apontando para o IP deste servidor.</p>
+                            <p>E configure o registro <strong>A</strong> apontando para <strong>{{ dnsTargets.a_record || '(IP não configurado)' }}</strong>.</p>
                         </div>
 
                         <button :disabled="uploadBusy" class="bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold py-2 px-4 rounded" type="submit">
@@ -1019,6 +1024,14 @@ const app = createApp({
         const profileForm = reactive({ username: '', email: '' })
         const passwordForm = reactive({ current: '', next: '' })
         const siteForm = reactive({ name: '', crm: false })
+        const uploadForm = reactive({ name: '', customDomain: '', html: null, css: null, js: null })
+        const uploadBusy = ref(false)
+        const uploadError = ref('')
+        const uploadSuccessDomain = ref(null)
+        const uploadDomainValid = computed(() => {
+            const domain = uploadForm.customDomain.trim()
+            return !domain || (/^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/.test(domain))
+        })
         const agentForm = reactive({ instruction: '' })
         const domainForm = reactive({ value: '' })
 
@@ -1281,6 +1294,92 @@ const app = createApp({
             importPreview.value = null
             importForm.statement = false
             importError.value = ''
+        }
+
+        const readUploadFile = (file, kind) => {
+            if (!file) return
+            const name = file.name.toLowerCase()
+            if (kind === 'html' && name !== 'index.html') {
+                uploadError.value = 'O arquivo principal deve se chamar index.html.'
+                return
+            }
+            if (kind === 'css' && !name.endsWith('.css')) {
+                uploadError.value = 'Selecione um arquivo com extensão .css.'
+                return
+            }
+            if (kind === 'js' && !name.endsWith('.js')) {
+                uploadError.value = 'Selecione um arquivo com extensão .js.'
+                return
+            }
+            uploadError.value = ''
+            uploadForm[kind] = file
+        }
+
+        const onHtmlFileChange = (event) => readUploadFile(event.target.files && event.target.files[0], 'html')
+        const onCssFileChange = (event) => readUploadFile(event.target.files && event.target.files[0], 'css')
+        const onJsFileChange = (event) => readUploadFile(event.target.files && event.target.files[0], 'js')
+
+        const onUploadDrop = (event) => {
+            const files = Array.from(event.dataTransfer?.files || [])
+            for (const file of files) {
+                const name = file.name.toLowerCase()
+                if (name === 'index.html') readUploadFile(file, 'html')
+                else if (name.endsWith('.css')) readUploadFile(file, 'css')
+                else if (name.endsWith('.js')) readUploadFile(file, 'js')
+            }
+        }
+
+        const submitUploadSite = async () => {
+            uploadError.value = ''
+            uploadSuccessDomain.value = null
+            if (!uploadForm.name.trim()) {
+                uploadError.value = 'Informe o nome do site.'
+                return
+            }
+            if (!uploadForm.html) {
+                uploadError.value = 'Selecione o arquivo index.html.'
+                return
+            }
+            if (uploadForm.customDomain && !uploadDomainValid.value) {
+                uploadError.value = 'Informe um domínio válido.'
+                return
+            }
+
+            uploadBusy.value = true
+            try {
+                const files = []
+                const selected = [['html', 'index.html'], ['css', null], ['js', null]]
+                for (const [kind, fixedName] of selected) {
+                    const file = uploadForm[kind]
+                    if (!file) continue
+                    files.push({ path: fixedName || file.name, content: await file.text() })
+                }
+                const result = await api('/api/sites/upload', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        name: uploadForm.name.trim(),
+                        custom_domain: uploadForm.customDomain.trim().toLowerCase(),
+                        files
+                    })
+                })
+                if (!result.ok) {
+                    if (result.status === 401) handleFailure(result)
+                    else uploadError.value = (result.data && result.data.error) || 'Não foi possível criar o site.'
+                    return
+                }
+                uploadSuccessDomain.value = result.data.domain || null
+                await loadDomains()
+                notify('Site criado com arquivos!', 'info')
+                uploadForm.name = ''
+                uploadForm.customDomain = ''
+                uploadForm.html = null
+                uploadForm.css = null
+                uploadForm.js = null
+            } catch (error) {
+                uploadError.value = 'Não foi possível ler os arquivos selecionados.'
+            } finally {
+                uploadBusy.value = false
+            }
         }
 
         const deleteSite = async (site) => {
@@ -1939,6 +2038,8 @@ const app = createApp({
             billing, adminSubs, billingStatusText, money, choosePlan, openPortal, cancelSubscription, resumeSubscription,
             loadAdminSubscriptions, openAdminSubscription, adminSyncSubscription, adminCancelSubscription,
             importForm, importPreview, importBusy, importError, previewImport, remapImport, confirmImport, cancelImport,
+            uploadForm, uploadBusy, uploadError, uploadSuccessDomain, uploadDomainValid,
+            onHtmlFileChange, onCssFileChange, onJsFileChange, onUploadDrop, submitUploadSite,
         }
     }
 })

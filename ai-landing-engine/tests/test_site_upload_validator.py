@@ -83,6 +83,24 @@ class TestSiteUploadValidator(unittest.TestCase):
         self.assertFalse(valid)
         self.assertIn("exceeds max size limit", err)
 
+    def test_server_template_tags_rejected(self):
+        files = [{"path": "index.html", "content": "<html><body>{{ username }}</body></html>"}]
+        valid, err, sanitized = site_upload_validator.validate_upload_package(files)
+        self.assertFalse(valid)
+        self.assertIn("template tag", err)
+
+    def test_dangerous_external_redirect_rejected(self):
+        files = [{"path": "index.html", "content": "<meta http-equiv='refresh' content='0;url=https://evil.example'>"}]
+        valid, err, sanitized = site_upload_validator.validate_upload_package(files)
+        self.assertFalse(valid)
+        self.assertIn("external redirect", err)
+
+    def test_htm_extension_rejected(self):
+        files = [{"path": "index.html", "content": "<html></html>"}, {"path": "page.htm", "content": "<html></html>"}]
+        valid, err, sanitized = site_upload_validator.validate_upload_package(files)
+        self.assertFalse(valid)
+        self.assertIn("unsupported or forbidden file extension", err)
+
 
 if __name__ == "__main__":
     unittest.main()
