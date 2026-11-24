@@ -98,6 +98,7 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
         self.assertIn("site", body)
         self.assertIn("domain", body)
         site_domain = body["site"]["domain"]
+        self.assertEqual(body["site"]["customization_mode"], "uploaded-static")
         self.assertEqual(body["domain"]["domain"], custom_dom)
         self.assertEqual(body["domain"]["verification"]["status"], "pending")
         self.assertTrue(len(body["domain"]["verification"]["record"]["value"]) > 10)
@@ -148,6 +149,7 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
             "files": files
         }, token=owner_token)
         self.assertEqual(st, 201)
+        self.assertEqual(created["site"]["customization_mode"], "uploaded-static")
         site_domain = created["site"]["domain"]
 
         st, body = self._request("POST", "/api/agent", {

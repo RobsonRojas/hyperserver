@@ -535,7 +535,7 @@ def _apply_llm(site_dir: str, text: str) -> dict:
     }
 
 
-def apply_instruction(site_dir: str, instruction: str) -> dict:
+def apply_instruction(site_dir: str, instruction: str, customization_mode: str | None = None) -> dict:
     """Interpret a natural-language instruction and apply it to the site.
 
     Deterministic interpreter first (no cost, no latency); the LLM is only
@@ -547,7 +547,9 @@ def apply_instruction(site_dir: str, instruction: str) -> dict:
     if not text:
         raise CustomizationError("empty instruction")
 
-    static_site = is_uploaded_static_site(site_dir)
+    if customization_mode not in (None, "template", "uploaded-static"):
+        raise CustomizationError(f"invalid customization mode: {customization_mode!r}")
+    static_site = customization_mode == "uploaded-static" if customization_mode is not None else is_uploaded_static_site(site_dir)
     try:
         return _apply_static_deterministic(site_dir, text) if static_site else _apply_deterministic(site_dir, text)
     except CustomizationError as deterministic_error:
@@ -587,6 +589,7 @@ def _cli(argv: list[str] | None = None) -> int:
     p_apply = sub.add_parser("apply", help="apply a natural-language instruction")
     p_apply.add_argument("--site-dir", required=True)
     p_apply.add_argument("--instruction", required=True)
+    p_apply.add_argument("--customization-mode", choices=("template", "uploaded-static"), default=None)
     p_apply.set_defaults(func=_cmd_apply)
 
     args = parser.parse_args(argv)
@@ -597,7 +600,7 @@ def _cmd_apply(args) -> int:
     import json
 
     try:
-        result = apply_instruction(args.site_dir, args.instruction)
+        result = apply_instruction(args.site_dir, args.instruction, args.customization_mode)
     except CustomizationError as exc:
         print(json.dumps({"error": str(exc), "code": getattr(exc, "code", "invalid")}))
         return 1

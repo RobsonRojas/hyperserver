@@ -7,7 +7,7 @@ Permite que proprietários customizem por linguagem natural sites estáticos cri
 ## Requirements
 
 ### Requirement: Uploaded Static Site Customization
-The system SHALL allow an authorized site owner to apply natural-language instructions to a static site created from uploaded HTML, CSS and JavaScript files.
+The system SHALL allow an authorized site owner to apply natural-language instructions to a static site identified by the explicit uploaded-static customization mapping.
 
 #### Scenario: Owner edits uploaded HTML
 - **WHEN** the owner instructs the agent to change text or markup in an uploaded site

@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 import site_agent
+import llm_adapter
 
 
 class TestUploadedStaticAgent(unittest.TestCase):
@@ -39,6 +40,24 @@ class TestUploadedStaticAgent(unittest.TestCase):
         self.assertIn("New title", html)
         self.assertEqual(css, "h1 { color: blue; }")
         self.assertEqual(result["files"], ["index.html"])
+
+    def test_static_inventory_excludes_unsupported_files(self):
+        with open(os.path.join(self.site_dir, "notes.txt"), "w", encoding="utf-8"):
+            pass
+        inventory = llm_adapter.build_inventory(self.site_dir)
+        self.assertIn("index.html", inventory["files"])
+        self.assertIn("style.css", inventory["files"])
+        self.assertNotIn("notes.txt", inventory["files"])
+        self.assertTrue(all(os.path.splitext(path)[1].lower() in {".html", ".css", ".js"}
+                            for path in inventory["files"]))
+
+    def test_explicit_template_mode_preserves_template_routing(self):
+        with self.assertRaises(site_agent.CustomizationError):
+            site_agent.apply_instruction(
+                self.site_dir,
+                'substitua "Old title" por "New title"',
+                customization_mode="template",
+            )
 
     def test_rejected_unsafe_edit_rolls_back(self):
         with self.assertRaises(site_agent.CustomizationError) as ctx:

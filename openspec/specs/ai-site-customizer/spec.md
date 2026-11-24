@@ -4,7 +4,7 @@
 Enables users to customize a generated site through natural-language commands that the AI agent turns into direct edits of the site's code and embedded data, removing the need for technical knowledge or full manual regeneration.
 ## Requirements
 ### Requirement: Natural-Language Customization
-The agent SHALL accept user instructions in natural language and apply the corresponding customization directly to the site's source files.
+The agent SHALL accept user instructions in natural language and route them through template or uploaded-static execution based on the site's customization mapping. The corresponding customization SHALL be applied directly to the site's source files or re-rendering pipeline.
 
 #### Scenario: Change header color by instruction
 - **WHEN** the user requests that the header color be changed to a specific color
@@ -13,6 +13,14 @@ The agent SHALL accept user instructions in natural language and apply the corre
 #### Scenario: Change a text by instruction
 - **WHEN** the user asks to change a specific text of the site
 - **THEN** the agent applies the new text to the relevant file
+
+#### Scenario: Uploaded static mapping is selected
+- **WHEN** the site's customization mapping is uploaded-static
+- **THEN** the agent uses static-file inventory and mutation tools instead of template data tools
+
+#### Scenario: Template mapping is selected
+- **WHEN** the site's customization mapping is template
+- **THEN** the agent uses existing structured data and template re-rendering tools
 
 ### Requirement: Data-Aware Editing
 The agent SHALL be able to read and modify the configuration and catalog items embedded in the site's code, including editing an individual catalog item identified by the user.

@@ -444,6 +444,7 @@ class PlatformCase(unittest.TestCase):
         site = data["site"]
         self.__class__.created_domains.append(site["domain"])
         self.assertTrue(site["domain"].startswith("meu-site-de-teste-u"))
+        self.assertEqual(site["customization_mode"], "template")
 
         status, data = self.request("GET", "/api/sites", token=token)
         self.assertEqual(status, 200)

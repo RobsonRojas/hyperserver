@@ -143,11 +143,16 @@ inline json user_json(const User& u, bool admin) {
                 {"is_admin", admin}};
 }
 
+inline std::string customization_mode(const UserSite& s) {
+    return s.template_name == "custom" ? "uploaded-static" : "template";
+}
+
 inline json site_json(const UserSite& s) {
     return json{{"id", s.id},
                 {"name", s.name},
                 {"domain", s.domain},
                 {"template", s.template_name},
+                {"customization_mode", customization_mode(s)},
                 {"created_at", s.created_at},
                 {"view_url", "/site/" + s.domain + "/index.html"}};
 }
@@ -2100,7 +2105,8 @@ bool handle_agent(Storage& db, int sock, const User& user, const json& payload) 
     std::string site_dir = engine + "/output/" + site.domain;
     int rc = -1;
     std::string out = api::run_process({"python3", engine + "/site_agent.py", "apply",
-                                        "--site-dir", site_dir, "--instruction", instruction},
+                                        "--site-dir", site_dir, "--instruction", instruction,
+                                        "--customization-mode", customization_mode(site)},
                                        60, rc);
     if (out.empty()) {
         api::error(sock, 500, "agent produced no output");
