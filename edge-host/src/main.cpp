@@ -660,6 +660,13 @@ void worker_process(int server_fd, int worker_slot) {
                 if (!host.empty()) {
                     auto bindings = db.get_all<CustomDomain>(
                         orm::where(orm::c(&CustomDomain::domain) == host));
+                    if (bindings.empty()) {
+                        // www.<domain> is served by the binding of <domain>.
+                        std::string apex = domain_verify::www_alias_apex(host);
+                        if (!apex.empty()) {
+                            bindings = db.get_all<CustomDomain>(orm::where(orm::c(&CustomDomain::domain) == apex));
+                        }
+                    }
                     if (!bindings.empty()) {
                         const CustomDomain& bound = bindings.front();
                         serve_domain = "";

@@ -75,6 +75,14 @@ inline bool servable(const std::string& status, long grace_until, long now) {
     return now < grace_until;
 }
 
+// "www.<apex>" is served automatically for every bound custom domain (and gets its own certificate): this
+// returns "<apex>" for such a host, or "" when the host is not a www alias.
+inline std::string www_alias_apex(const std::string& host) {
+    if (host.size() <= 4 || host.compare(0, 4, "www.") != 0) return "";
+    std::string apex = host.substr(4);
+    return apex.find('.') == std::string::npos ? "" : apex;
+}
+
 // Optional resolver override for tests: DOMAIN_VERIFY_NAMESERVER=ip:port.
 inline bool test_nameserver(sockaddr_in& out) {
     const char* v = std::getenv("DOMAIN_VERIFY_NAMESERVER");

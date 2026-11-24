@@ -20,6 +20,14 @@ A domain that was verified and later loses its record is re-checked
 automatically and becomes `failed`. It stops being served until it is verified
 again.
 
+## www automático
+
+Todo domínio próprio vinculado (que não seja subdomínio da plataforma) passa a servir também `www.<domínio>`,
+sem novo vínculo: o roteamento, o `tls-ask` do Caddy (certificado sob demanda) e o gate do site seguem o vínculo do
+domínio raiz, inclusive a verificação TXT. O dono só precisa criar no DNS um `CNAME www` para `EDGE_PUBLIC_HOST`
+(ou um `A` para `EDGE_PUBLIC_IP`). `POST /api/domains/<domínio>/www-check` (botão "Verificar www" no painel) responde
+`dns_ok`, `wrong_target`, `missing` ou `unavailable`. Um vínculo explícito de `www.<domínio>` tem prioridade.
+
 ## Operator flow
 
 - **Administrative override:** `POST /api/admin/domains/<domain>/verify` or

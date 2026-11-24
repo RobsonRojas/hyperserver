@@ -72,9 +72,17 @@ void record_name_uses_the_dedicated_prefix() {
     EXPECT_TRUE(domain_verify::record_name("shop.example.com") == "_superserver.shop.example.com");
 }
 
+void www_alias_maps_to_the_apex() {
+    EXPECT_TRUE(domain_verify::www_alias_apex("www.samarqand.org") == "samarqand.org");
+    EXPECT_TRUE(domain_verify::www_alias_apex("samarqand.org").empty());
+    EXPECT_TRUE(domain_verify::www_alias_apex("www.com").empty());
+    EXPECT_TRUE(domain_verify::www_alias_apex("wwwx.example.com").empty());
+}
+
 }  // namespace
 
 int main() {
+    www_alias_maps_to_the_apex();
     verified_is_always_served();
     failed_is_never_served();
     new_pending_binding_is_never_served();

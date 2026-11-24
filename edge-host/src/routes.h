@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <cstring>
+#include <netdb.h>
+#include <arpa/inet.h>
 #include <map>
 #include "jobs.h"
 #include "abuse.h"
@@ -179,6 +181,12 @@ inline json dns_targets_json() {
     return json{{"a_record", ip ? ip : ""}, {"cname", host ? host : ""}};
 }
 
+// The www alias of a custom domain: served and certified automatically, the owner only has to point DNS.
+inline json www_json(const CustomDomain& d) {
+    bool applies = d.verification_method != "platform" && domain_verify::www_alias_apex(d.domain).empty();
+    return json{{"enabled", applies}, {"host", applies ? "www." + d.domain : std::string()}};
+}
+
 inline json custom_domain_json(const CustomDomain& d, const std::string& site_domain) {
     // The TXT record the owner must publish, and the verification state.
     json verification{{"status", d.verification_status},
@@ -194,7 +202,8 @@ inline json custom_domain_json(const CustomDomain& d, const std::string& site_do
                 {"site_domain", site_domain},
                 {"created_at", d.created_at},
                 {"served", domain_verify::servable(d.verification_status, d.grace_until, api::now_epoch())},
-                {"verification", verification}};
+                {"verification", verification},
+                {"www", www_json(d)}};
 }
 
 // --------------------------------------------------------------------------- //
@@ -1102,6 +1111,58 @@ void handle_domain_verify(Storage& db, int sock, const User& user, const std::st
                    json{{"result", outcome}, {"domain", custom_domain_json(d, site_domain)}});
 }
 
+// POST /api/domains/{domain}/www-check — tells the owner whether www.<domain> already points to the platform.
+// Only DNS is looked at: the certificate is issued by the proxy on the first HTTPS request.
+template <class Storage>
+void handle_domain_www_check(Storage& db, int sock, const User& user, const std::string& raw_domain) {
+    std::string domain = lowercase(raw_domain);
+    auto bindings = db.template get_all<CustomDomain>(orm::where(orm::c(&CustomDomain::domain) == domain));
+    if (bindings.empty()) {
+        api::error(sock, 404, "domain not found");
+        return;
+    }
+    const CustomDomain& d = bindings.front();
+    if (d.user_id != user.id && !user_is_admin(db, user)) {
+        api::error(sock, 403, "you do not own this domain");
+        return;
+    }
+    if (!www_json(d)["enabled"].get<bool>()) {
+        api::error(sock, 400, "www is not available for this domain");
+        return;
+    }
+    if (!api::rate_limit_allow("www-check:" + domain)) {
+        api::send_json(sock, "429 Too Many Requests", json{{"error", "too many verification attempts"}});
+        return;
+    }
+    const std::string host = "www." + domain;
+    const char* target_ip = std::getenv("EDGE_PUBLIC_IP");
+    std::string expected = target_ip ? target_ip : "";
+    std::string result = "missing";
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* found = nullptr;
+    int rc = getaddrinfo(host.c_str(), nullptr, &hints, &found);
+    if (rc == 0) {
+        result = expected.empty() ? "dns_ok" : "wrong_target";
+        for (addrinfo* a = found; a; a = a->ai_next) {
+            char buf[INET_ADDRSTRLEN] = {0};
+            auto* in = reinterpret_cast<sockaddr_in*>(a->ai_addr);
+            if (inet_ntop(AF_INET, &in->sin_addr, buf, sizeof(buf)) && !expected.empty() && expected == buf) {
+                result = "dns_ok";
+                break;
+            }
+        }
+        freeaddrinfo(found);
+    } else if (rc == EAI_AGAIN || rc == EAI_SYSTEM) {
+        result = "unavailable";
+    }
+    bool served = domain_verify::servable(d.verification_status, d.grace_until, api::now_epoch());
+    api::send_json(sock, "200 OK",
+                   json{{"result", result}, {"host", host}, {"domain_served", served},
+                        {"expected", {{"a_record", expected}, {"cname", std::getenv("EDGE_PUBLIC_HOST") ? std::getenv("EDGE_PUBLIC_HOST") : ""}}}});
+}
+
 // POST /api/admin/domains/{domain}/verify|revoke — administrative override. A
 // reason is required and every override is written to the audit trail. The
 // one-site-per-domain rule still holds: the binding itself is not changed.
@@ -1184,6 +1245,13 @@ bool tls_ask_allowed(Storage& db, const std::string& raw_host) {
     if (host == host_routing::admin_host() || host == host_routing::user_host()) return true;
     auto bindings = db.template get_all<CustomDomain>(
         orm::where(orm::c(&CustomDomain::domain) == host));
+    if (bindings.empty()) {
+        // www.<domain> follows the binding of <domain>.
+        std::string apex = domain_verify::www_alias_apex(host);
+        if (!apex.empty()) {
+            bindings = db.template get_all<CustomDomain>(orm::where(orm::c(&CustomDomain::domain) == apex));
+        }
+    }
     if (bindings.empty()) return false;
     const CustomDomain& b = bindings.front();
     return domain_verify::servable(b.verification_status, b.grace_until, api::now_epoch());
@@ -5297,6 +5365,11 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     if (path.rfind("/api/domains/", 0) == 0 && method == "POST" &&
         path.size() > 7 && path.compare(path.size() - 7, 7, "/verify") == 0) {
         handle_domain_verify(db, sock, user, path.substr(13, path.size() - 13 - 7));
+        return true;
+    }
+    if (path.rfind("/api/domains/", 0) == 0 && method == "POST" &&
+        path.size() > 10 && path.compare(path.size() - 10, 10, "/www-check") == 0) {
+        handle_domain_www_check(db, sock, user, path.substr(13, path.size() - 13 - 10));
         return true;
     }
     if (path.rfind("/api/admin/domains/", 0) == 0 && method == "POST") {

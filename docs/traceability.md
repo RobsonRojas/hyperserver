@@ -22,6 +22,7 @@ faltar entrada.
 | Shell-Free Engine Execution | harden-edge-security-p0 | `edge-host/src/api.h` (`run_process`) | `edge-host/tests/test_run_process.cpp` |
 | Signed Deploy Webhook | harden-edge-security-p0 | `edge-host/src/deploy.h` | `tests/test_platform_api.py`, `tests/test_edge_hardening.py` |
 | Domain Ownership Verification | harden-edge-security-p0 | `edge-host/src/domain_verify.h`, `edge-host/src/routes.h` | `tests/test_platform_api.py`, `edge-host/tests/test_domain_verify.cpp` |
+| www alias for custom domains | add-www-alias-for-custom-domains | `edge-host/src/domain_verify.h`, `edge-host/src/routes.h`, `edge-host/src/main.cpp` | `edge-host/tests/test_domain_verify.cpp` |
 | Administrative Verification Override | harden-edge-security-p0 | `edge-host/src/routes.h` | `tests/test_platform_api.py` |
 | Structured Content Editing | add-site-content-editor | `ai-landing-engine/content_api.py`, `edge-host/src/routes.h` | `tests/test_content_editor.py`, `ai-landing-engine/tests/test_content_api.py`, `tests/browser/` |
 | Field-Level Validation and Error Reporting | add-site-content-editor | `ai-landing-engine/content_api.py` | `ai-landing-engine/tests/test_content_api.py` |
@@ -85,3 +86,7 @@ faltar entrada.
 | Optional visitor share button | add-whatsapp-share | `ai-landing-engine/share.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_share.py`, `tests/test_share.py`, `tests/browser/subscriptions_check.mjs` |
 | Referral link is explicit | add-whatsapp-share | `ai-landing-engine/share.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_share.py`, `tests/test_share.py`, `tests/browser/subscriptions_check.mjs` |
 | Safe message | add-whatsapp-share | `ai-landing-engine/share.py`, `admin-panel/index.html` | `ai-landing-engine/tests/test_share.py`, `tests/test_share.py`, `tests/browser/subscriptions_check.mjs` |
+| Uploaded Site Customizer Mapping | map-uploaded-sites-to-customizer | `ai-landing-engine/site_agent.py`, `edge-host/src/routes.h` | `ai-landing-engine/tests/test_uploaded_static_agent.py`, `tests/test_site_upload.py`, `tests/test_platform_api.py` |
+| Static Customizer Inventory | map-uploaded-sites-to-customizer | `ai-landing-engine/site_agent.py`, `edge-host/src/routes.h` | `ai-landing-engine/tests/test_uploaded_static_agent.py`, `tests/test_site_upload.py`, `tests/test_platform_api.py` |
+| Explicit Customizer Routing | map-uploaded-sites-to-customizer | `ai-landing-engine/site_agent.py`, `edge-host/src/routes.h` | `ai-landing-engine/tests/test_uploaded_static_agent.py`, `tests/test_site_upload.py`, `tests/test_platform_api.py` |
+| www DNS check | add-www-alias-for-custom-domains | `edge-host/src/routes.h` (`handle_domain_www_check`), `admin-panel/index.html` | `edge-host/tests/test_domain_verify.cpp` |

@@ -585,6 +585,21 @@
                                     <button v-if="dnsTargets.cname" type="button" class="text-blue-700 hover:underline mt-1" @click="copyDomainValue(dnsTargets.cname)">Copiar destino CNAME</button>
                                 </div>
 
+                                <div v-if="d.www?.enabled" class="bg-gray-50 border rounded p-3" data-testid="domain-www-record">
+                                    <p class="font-semibold mb-2">3. Subdomínio www (ativado automaticamente)</p>
+                                    <p class="mb-2"><code class="font-mono">{{ d.www.host }}</code> usa o mesmo site e recebe certificado HTTPS sozinho. Basta criar no DNS um registro
+                                        <strong>CNAME</strong> de <code class="font-mono">www</code> para <code class="font-mono break-all">{{ dnsTargets.cname || '(defina EDGE_PUBLIC_HOST)' }}</code>
+                                        ou um registro <strong>A</strong> para <code class="font-mono">{{ dnsTargets.a_record || '(defina EDGE_PUBLIC_IP)' }}</code>.</p>
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <button type="button" :disabled="wwwCheckBusy === d.domain" @click="checkWww(d)"
+                                                class="bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-semibold px-3 py-2 rounded"
+                                                :data-testid="'check-www-' + d.domain">
+                                            {{ wwwCheckBusy === d.domain ? 'Verificando…' : 'Verificar www' }}
+                                        </button>
+                                        <span v-if="wwwCheckMessage[d.domain]" class="text-gray-700" role="status">{{ wwwCheckMessage[d.domain] }}</span>
+                                    </div>
+                                </div>
+
                                 <div class="flex flex-wrap items-center gap-2">
                                     <button v-if="d.verification.status !== 'verified'" type="button"
                                             :disabled="domainVerificationBusy === d.domain"
@@ -1270,6 +1285,30 @@ const app = createApp({
                 notify('Valor copiado.', 'info')
             } catch (error) {
                 notify('Não foi possível copiar automaticamente. Selecione o valor exibido.', 'error')
+            }
+        }
+
+        const wwwCheckBusy = ref('')
+        const wwwCheckMessage = reactive({})
+        const checkWww = async (binding) => {
+            wwwCheckBusy.value = binding.domain
+            wwwCheckMessage[binding.domain] = 'Consultando o DNS de www…'
+            const result = await api('/api/domains/' + encodeURIComponent(binding.domain) + '/www-check', { method: 'POST', body: '{}' })
+            wwwCheckBusy.value = ''
+            if (result.status === 401) { handleFailure(result); return }
+            if (result.status === 429) { wwwCheckMessage[binding.domain] = 'Muitas tentativas. Aguarde antes de verificar novamente.'; return }
+            if (!result.ok) { wwwCheckMessage[binding.domain] = (result.data && result.data.error) || 'Não foi possível verificar o www.'; return }
+            const r = result.data.result
+            if (r === 'dns_ok') {
+                wwwCheckMessage[binding.domain] = result.data.domain_served
+                    ? 'DNS correto. O certificado HTTPS é emitido no primeiro acesso a ' + result.data.host + '.'
+                    : 'DNS correto, mas o domínio principal ainda precisa ser verificado.'
+            } else if (r === 'wrong_target') {
+                wwwCheckMessage[binding.domain] = 'www existe no DNS, mas não aponta para a plataforma.'
+            } else if (r === 'missing') {
+                wwwCheckMessage[binding.domain] = 'Registro de www não encontrado no DNS.'
+            } else {
+                wwwCheckMessage[binding.domain] = 'DNS temporariamente indisponível. Tente novamente.'
             }
         }
 
@@ -2126,7 +2165,7 @@ const app = createApp({
             domains, dnsTargets, siteDomains,
             loading, flash, flashType, recoveryToken, selectedTemplate,
             loginForm, registerForm, recoveryForm, resetForm, profileForm, passwordForm, siteForm, agentForm, domainForm,
-            domainVerificationBusy, domainVerificationMessage, domainStatusText, domainStatusClass, copyDomainValue, verifyDomain,
+            wwwCheckBusy, wwwCheckMessage, checkWww, domainVerificationBusy, domainVerificationMessage, domainStatusText, domainStatusClass, copyDomainValue, verifyDomain,
             login, register, requestRecovery, resetPassword, logout, saveProfile, changePassword,
             loadSites, loadDomains, addDomain, removeDomain, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount,
             editor, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,

@@ -16,6 +16,7 @@
 #include <string>
 
 #include "abuse.h"
+#include "domain_verify.h"
 #include "api.h"
 #include "store.h"
 #include "billing.h"
@@ -426,6 +427,9 @@ template <class Storage>
 inline bool host_serves_own_site(Storage& db, const std::string& host, const std::string& engine_dir) {
     if (host.empty()) return false;
     if (!db.template get_all<CustomDomain>(orm::where(orm::c(&CustomDomain::domain) == host)).empty()) return true;
+    std::string apex = domain_verify::www_alias_apex(host);
+    if (!apex.empty() &&
+        !db.template get_all<CustomDomain>(orm::where(orm::c(&CustomDomain::domain) == apex)).empty()) return true;
     return api::valid_domain(host) && !engine_dir.empty() && std::filesystem::is_directory(engine_dir + "/output/" + host);
 }
 
