@@ -286,8 +286,27 @@ def _record_spend(cost_usd: float) -> None:
 # --------------------------------------------------------------------------- #
 def build_inventory(site_dir: str) -> dict:
     """Compact site inventory: no bulk content, no visitor data (LGPD)."""
-    data = site_render.read_site_data(site_dir)
-    meta = site_render.read_site_meta(site_dir)
+    try:
+        data = site_render.read_site_data(site_dir)
+        meta = site_render.read_site_meta(site_dir)
+    except (OSError, ValueError):
+        files = []
+        previews = {}
+        for root, _dirs, names in os.walk(site_dir):
+            for name in names:
+                rel = os.path.relpath(os.path.join(root, name), site_dir).replace(os.sep, "/")
+                if os.path.splitext(name)[1].lower() not in {".html", ".css", ".js"}:
+                    continue
+                files.append(rel)
+                path = os.path.join(root, name)
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        previews[rel] = fh.read(12000)
+                except (UnicodeDecodeError, OSError):
+                    pass
+        files.sort()
+        return {"template": None, "domain": None, "site": {}, "item_ids": [], "files": files, "file_previews": previews}
+    meta = meta or {}
     site = data.get("site", {}) or {}
     texts = site.get("texts", {}) or {}
 

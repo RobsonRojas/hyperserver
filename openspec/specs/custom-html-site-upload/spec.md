@@ -7,11 +7,15 @@ Provides a secure mechanism for users to upload pure HTML, optional CSS, and opt
 ## Requirements
 
 ### Requirement: Static File Upload Option in Create Site Flow
-The system SHALL provide an "Upload HTML" option in the site creation flow alongside template selection and migration.
+The system SHALL provide an "Upload HTML" option in the site creation flow alongside template selection and migration, and an uploaded site SHALL become available to the AI customizer after successful creation.
 
 #### Scenario: User selects upload option
 - **WHEN** user opens the "Criar site" interface
 - **THEN** an option to upload custom HTML files with optional CSS and JavaScript is displayed
+
+#### Scenario: Uploaded site opens with AI customization
+- **WHEN** an uploaded static site is successfully created
+- **THEN** the site view and agent interface are available to its owner for subsequent natural-language edits
 
 ### Requirement: File Validation and Malicious Content Detection
 The system SHALL inspect all uploaded files (`.html`, `.css`, `.js`) and reject files that contain malicious patterns, server-side code execution attempts, path traversal, or exceed file size limits.

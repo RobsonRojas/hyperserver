@@ -89,6 +89,31 @@ async function main() {
   const good = await send("mude a cor do cabeçalho para #0a7");
   check("agente: uma instrução válida é aplicada", good.includes("Alteração aplicada"), good);
 
+  const uploaded = await api("/api/sites/upload", {
+    name: "Agent Upload " + USER,
+    files: [{ path: "index.html", content: "<html><body><h1>Browser old title</h1></body></html>" }]
+  }, token);
+  check("agente: site estático pode ser criado por upload", uploaded.status === 201, JSON.stringify(uploaded));
+
+  if (uploaded.status === 201) {
+    const uploadedDomain = uploaded.data.site.domain;
+    const uploadedPage = await openPage();
+    await uploadedPage.send("Network.enable");
+    await uploadedPage.send("Page.addScriptToEvaluateOnNewDocument", { source: `try { if (location.origin === ${JSON.stringify(EDGE)}) localStorage.setItem('token', ${JSON.stringify(token)}); } catch (e) {}` });
+    await uploadedPage.send("Page.navigate", { url: EDGE + "/admin/index.html?g=" + Math.random().toString(36).slice(2, 6) + `#/site/${uploadedDomain}` });
+    await waitFor(uploadedPage.evaluate, `document.readyState === 'complete'`);
+    const chatVisible = await waitFor(uploadedPage.evaluate, `!!document.querySelector('textarea[placeholder^="Sua instrução"]')`, 10000);
+    check("agente: chat aparece em site estático enviado", chatVisible);
+
+    if (chatVisible) {
+      await uploadedPage.evaluate(`(() => { const t = document.querySelector('textarea[placeholder^="Sua instrução"]'); t.value = 'substitua "Browser old title" por "Browser new title"'; t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+      await uploadedPage.evaluate(`document.querySelector('textarea[placeholder^="Sua instrução"]').form.querySelector('button[type=submit]').click()`);
+      await sleep(2500);
+      const uploadedResult = await uploadedPage.evaluate(`(() => { const p = document.querySelector('p.rounded.p-3'); return p ? p.innerText : ''; })()`);
+      check("agente: instrução atualiza preview de site estático", uploadedResult.includes("Alteração aplicada"), uploadedResult);
+    }
+  }
+
   const failed = results.filter((r) => !r.ok);
   for (const r of results) console.log((r.ok ? "PASS " : "FAIL ") + r.name + (r.ok ? "" : "  " + r.detail));
   console.log(`${results.length - failed.length}/${results.length} agent checks passed`);

@@ -25,6 +25,7 @@ import copy
 import os
 import re
 import sys
+from pathlib import Path
 
 import jsonschema
 
@@ -34,6 +35,7 @@ if ENGINE_DIR not in sys.path:
 
 import site_render  # noqa: E402
 import llm_adapter  # noqa: E402
+import site_upload_validator  # noqa: E402
 
 
 class CustomizationError(Exception):
@@ -304,6 +306,134 @@ def validate_freeform(site_dir: str, relpath: str, updated_text: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Uploaded static site customization
+# --------------------------------------------------------------------------- #
+ALLOWED_STATIC_EXTENSIONS = {".html", ".css", ".js"}
+
+
+def is_uploaded_static_site(site_dir: str) -> bool:
+    """Uploaded sites are raw static files with no template metadata."""
+    index_path = os.path.join(site_dir, "index.html")
+    if not os.path.isfile(index_path):
+        return False
+    try:
+        with open(index_path, encoding="utf-8") as fh:
+            html = fh.read()
+    except (UnicodeDecodeError, OSError):
+        return False
+    meta = site_render.META_RE.findall(html)
+    template = dict(meta).get("template")
+    return not template
+
+
+def _static_allowed_files(site_dir: str) -> dict[str, str]:
+    files: dict[str, str] = {}
+    root = os.path.realpath(site_dir)
+    for dirpath, _dirs, names in os.walk(root):
+        for name in names:
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in ALLOWED_STATIC_EXTENSIONS:
+                continue
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            path_obj = Path(path)
+            try:
+                if path_obj.is_symlink():
+                    continue
+                files[rel] = path_obj.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+    return files
+
+
+def _publish_static_files(site_dir: str, files: dict[str, str]) -> dict:
+    snapshot = _static_allowed_files(site_dir)
+    candidate_paths = {rel: content for rel, content in files.items()}
+
+    valid, err, _sanitized = site_upload_validator.validate_upload_package(
+        [{"path": rel, "content": content} for rel, content in candidate_paths.items()]
+    )
+    if not valid:
+        raise CustomizationError(f"uploaded site validation failed: {err}")
+
+    root = os.path.realpath(site_dir)
+    changed: list[str] = []
+    try:
+        for rel, content in candidate_paths.items():
+            if snapshot.get(rel) == content:
+                continue
+            path = _safe_path(root, rel)
+            ext = os.path.splitext(rel)[1].lower()
+            if ext not in ALLOWED_STATIC_EXTENSIONS:
+                raise CustomizationError(f"unsupported static file: {rel!r}")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp_path = path + ".agent-tmp"
+            with open(tmp_path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(content)
+            os.replace(tmp_path, path)
+            changed.append(rel)
+    except Exception:
+        for rel, content in snapshot.items():
+            path = _safe_path(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(content)
+        raise
+
+    changed.sort()
+    return {
+        "files": changed,
+        "summary": "arquivos estáticos atualizados" if changed else "nenhum conteúdo alterado",
+    }
+
+
+def replace_in_uploaded_file(site_dir: str, relpath: str, old: str, new: str, count: int = 1) -> dict:
+    """Replace text in one uploaded HTML/CSS/JS file, then validate and publish."""
+    relpath = relpath.replace("\\", "/").lstrip("/")
+    if os.path.splitext(relpath)[1].lower() not in ALLOWED_STATIC_EXTENSIONS:
+        raise CustomizationError(f"unsupported static file: {relpath!r}")
+
+    files = _static_allowed_files(site_dir)
+    if relpath not in files:
+        raise CustomizationError(f"file not found: {relpath}")
+    text = files[relpath]
+    if not old or old not in text:
+        raise CustomizationError(f"text not found in {relpath}: {old!r}")
+
+    updated = text.replace(old, new, count)
+    if updated == text:
+        raise CustomizationError("replacement produced no change")
+
+    candidates = dict(files)
+    candidates[relpath] = updated
+    result = _publish_static_files(site_dir, candidates)
+    result["summary"] = f"trecho alterado em {relpath}"
+    return result
+
+
+def _apply_static_deterministic(site_dir: str, text: str) -> dict:
+    low = text.lower()
+    quoted = re.findall(r'["“](.+?)["”]', text)
+    if len(quoted) >= 2:
+        old, new = quoted[0], quoted[1]
+        files = _static_allowed_files(site_dir)
+        matches = [(rel, content) for rel, content in files.items() if old in content]
+        if len(matches) != 1:
+            raise CustomizationError(
+                "text match is ambiguous or missing" if not matches else "text match is ambiguous across multiple files"
+            )
+        return replace_in_uploaded_file(site_dir, matches[0][0], old, new)
+
+    markers = ("substitua ", "troque ", "replace ")
+    if any(marker in low for marker in markers):
+        raise CustomizationError("use quoted source and destination text for static edits")
+
+    err = CustomizationError(f"instruction not understood: {text!r}")
+    err.code = "not_understood"
+    raise err
+
+
+# --------------------------------------------------------------------------- #
 # Natural-language entry point
 # --------------------------------------------------------------------------- #
 def _extract_color(text: str) -> str:
@@ -380,7 +510,11 @@ def _execute_tool(site_dir: str, tool: str, args: dict) -> dict:
     if tool == "remove_menu_entry":
         return remove_menu_entry(site_dir, args["href"])
     if tool == "replace_in_file":
+        if is_uploaded_static_site(site_dir):
+            return replace_in_uploaded_file(site_dir, args["relpath"], args["old"], args["new"])
         return replace_in_file(site_dir, args["relpath"], args["old"], args["new"])
+    if is_uploaded_static_site(site_dir):
+        raise CustomizationError("tool not supported for uploaded static sites; use replace_in_file")
     raise CustomizationError(f"tool not executable by agent: {tool!r}")
 
 
@@ -413,8 +547,9 @@ def apply_instruction(site_dir: str, instruction: str) -> dict:
     if not text:
         raise CustomizationError("empty instruction")
 
+    static_site = is_uploaded_static_site(site_dir)
     try:
-        return _apply_deterministic(site_dir, text)
+        return _apply_static_deterministic(site_dir, text) if static_site else _apply_deterministic(site_dir, text)
     except CustomizationError as deterministic_error:
         if not llm_adapter.is_enabled():
             # Kill switch: never even build the inventory.

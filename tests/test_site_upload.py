@@ -140,6 +140,38 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
         self.assertIn("error", body)
         self.assertIn("cryptomining", body["error"])
 
+    def test_owner_and_non_owner_customize_uploaded_site(self):
+        owner_token = self._login()
+        files = [{"path": "index.html", "content": "<html><body><h1>Old uploaded title</h1></body></html>"}]
+        st, created = self._request("POST", "/api/sites/upload", {
+            "name": "Agent Upload Site",
+            "files": files
+        }, token=owner_token)
+        self.assertEqual(st, 201)
+        site_domain = created["site"]["domain"]
+
+        st, body = self._request("POST", "/api/agent", {
+            "domain": site_domain,
+            "instruction": 'substitua "Old uploaded title" por "New uploaded title"'
+        }, token=owner_token)
+        self.assertEqual(st, 200)
+        self.assertEqual(body["result"]["files"], ["index.html"])
+
+        target = os.path.join(OUTPUT, site_domain, "index.html")
+        with open(target, encoding="utf-8") as fh:
+            self.assertIn("New uploaded title", fh.read())
+
+        other_token = self._login()
+        st, body = self._request("POST", "/api/agent", {
+            "domain": site_domain,
+            "instruction": 'substitua "New uploaded title" por "Unauthorized title"'
+        }, token=other_token)
+        self.assertEqual(st, 403)
+
+        with open(target, encoding="utf-8") as fh:
+            self.assertIn("New uploaded title", fh.read())
+        shutil.rmtree(os.path.join(OUTPUT, site_domain), ignore_errors=True)
+
     def test_upload_rejected_domain_conflict(self):
         token = self._login()
         custom_dom = f"conflict{uuid.uuid4().hex[:8]}.example.com"
