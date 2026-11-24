@@ -76,6 +76,21 @@ struct UserSite {
     long content_version;      // optimistic-concurrency token for the content editor
 };
 
+// Pending/finished hand-over of a site to another account (openspec: add-site-transfer).
+// status: pending | completed | cancelled | superseded | locked. Only the token digest is stored.
+struct SiteTransfer {
+    int id;
+    int site_id;
+    int from_user_id;
+    int to_user_id;
+    std::string token_hash;
+    long expires_at; // unix epoch seconds
+    int attempts;
+    std::string status;
+    std::string created_at;
+    std::string completed_at; // "" until completed; holds a claim value while confirming
+};
+
 // Audit entry for an accepted content change (field names and version only).
 struct ContentAudit {
     int id;

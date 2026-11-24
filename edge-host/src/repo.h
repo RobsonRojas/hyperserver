@@ -347,6 +347,16 @@ template <> struct Meta<CustomDomain> {
                                col("last_checked_at", &CustomDomain::last_checked_at), col("grace_until", &CustomDomain::grace_until));
     }
 };
+template <> struct Meta<SiteTransfer> {
+    static constexpr const char* table = "site_transfers";
+    static auto columns() {
+        return std::make_tuple(col("id", &SiteTransfer::id, true, true), col("site_id", &SiteTransfer::site_id),
+                               col("from_user_id", &SiteTransfer::from_user_id), col("to_user_id", &SiteTransfer::to_user_id),
+                               col("token_hash", &SiteTransfer::token_hash), col("expires_at", &SiteTransfer::expires_at),
+                               col("attempts", &SiteTransfer::attempts), col("status", &SiteTransfer::status),
+                               col("created_at", &SiteTransfer::created_at), col("completed_at", &SiteTransfer::completed_at));
+    }
+};
 template <> struct Meta<ContentAudit> {
     static constexpr const char* table = "content_audit";
     static auto columns() {
@@ -392,6 +402,7 @@ inline void Storage::sync_schema() {
     "CREATE TABLE IF NOT EXISTS \"consents\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, \"user_id\" INTEGER NOT NULL, \"consent_type\" TEXT NOT NULL, \"granted_at\" TEXT NOT NULL, \"ip\" TEXT NOT NULL, \"user_agent\" TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS \"custom_domains\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, \"user_id\" INTEGER NOT NULL, \"site_id\" INTEGER NOT NULL, \"domain\" TEXT UNIQUE NOT NULL, \"created_at\" TEXT NOT NULL, \"verification_status\" TEXT NOT NULL, \"verification_token\" TEXT NOT NULL, \"verification_method\" TEXT NOT NULL, \"verified_at\" TEXT NOT NULL, \"last_checked_at\" TEXT NOT NULL, \"grace_until\" INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS \"content_audit\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, \"site_id\" INTEGER NOT NULL, \"actor_id\" INTEGER NOT NULL, \"fields_json\" TEXT NOT NULL, \"version\" INTEGER NOT NULL, \"source\" TEXT NOT NULL, \"created_at\" TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS \"site_transfers\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, \"site_id\" INTEGER NOT NULL, \"from_user_id\" INTEGER NOT NULL, \"to_user_id\" INTEGER NOT NULL, \"token_hash\" TEXT NOT NULL, \"expires_at\" INTEGER NOT NULL, \"attempts\" INTEGER NOT NULL, \"status\" TEXT NOT NULL, \"created_at\" TEXT NOT NULL, \"completed_at\" TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS \"domain_audit\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, \"domain\" TEXT NOT NULL, \"action\" TEXT NOT NULL, \"actor_user_id\" INTEGER NOT NULL, \"reason\" TEXT NOT NULL, \"created_at\" TEXT NOT NULL)",
     };
     for (const char* ddl : kSchema) store::exec(h, ddl);

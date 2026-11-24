@@ -4654,6 +4654,137 @@ void handle_site_report(Storage& db, int sock, const User& user, const std::stri
     api::ok_json(sock, json{{"domain", domain}, {"enabled", !reports::owner_opted_out(queue.db, domain)}});
 }
 
+// ---- Site ownership transfer (openspec: add-site-transfer) ----
+// POST   /api/sites/{domain}/transfer          {"recipient_email": "..."} — e-mails a confirmation token to the owner.
+// POST   /api/sites/{domain}/transfer/confirm  {"token": "..."}           — owner types the token; the site moves.
+// DELETE /api/sites/{domain}/transfer                                      — cancels the pending transfer.
+constexpr long SITE_TRANSFER_TTL_SECONDS = 15 * 60;
+constexpr int SITE_TRANSFER_MAX_ATTEMPTS = 5;
+
+template <class Storage>
+void site_transfer_close_pending(Storage& db, int site_id, const std::string& status) {
+    db.template update_all(
+        orm::set(orm::c(&SiteTransfer::status) = status),
+        orm::where(orm::c(&SiteTransfer::site_id) == site_id && orm::c(&SiteTransfer::status) == std::string("pending")));
+}
+
+template <class Storage>
+void handle_site_transfer(Storage& db, int sock, const User& user, const std::string& domain,
+                          const std::string& action, const std::string& method, const json& payload) {
+    UserSite site{};
+    // Only the owner can transfer; anyone else gets the same answer as for a missing site.
+    if (!find_site(db, domain, site) || site.user_id != user.id) { api::error(sock, 404, "site not found"); return; }
+    if (!api::rate_limit_allow("site-transfer:" + std::to_string(user.id))) {
+        api::send_json(sock, "429 Too Many Requests", json{{"error", "too many transfer requests, slow down"}});
+        return;
+    }
+
+    if (action.empty() && method == "DELETE") {
+        site_transfer_close_pending(db, site.id, "cancelled");
+        api::ok_json(sock, json{{"message", "transfer cancelled"}});
+        return;
+    }
+
+    if (action.empty() && method == "POST") {
+        std::string email = lowercase(payload.is_object() ? payload.value("recipient_email", "") : "");
+        if (email.size() < 3 || email.size() > 254 || email.find('@') == std::string::npos) {
+            api::error(sock, 400, "a valid recipient e-mail is required");
+            return;
+        }
+        if (user.email.empty()) {
+            api::error(sock, 400, "add an e-mail to your account to transfer a site");
+            return;
+        }
+        auto recipients = db.template get_all<User>(orm::where(orm::c(&User::email) == email));
+        if (recipients.empty() || recipients.front().id == user.id) {
+            api::error(sock, 400, "no other account uses this e-mail");
+            return;
+        }
+        std::string token = api::random_token("stf_");
+        json response = {{"message", "a confirmation token was sent to your e-mail"},
+                         {"expires_in_seconds", SITE_TRANSFER_TTL_SECONDS}};
+        if (api::dev_mode()) {
+            response["token"] = token; // same dev-mode convenience as password recovery
+        } else {
+            std::string engine = api::engine_dir();
+            const char* override_path = std::getenv("NOTIFY_MAILER");
+            std::string mailer = override_path && *override_path ? std::string(override_path) : engine + "/mailer.py";
+            int rc = -1;
+            if (!engine.empty() || (override_path && *override_path)) {
+                std::string body = "Você pediu para transferir o site " + site.domain + " para outra conta.\n"
+                                   "Informe o código abaixo no formulário de transferência para confirmar (válido por " +
+                                   std::to_string(SITE_TRANSFER_TTL_SECONDS / 60) + " minutos):\n\n" + token +
+                                   "\n\nSe você não fez esse pedido, ignore este e-mail e altere sua senha.";
+                api::run_process({"python3", mailer, "--to", user.email, "--subject", "Confirmação de transferência de site",
+                                  "--body", body}, 10, rc);
+            }
+            if (rc != 0) {
+                // Nothing was stored yet, so a failed send leaves no pending transfer behind.
+                std::cerr << "site transfer email delivery failed (code " << rc << ")" << std::endl;
+                api::error(sock, 503, "could not send the confirmation e-mail, try again later");
+                return;
+            }
+        }
+        site_transfer_close_pending(db, site.id, "superseded");
+        db.insert(SiteTransfer{-1, site.id, user.id, recipients.front().id, hash_reset_token(token),
+                               api::now_epoch() + SITE_TRANSFER_TTL_SECONDS, 0, "pending", api::now_string(), ""});
+        api::ok_json(sock, response);
+        return;
+    }
+
+    if (action == "confirm" && method == "POST") {
+        std::string token = payload.is_object() ? payload.value("token", "") : "";
+        const char* rejected = "invalid or expired transfer token";
+        auto pending = db.template get_all<SiteTransfer>(
+            orm::where(orm::c(&SiteTransfer::site_id) == site.id && orm::c(&SiteTransfer::status) == std::string("pending")));
+        if (token.empty() || pending.empty()) { api::error(sock, 400, rejected); return; }
+        SiteTransfer t = pending.front();
+        if (t.expires_at < api::now_epoch()) {
+            site_transfer_close_pending(db, site.id, "superseded");
+            api::error(sock, 400, rejected);
+            return;
+        }
+        if (hash_reset_token(token) != t.token_hash) {
+            t.attempts += 1;
+            if (t.attempts >= SITE_TRANSFER_MAX_ATTEMPTS) t.status = "locked";
+            db.update(t);
+            api::error(sock, 400, rejected);
+            return;
+        }
+        // Spend the token atomically (same claim pattern as password reset): only one request keeps its claim.
+        const std::string claim = api::now_string() + " " + api::random_salt();
+        db.template update_all(
+            orm::set(orm::c(&SiteTransfer::status) = std::string("completed"), orm::c(&SiteTransfer::completed_at) = claim),
+            orm::where(orm::c(&SiteTransfer::id) == t.id && orm::c(&SiteTransfer::status) == std::string("pending")));
+        if (db.template get<SiteTransfer>(t.id).completed_at != claim) { api::error(sock, 400, rejected); return; }
+
+        site.user_id = t.to_user_id;
+        db.update(site);
+        // Custom domains follow the site to its new owner.
+        db.template update_all(orm::set(orm::c(&CustomDomain::user_id) = t.to_user_id),
+                               orm::where(orm::c(&CustomDomain::site_id) == site.id));
+        try {
+            User to = db.template get<User>(t.to_user_id);
+            jobs::Db queue;
+            if (queue) {
+                // The gallery opt-in was the previous owner's choice; the new owner starts opted out.
+                store::Stmt g;
+                g.prepare(queue.db, "DELETE FROM site_gallery WHERE site_domain = ?");
+                stripe::bind_text(g, 1, site.domain);
+                g.run(); g.finalize();
+            }
+            if (queue && !to.email.empty()) {
+                notify_by_email(queue.db, "site_transferred", to.email, site.domain,
+                                "Você recebeu um site",
+                                "O site " + site.domain + " foi transferido para a sua conta.");
+            }
+        } catch (...) {}
+        api::ok_json(sock, json{{"message", "site transferred"}, {"domain", site.domain}});
+        return;
+    }
+    api::error(sock, 404, "not found");
+}
+
 // POST /api/admin/reports/run — runs the monthly pass now (also how the first send is tested).
 template <class Storage>
 void handle_admin_reports_run(Storage& db, int sock, const User& user) {
@@ -4999,6 +5130,19 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     if (path == "/api/password/change" && method == "POST") {
         handle_password_change(db, sock, user, payload);
         return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && (method == "POST" || method == "DELETE")) {
+        const std::string rest = path.substr(11);
+        const std::string kT = "/transfer", kC = "/transfer/confirm";
+        auto ends = [&](const std::string& suf) { return rest.size() > suf.size() && rest.compare(rest.size() - suf.size(), suf.size(), suf) == 0; };
+        if (ends(kC) && method == "POST") {
+            handle_site_transfer(db, sock, user, rest.substr(0, rest.size() - kC.size()), "confirm", method, payload);
+            return true;
+        }
+        if (ends(kT)) {
+            handle_site_transfer(db, sock, user, rest.substr(0, rest.size() - kT.size()), "", method, payload);
+            return true;
+        }
     }
     if (path == "/api/sites" && method == "GET") {
         auto sites = db.template get_all<UserSite>(

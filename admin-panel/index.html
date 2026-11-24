@@ -10,6 +10,32 @@
 <body class="bg-gray-100 font-sans leading-normal tracking-normal">
 
 <div id="app" class="max-w-6xl mx-auto mt-10 px-4" v-cloak>
+    <div v-if="transfer.open" class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" role="dialog" aria-modal="true" aria-labelledby="transfer-title" data-testid="site-transfer-modal">
+        <div class="bg-white rounded shadow-lg w-full max-w-md p-6 space-y-4">
+            <h3 id="transfer-title" class="text-lg font-semibold">Transferir site {{ transfer.domain }}</h3>
+            <form v-if="transfer.step === 1" @submit.prevent="requestTransfer" class="space-y-3" novalidate>
+                <p class="text-sm text-gray-600">Informe o e-mail da conta que receberá o site. Enviaremos um token de confirmação para o <strong>seu</strong> e-mail.</p>
+                <label class="block text-sm" for="transfer-email">E-mail do usuário destinatário</label>
+                <input id="transfer-email" v-model="transfer.email" type="email" required class="border rounded w-full p-2" autocomplete="off" data-testid="site-transfer-email">
+                <p v-if="transfer.error" class="text-red-700 text-sm" role="alert">{{ transfer.error }}</p>
+                <div class="flex justify-end gap-3">
+                    <button type="button" @click="closeTransfer" class="text-gray-600 hover:underline">Fechar</button>
+                    <button type="submit" :disabled="transfer.busy" class="bg-blue-600 text-white rounded px-4 py-2 disabled:opacity-50">Enviar token</button>
+                </div>
+            </form>
+            <form v-else @submit.prevent="confirmTransfer" class="space-y-3" novalidate>
+                <p class="text-sm text-gray-600">Enviamos um token para o seu e-mail. Ele vale por 15 minutos. Digite-o abaixo para transferir o site para <strong>{{ transfer.email }}</strong>.</p>
+                <p v-if="transfer.devToken" class="text-xs text-amber-700">Modo de desenvolvimento — token: <code>{{ transfer.devToken }}</code></p>
+                <label class="block text-sm" for="transfer-token">Token de transferência</label>
+                <input id="transfer-token" v-model="transfer.token" type="text" required class="border rounded w-full p-2 font-mono" autocomplete="off" data-testid="site-transfer-token">
+                <p v-if="transfer.error" class="text-red-700 text-sm" role="alert">{{ transfer.error }}</p>
+                <div class="flex justify-between gap-3">
+                    <button type="button" @click="cancelTransfer" class="text-red-600 hover:underline">Cancelar transferência</button>
+                    <button type="submit" :disabled="transfer.busy" class="bg-blue-600 text-white rounded px-4 py-2 disabled:opacity-50">Confirmar transferência</button>
+                </div>
+            </form>
+        </div>
+    </div>
     <p v-if="flash" :class="flashType === 'error' ? 'bg-red-100 text-red-800' : 'bg-green-100 text-green-800'" class="rounded p-3 mb-4">{{ flash }}</p>
 
     <!-- ==================== LOGIN ==================== -->
@@ -185,6 +211,7 @@
                         <div class="flex gap-3">
                             <a :href="'#/editor/' + site.domain" class="text-blue-600 hover:underline text-sm">Editar conteúdo</a>
                             <a :href="'#/site/' + site.domain" class="text-blue-600 hover:underline text-sm">Abrir</a>
+                            <button @click="openTransfer(site)" class="text-blue-600 hover:underline text-sm" data-testid="site-transfer-open">Transferir site</button>
                             <button @click="deleteSite(site)" class="text-red-600 hover:underline text-sm">Excluir</button>
                         </div>
                     </li>
@@ -199,6 +226,7 @@
                         <p class="text-gray-500 text-sm" v-if="editor">{{ editor.domain }} · versão {{ editor.version }}</p>
                     </div>
                     <div class="flex gap-3 text-sm">
+                        <button v-if="editor" type="button" @click="openTransfer(editor)" class="text-blue-600 hover:underline" data-testid="site-transfer-open">Transferir site</button>
                         <a v-if="editor" :href="'#/site/' + editor.domain" class="text-gray-600 hover:underline">Voltar ao site</a>
                     </div>
                 </div>
@@ -450,6 +478,7 @@
                     <div class="flex gap-3 text-sm">
                         <a :href="'/site/' + currentSite.domain + '/index.html'" target="_blank" class="text-blue-600 hover:underline">Abrir em nova aba</a>
                         <a :href="'#/editor/' + currentSite.domain" class="text-blue-600 hover:underline">Editar conteúdo</a>
+                        <button @click="openTransfer(currentSite)" class="text-blue-600 hover:underline" data-testid="site-transfer-open">Transferir site</button>
                         <a href="#/sites" class="text-gray-600 hover:underline">Voltar aos sites</a>
                     </div>
                 </div>
@@ -1043,6 +1072,7 @@ const app = createApp({
         const domains = ref([])
         const dnsTargets = ref({})
         const loading = ref(false)
+        const transfer = reactive({ open: false, step: 1, domain: '', email: '', token: '', devToken: '', error: '', busy: false })
         const flash = ref('')
         const flashType = ref('info')
         const recoveryToken = ref('')
@@ -1530,6 +1560,46 @@ const app = createApp({
             const result = await api('/api/sites/' + encodeURIComponent(site.domain), { method: 'DELETE' })
             if (result.ok) { notify('Site excluído.'); loadSites() }
             else handleFailure(result)
+        }
+
+        // ---------------- site transfer (add-site-transfer) ----------------
+        const openTransfer = (site) => {
+            Object.assign(transfer, { open: true, step: 1, domain: site.domain, email: '', token: '', devToken: '', error: '', busy: false })
+        }
+        const closeTransfer = () => { transfer.open = false }
+        const requestTransfer = async () => {
+            transfer.error = ''
+            if (!transfer.email.trim()) { transfer.error = 'Informe o e-mail do destinatário.'; return }
+            transfer.busy = true
+            const result = await api('/api/sites/' + encodeURIComponent(transfer.domain) + '/transfer', {
+                method: 'POST', body: JSON.stringify({ recipient_email: transfer.email.trim() })
+            })
+            transfer.busy = false
+            if (result.ok) { transfer.step = 2; transfer.devToken = (result.data && result.data.token) || '' }
+            else if (result.status === 401) { transfer.open = false; handleFailure(result) }
+            else transfer.error = (result.data && result.data.error) || 'Não foi possível iniciar a transferência.'
+        }
+        const confirmTransfer = async () => {
+            transfer.error = ''
+            if (!transfer.token.trim()) { transfer.error = 'Informe o token recebido por e-mail.'; return }
+            transfer.busy = true
+            const result = await api('/api/sites/' + encodeURIComponent(transfer.domain) + '/transfer/confirm', {
+                method: 'POST', body: JSON.stringify({ token: transfer.token.trim() })
+            })
+            transfer.busy = false
+            if (result.ok) {
+                transfer.open = false
+                notify('Site transferido para ' + transfer.email + '.')
+                window.location.hash = '#/sites'
+                view.value = 'sites'
+                await loadSites()
+            } else if (result.status === 401) { transfer.open = false; handleFailure(result) }
+            else transfer.error = (result.data && result.data.error) || 'Não foi possível confirmar a transferência.'
+        }
+        const cancelTransfer = async () => {
+            await api('/api/sites/' + encodeURIComponent(transfer.domain) + '/transfer', { method: 'DELETE' })
+            transfer.open = false
+            notify('Transferência cancelada.')
         }
 
         // ---------------- content editor (add-site-content-editor) ----------------
@@ -2167,6 +2237,7 @@ const app = createApp({
             loginForm, registerForm, recoveryForm, resetForm, profileForm, passwordForm, siteForm, agentForm, domainForm,
             wwwCheckBusy, wwwCheckMessage, checkWww, domainVerificationBusy, domainVerificationMessage, domainStatusText, domainStatusClass, copyDomainValue, verifyDomain,
             login, register, requestRecovery, resetPassword, logout, saveProfile, changePassword,
+            transfer, openTransfer, closeTransfer, requestTransfer, confirmTransfer, cancelTransfer,
             loadSites, loadDomains, addDomain, removeDomain, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount,
             editor, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,

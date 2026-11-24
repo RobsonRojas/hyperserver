@@ -164,6 +164,16 @@ API: `GET /api/sites/<dominio>/content`, `PUT /api/sites/<dominio>/content` (com
 - `cd ai-landing-engine && python3 -m unittest tests.test_content_contract tests.test_content_api`: engine (contrato do descritor, validação, re-render seletivo).
 - `bash tests/browser/run.sh`: painel em Chrome headless (criação de site e editor). Precisa de Chrome (`CHROME_BIN`) e Node 22 ou superior. É o mesmo job de navegador da CI.
 
+## Transferência de site
+
+O dono pode transferir um site a outra conta pelo botão **Transferir site** (lista, visualização e edição do site):
+
+1. Informa o e-mail do usuário destinatário (`POST /api/sites/{domain}/transfer`).
+2. O sistema envia um token ao e-mail do **dono** (válido por 15 minutos, uso único, 5 tentativas).
+3. O dono digita o token no formulário (`POST /api/sites/{domain}/transfer/confirm`) e o site passa ao destinatário, que recebe um aviso por e-mail.
+
+`DELETE /api/sites/{domain}/transfer` cancela a transferência pendente. Requer SMTP configurado (`SMTP_*`); com `EDGE_DEV_MODE=1` o token também vem na resposta, como na recuperação de senha. Detalhes em `openspec/changes/add-site-transfer/`.
+
 ## Deploy automático
 
 Cada push ou merge na `main` que passa na CI é implantado no servidor de produção, por um runner instalado no próprio servidor. O script `ops/deploy-release.sh` compila, valida o candidato no `/healthz`, troca a release e faz rollback sozinho se a nova versão não responder. Detalhes, layout e rollback manual em [ops/DEPLOY.md](ops/DEPLOY.md).
