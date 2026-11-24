@@ -132,6 +132,37 @@ async function main() {
   await evaluate(`[...document.querySelectorAll('a[href^="#/site/"]')].find(e => e.innerText.includes(${JSON.stringify(siteName)}))?.click()`);
   const siteView = await waitFor(evaluate, "location.hash.startsWith('#/site/')", 8000);
   check("regressão: #/site/<dominio> abre a tela do site", siteView, `hash=${await evaluate("location.hash")} afterCreate=${afterCreate}`);
+
+  await sleep(1200);
+  const domainInputCount = await evaluate(`[...document.querySelectorAll('input')].filter(i => i.placeholder && i.placeholder.includes('exemplo.com')).length`);
+  const customDomain = `ui-${Math.random().toString(36).slice(2, 8)}.example.com`;
+  await evaluate(`(() => {
+    const input = [...document.querySelectorAll('input')].find(i => i.placeholder && i.placeholder.includes('exemplo.com'));
+    if (!input) return false;
+    input.value = ${JSON.stringify(customDomain)};
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(300);
+  await evaluate(`(() => {
+    const input = [...document.querySelectorAll('input')].find(i => i.placeholder && i.placeholder.includes('exemplo.com'));
+    input?.closest('form')?.querySelector('button[type=submit]').click();
+  })()`);
+  const domainAdded = await waitFor(evaluate, `!!document.querySelector('[data-domain="${customDomain}"]')`, 10000);
+  const domainSectionText = await evaluate(`[...document.querySelectorAll('h3')].find(h => h.textContent.includes('Domínio próprio'))?.parentElement?.innerText || ''`);
+  check("domínio próprio: registra o domínio e renderiza o cartão", domainAdded,
+        `inputCount=${domainInputCount} section=${domainSectionText.slice(0, 300)}`);
+  if (domainAdded) {
+    const txtVisible = await evaluate(`!!document.querySelector('[data-domain="${customDomain}"] [data-testid="domain-txt-record"]')`);
+    const accessVisible = await evaluate(`!!document.querySelector('[data-domain="${customDomain}"] [data-testid="domain-access-record"]')`);
+    check("domínio próprio: exibe registros TXT e de acesso", txtVisible && accessVisible, `TXT=${txtVisible} acesso=${accessVisible}`);
+
+    await evaluate(`document.querySelector('[data-testid="verify-domain-${customDomain}"]')?.click()`);
+    await sleep(3000);
+    const verifyFeedback = await evaluate(`document.querySelector('[data-domain="${customDomain}"] [role="status"]')?.innerText || ''`);
+    check("domínio próprio: botão verifica e mostra resultado", !!verifyFeedback && verifyFeedback.length > 0, verifyFeedback);
+  }
+
   await evaluate("location.hash = '#/sites'");
   await waitFor(evaluate, `!!document.querySelector('a[href^="#/site/"]')`, 8000);
   const inList = await waitFor(evaluate, hasText(siteName), 8000);
