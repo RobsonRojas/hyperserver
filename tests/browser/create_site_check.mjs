@@ -79,36 +79,43 @@ async function main() {
 
   // 1) The "Criar site" button must open the template form.
   await evaluate(clickLink("#/sites/create"));
-  const formOpened = await waitFor(evaluate, hasText("Selecione um template"), 8000);
+  const formOpened = await waitFor(evaluate, hasText("Selecione um template ou envie seus arquivos"), 8000);
   const stillList = await evaluate(hasText("Você ainda não criou nenhum site"));
   check("botão 'Criar site' abre o formulário", formOpened && !stillList,
         `hash=${await evaluate("location.hash")}`);
+
+  const uploadOptionVisible = await evaluate("!!document.querySelector('[data-testid=\"create-upload-option\"]') && !!document.querySelector('[data-testid=\"upload-site-section\"] input[accept=\".html\"]')");
+  await evaluate("document.querySelector('[data-testid=\"create-upload-option\"]')?.click()");
+  const uploadSectionVisible = await waitFor(evaluate, "(() => { const r = document.querySelector('[data-testid=\"upload-site-section\"]')?.getBoundingClientRect(); return !!r && r.top >= 0 && r.top < innerHeight; })()");
+  check("opção de upload aparece no formulário e leva aos campos de arquivo", uploadOptionVisible && uploadSectionVisible,
+        `option=${uploadOptionVisible} section=${uploadSectionVisible} top=${await evaluate("document.querySelector('[data-testid=\"upload-site-section\"]')?.getBoundingClientRect().top")} hash=${await evaluate("location.hash")}`);
+  await evaluate("window.scrollTo(0, 0)");
 
   // 2) Direct address #/sites/create, reached from another view.
   await evaluate("location.hash = '#/dashboard'");
   await sleep(1000);
   await evaluate("location.hash = '#/sites/create'");
   check("endereço #/sites/create abre o formulário",
-        await waitFor(evaluate, hasText("Selecione um template"), 8000));
+        await waitFor(evaluate, hasText("Selecione um template ou envie seus arquivos"), 8000));
 
   // 3) Legacy address #/create still works.
   await evaluate("location.hash = '#/dashboard'");
   await sleep(1000);
   await evaluate("location.hash = '#/create'");
   check("endereço #/create continua funcionando",
-        await waitFor(evaluate, hasText("Selecione um template"), 8000));
+        await waitFor(evaluate, hasText("Selecione um template ou envie seus arquivos"), 8000));
 
   // 4) Regression: #/sites still shows the list, not the form.
   await evaluate("location.hash = '#/sites'");
   check("regressão: #/sites mostra a lista",
-        await waitFor(evaluate, `${hasText("Meus sites")} && !${hasText("Selecione um template")} && !!document.querySelector('a[href="#/sites/create"]')`, 8000));
+        await waitFor(evaluate, `${hasText("Meus sites")} && !${hasText("Selecione um template ou envie seus arquivos")} && !!document.querySelector('a[href="#/sites/create"]')`, 8000));
 
   // 5) Create a site through the form and find it in the list (task 2.4).
   await evaluate("location.hash = '#/sites/create'");
-  await waitFor(evaluate, hasText("Selecione um template"), 8000);
+  await waitFor(evaluate, hasText("Selecione um template ou envie seus arquivos"), 8000);
   const siteName = "Teste UI " + Math.random().toString(36).slice(2, 6);
   await evaluate(`(() => {
-    const tpl = [...document.querySelectorAll('button[type=button]')].find(b => b.querySelector('h3'));
+    const tpl = document.querySelector('[data-testid="template-choice"]');
     tpl.click();
     const input = document.querySelector('form input[type=text]');
     input.value = ${JSON.stringify(siteName)};

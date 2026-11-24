@@ -302,15 +302,22 @@
 
             <!-- Create site -->
             <section v-else-if="view === 'create'">
-                <h2 class="text-2xl font-bold mb-4">Selecione um template</h2>
+                <h2 class="text-2xl font-bold mb-4">Selecione um template ou envie seus arquivos</h2>
                 <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
                     <button v-for="tpl in templates" :key="tpl.name" type="button" @click="selectedTemplate = tpl.name"
                             :class="selectedTemplate === tpl.name ? 'border-blue-600 ring-2 ring-blue-200' : 'border-gray-200'"
-                            class="text-left p-4 border rounded hover:shadow">
+                            class="text-left p-4 border rounded hover:shadow" data-testid="template-choice">
                         <h3 class="font-semibold">{{ templateTitle(tpl.name) }}</h3>
                         <p class="text-sm text-gray-600">{{ tpl.description }}</p>
                     </button>
+                    <button type="button" @click="scrollToUpload"
+                            class="text-left p-4 border-2 border-dashed border-blue-600 rounded hover:shadow"
+                            data-testid="create-upload-option">
+                        <h3 class="font-semibold">Enviar HTML, CSS e JavaScript</h3>
+                        <p class="text-sm text-gray-600">Crie um site com seus próprios arquivos estáticos.</p>
+                    </button>
                 </div>
+                <h3 class="text-lg font-semibold mb-3">Criar com um template</h3>
                 <form @submit.prevent="createSite" class="max-w-lg">
                     <div class="mb-3">
                         <label class="block text-gray-700 font-bold mb-1">Nome do site</label>
@@ -380,7 +387,7 @@
                 </div>
 
                 <!-- Upload custom HTML, CSS, JS (openspec: custom-html-site-upload) -->
-                <div class="max-w-lg mt-10 pt-6 border-t" data-testid="upload-site-section">
+                <div id="upload-site-section" class="max-w-lg mt-10 pt-6 border-t" data-testid="upload-site-section">
                     <h2 class="text-xl font-bold mb-2">Criar com HTML puro</h2>
                     <p class="text-gray-600 text-sm mb-4">
                         Envie seu arquivo HTML puro (com CSS e JavaScript opcionais) e vincule diretamente a um domínio próprio. Os arquivos são inspecionados para garantir a segurança da plataforma.
@@ -1025,6 +1032,7 @@ const app = createApp({
         const passwordForm = reactive({ current: '', next: '' })
         const siteForm = reactive({ name: '', crm: false })
         const uploadForm = reactive({ name: '', customDomain: '', html: null, css: null, js: null })
+        const scrollToUpload = () => document.getElementById('upload-site-section')?.scrollIntoView({ behavior: 'smooth' })
         const uploadBusy = ref(false)
         const uploadError = ref('')
         const uploadSuccessDomain = ref(null)
@@ -2038,7 +2046,7 @@ const app = createApp({
             billing, adminSubs, billingStatusText, money, choosePlan, openPortal, cancelSubscription, resumeSubscription,
             loadAdminSubscriptions, openAdminSubscription, adminSyncSubscription, adminCancelSubscription,
             importForm, importPreview, importBusy, importError, previewImport, remapImport, confirmImport, cancelImport,
-            uploadForm, uploadBusy, uploadError, uploadSuccessDomain, uploadDomainValid,
+            uploadForm, uploadBusy, uploadError, uploadSuccessDomain, uploadDomainValid, scrollToUpload,
             onHtmlFileChange, onCssFileChange, onJsFileChange, onUploadDrop, submitUploadSite,
         }
     }
