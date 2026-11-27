@@ -22,7 +22,13 @@ import time
 TEMPLATES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crm_templates.json")
 TOKEN_LABEL = b"crm-token-v1"
 
-FIELD_TYPES = ("text", "textarea", "email", "phone", "number", "date", "select", "multiselect", "checkbox")
+FIELD_TYPES = ("text", "textarea", "email", "phone", "number", "date", "select", "multiselect", "checkbox", "file")
+# File fields (openspec: add-two-screen-intake-template). The edge decides the real type from the bytes; this list only
+# says which kinds a field may accept and gives the browser a hint through the accept attribute.
+FILE_KINDS = {"pdf": ".pdf", "png": ".png", "jpeg": ".jpg,.jpeg", "docx": ".docx", "xlsx": ".xlsx", "txt": ".txt"}
+MAX_FILES_PER_FIELD = 5
+MAX_FILE_BYTES = 10 * 1024 * 1024
+DEFAULT_FILE_BYTES = 5 * 1024 * 1024
 MAX_FIELDS = 40
 MAX_LABEL = 120
 MAX_OPTIONS = 20
@@ -124,6 +130,23 @@ def normalize_field(raw: dict, index: int, errors: list[str]) -> dict:
     }
     if ftype in ("select", "multiselect"):
         out["options"] = options
+    if ftype == "file":
+        max_files = raw.get("max_files", 1)
+        if not isinstance(max_files, int) or isinstance(max_files, bool) or not (1 <= max_files <= MAX_FILES_PER_FIELD):
+            errors.append(f"{where}.max_files: between 1 and {MAX_FILES_PER_FIELD}")
+            max_files = 1
+        max_bytes = raw.get("max_bytes", DEFAULT_FILE_BYTES)
+        if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or not (1 <= max_bytes <= MAX_FILE_BYTES):
+            errors.append(f"{where}.max_bytes: between 1 and {MAX_FILE_BYTES}")
+            max_bytes = DEFAULT_FILE_BYTES
+        accept = raw.get("accept", list(FILE_KINDS))
+        if (not isinstance(accept, list) or not accept or any(a not in FILE_KINDS for a in accept)):
+            errors.append(f"{where}.accept: a non-empty list of {', '.join(FILE_KINDS)}")
+            accept = list(FILE_KINDS)
+        out["max_files"] = max_files
+        out["max_bytes"] = max_bytes
+        out["accept"] = list(dict.fromkeys(accept))
+        out["searchable"] = False
     if ftype in ("text", "textarea"):
         max_len = raw.get("max", limit)
         if not isinstance(max_len, int) or isinstance(max_len, bool) or not (1 <= max_len <= limit):
@@ -232,7 +255,12 @@ def _control(field: dict, form_id: str) -> str:
     ftype = field["type"]
     if ftype == "checkbox":
         return (f'<p><label><input type="checkbox" id="{ident}" name="{key}" value="on"{required}> {label}{star}</label></p>')
-    if ftype == "textarea":
+    if ftype == "file":
+        accept = ",".join(FILE_KINDS[k] for k in field["accept"])
+        multiple = " multiple" if field.get("max_files", 1) > 1 else ""
+        control = (f'<input id="{ident}" name="{key}" type="file" accept="{accept}"{multiple}{required} '
+                   f'data-max-files="{field.get("max_files", 1)}" data-max-bytes="{field.get("max_bytes", DEFAULT_FILE_BYTES)}">')
+    elif ftype == "textarea":
         control = f'<textarea id="{ident}" name="{key}" rows="4" maxlength="{field.get("max", 5000)}"{required}></textarea>'
     elif ftype == "select":
         opts = '<option value=""></option>' + "".join(
@@ -256,9 +284,10 @@ def render_form(domain: str, form: dict, key: bytes, now: int | None = None) -> 
     rows = "\n".join(_control(f, form["id"]) for f in form["fields"])
     consent = html.escape(form["consent_text"])
     d = html.escape(domain, quote=True)
+    enctype = ' enctype="multipart/form-data"' if any(f["type"] == "file" for f in form["fields"]) else ""
     return f"""<section class="crm-form" aria-labelledby="crm-title-{form['id']}" data-crm-form="{form['id']}">
 <h2 id="crm-title-{form['id']}">{html.escape(form['title'])}</h2>
-<form method="post" action="/crm/{d}/{form['id']}">
+<form method="post" action="/crm/{d}/{form['id']}"{enctype}>
 {rows}
 <div hidden aria-hidden="true"><label>Não preencha este campo <input name="website" tabindex="-1" autocomplete="off"></label></div>
 <input type="hidden" name="t" value="{token}">

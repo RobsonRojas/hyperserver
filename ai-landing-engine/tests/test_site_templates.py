@@ -232,6 +232,122 @@ class TestEndToEnd(SiteTemplateTestBase):
         self.assertIn("Apartamento 2 quartos", detail)
 
 
+
+class TestIntakeTemplate(SiteTemplateTestBase):
+    """Template ``triagem``: a home with two buttons and one CRM form per button (add-two-screen-intake-template, 4.4)."""
+
+    FORM_A = "0123456789abcdef"
+    FORM_B = "fedcba9876543210"
+
+    def setUp(self):
+        super().setUp()
+        saved = os.environ.get("DEPLOY_SECRET")
+        os.environ["DEPLOY_SECRET"] = "intake-test"
+        self.addCleanup(lambda: os.environ.__setitem__("DEPLOY_SECRET", saved) if saved is not None else os.environ.pop("DEPLOY_SECRET", None))
+
+    def data_with_crm(self, enabled=True, published=(True, True), with_file=True):
+        import copy
+        import crm_forms
+        data = copy.deepcopy(site_render.load_default_data("triagem"))
+        forms = []
+        for form_id, screen, is_published in zip((self.FORM_A, self.FORM_B), data["site"]["screens"], published):
+            form = crm_forms.from_template(screen["form_template"])
+            form.update({"id": form_id, "version": 1, "published": is_published, "page": screen["page"]})
+            if with_file and screen["id"] == "a":
+                form["fields"].append({"key": "anexo", "label": "Arquivo", "type": "file", "required": False})
+            forms.append(form)
+        data["site"]["crm"] = crm_forms.normalize_state({"enabled": enabled, "forms": forms})
+        return data
+
+    def render(self, **kw):
+        return site_render.render_site("triagem", "triagem.example.com", self.data_with_crm(**kw))
+
+    @staticmethod
+    def visible(page_html):
+        """What the visitor sees: the <main> block. The embedded site data (a script) lists every form on every page."""
+        start = page_html.index("<main")
+        return page_html[start:page_html.index("</main>") + 7]
+
+    def test_catalog_lists_the_template(self):
+        names = {tpl["name"] for tpl in site_render.list_templates()}
+        self.assertIn("triagem", names)
+        self.assertEqual(site_render.get_template_meta("triagem")["title"], "Triagem com dois formulários")
+
+    def test_three_pages_and_assets_are_produced(self):
+        pages = self.render()
+        for rel in ("index.html", "formulario-a.html", "formulario-b.html", "style.css", "app.js"):
+            self.assertIn(rel, pages)
+
+    def test_home_has_two_buttons_and_no_form(self):
+        home = self.visible(self.render()["index.html"])
+        self.assertEqual(home.count('class="intake-button"'), 2)
+        self.assertIn('href="formulario-a.html"', home)
+        self.assertIn('href="formulario-b.html"', home)
+        self.assertNotIn("<form", home)
+        self.assertNotIn("crm-form", home)
+
+    def test_each_screen_holds_only_its_own_form(self):
+        pages = self.render()
+        a, b = self.visible(pages["formulario-a.html"]), self.visible(pages["formulario-b.html"])
+        self.assertIn(f'data-crm-form="{self.FORM_A}"', a)
+        self.assertNotIn(self.FORM_B, a)
+        self.assertIn(f'data-crm-form="{self.FORM_B}"', b)
+        self.assertNotIn(self.FORM_A, b)
+        self.assertEqual(a.count("<form"), 1)
+        self.assertEqual(b.count("<form"), 1)
+
+    def test_forms_post_to_their_own_crm_route(self):
+        pages = self.render()
+        self.assertIn(f'action="/crm/triagem.example.com/{self.FORM_A}"', pages["formulario-a.html"])
+        self.assertIn(f'action="/crm/triagem.example.com/{self.FORM_B}"', pages["formulario-b.html"])
+
+    def test_form_with_a_file_field_is_multipart_and_the_other_is_not(self):
+        pages = self.render()
+        self.assertIn('enctype="multipart/form-data"', pages["formulario-a.html"])
+        self.assertIn('type="file"', pages["formulario-a.html"])
+        self.assertNotIn("multipart", pages["formulario-b.html"])
+
+    def test_navigation_works_without_javascript(self):
+        pages = self.render()
+        self.assertIn('<a class="intake-button" href="formulario-a.html"', pages["index.html"])
+        self.assertIn('href="index.html"', pages["formulario-a.html"])   # back link is a plain link too
+
+    def test_crm_off_marks_the_buttons_unavailable_and_renders_no_form(self):
+        pages = self.render(enabled=False)
+        home = self.visible(pages["index.html"])
+        self.assertEqual(home.count("intake-button--off"), 2)
+        self.assertNotIn('href="formulario-a.html"', home)
+        for rel in ("formulario-a.html", "formulario-b.html"):
+            self.assertNotIn("<form", pages[rel])
+
+    def test_unpublished_form_makes_only_its_button_unavailable(self):
+        pages = self.render(published=(True, False))
+        home = self.visible(pages["index.html"])
+        self.assertIn('href="formulario-a.html"', home)
+        self.assertNotIn('href="formulario-b.html"', home)
+        self.assertEqual(home.count("intake-button--off"), 1)
+        self.assertNotIn("<form", pages["formulario-b.html"])
+
+    def test_without_the_signing_secret_nothing_leads_to_an_empty_screen_form(self):
+        os.environ.pop("DEPLOY_SECRET", None)
+        pages = self.render()
+        for rel in ("formulario-a.html", "formulario-b.html"):
+            self.assertNotIn("<form", pages[rel])
+
+    def test_texts_are_escaped(self):
+        data = self.data_with_crm()
+        data["site"]["screens"][0]["button"] = '<img src=x onerror=alert(1)>'
+        home = self.visible(site_render.render_site("triagem", "triagem.example.com", data)["index.html"])
+        self.assertNotIn("<img src=x", home)
+        self.assertIn("&lt;img src=x", home)
+
+    def test_instantiate_writes_the_pages_and_the_agent_keeps_them_valid(self):
+        site_dir = self.instantiate(template="triagem", domain="triagem.example.com")
+        for rel in ("index.html", "formulario-a.html", "formulario-b.html"):
+            self.assertTrue(os.path.isfile(os.path.join(site_dir, rel)), rel)
+        site_agent.change_header_color(site_dir, "#112233")
+        self.assertIn("#112233", self.read(os.path.join(site_dir, "formulario-b.html")))
+
 if __name__ == "__main__":
     unittest.main()
 

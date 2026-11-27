@@ -1,0 +1,6 @@
+{
+  "name": "triagem",
+  "title": "Triagem com dois formulários",
+  "description": "Tela inicial com dois botões; cada botão abre uma tela com um formulário diferente ligado ao CRM.",
+  "has_catalog": false
+}

@@ -1,0 +1,35 @@
+{
+  "site": {
+    "title": "Atendimento",
+    "header": {
+      "content": "Atendimento",
+      "color": "#0f766e"
+    },
+    "menu": [
+      { "label": "Início", "href": "/index.html" }
+    ],
+    "texts": {
+      "hero_title": "Como podemos ajudar?",
+      "hero_subtitle": "Escolha uma opção para continuar.",
+      "back_label": "Voltar"
+    },
+    "screens": [
+      {
+        "id": "a",
+        "page": "formulario-a.html",
+        "button": "Quero um orçamento",
+        "title": "Peça um orçamento",
+        "intro": "Conte o que você precisa e anexe arquivos, se quiser.",
+        "form_template": "quote"
+      },
+      {
+        "id": "b",
+        "page": "formulario-b.html",
+        "button": "Falar com a equipe",
+        "title": "Fale conosco",
+        "intro": "Deixe sua mensagem e retornamos em breve.",
+        "form_template": "contact"
+      }
+    ]
+  }
+}

@@ -38,6 +38,7 @@
 #include "crm.h"
 #include "models.h"
 #include "core/host_routing.h"
+#include "core/multipart.h"
 
 namespace routes {
 

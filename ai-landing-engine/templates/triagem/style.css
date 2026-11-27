@@ -1,0 +1,46 @@
+:root {
+  --header-color: #0f766e;
+  --text-color: #1f2937;
+  --muted-color: #6b7280;
+  --surface: #f0fdfa;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--text-color);
+  background: #ffffff;
+}
+
+.site-header { color: #ffffff; padding: 1.5rem 1rem; }
+.site-header-inner { max-width: 960px; margin: 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; }
+.site-title { margin: 0; font-size: 1.5rem; }
+.site-menu ul { list-style: none; margin: 0; padding: 0; display: flex; gap: 1rem; flex-wrap: wrap; }
+.site-menu a { color: #ffffff; text-decoration: none; }
+
+.site-main { max-width: 720px; margin: 0 auto; padding: 2rem 1rem; }
+.hero { text-align: center; padding: 1rem 0 2rem; }
+.hero h2 { margin: 0 0 .5rem; font-size: 1.9rem; }
+.lead { color: var(--muted-color); margin: 0; }
+
+.intake-choices { display: grid; grid-template-columns: 1fr; gap: 1rem; }
+@media (min-width: 640px) { .intake-choices { grid-template-columns: 1fr 1fr; } }
+
+.intake-button {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .25rem;
+  min-height: 7rem; padding: 1rem; border-radius: .75rem; text-align: center; text-decoration: none;
+  font-size: 1.2rem; font-weight: 600; color: #ffffff; background: var(--header-color);
+}
+.intake-button:hover, .intake-button:focus-visible { filter: brightness(1.1); outline: 3px solid #99f6e4; outline-offset: 2px; }
+.intake-button--off { background: #e5e7eb; color: var(--muted-color); cursor: not-allowed; }
+.intake-button--off small { font-weight: 400; font-size: .85rem; }
+
+.intake-back a { color: var(--header-color); text-decoration: none; }
+.intake-screen h2 { margin-bottom: .25rem; }
+
+.crm-form { margin-top: 1.5rem; padding: 1.25rem; background: var(--surface); border-radius: .75rem; }
+.crm-form input[type="text"], .crm-form input[type="email"], .crm-form input[type="tel"], .crm-form input[type="number"],
+.crm-form input[type="date"], .crm-form select, .crm-form textarea { width: 100%; padding: .6rem; font: inherit; border: 1px solid #cbd5e1; border-radius: .4rem; }
+.crm-form button[type="submit"] { padding: .7rem 1.4rem; font: inherit; font-weight: 600; color: #fff; background: var(--header-color); border: 0; border-radius: .4rem; cursor: pointer; }

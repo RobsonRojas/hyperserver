@@ -1,0 +1,176 @@
+"""The CRM screen of the admin panel in a real browser (openspec: add-two-screen-intake-template, group 5).
+
+Starts its own edge and drives the panel in headless Chrome through tests/panel_driver.js (Node's built-in WebSocket, no
+packages). Skipped when Chrome or Node is missing. Run from the repository root after building edge-host:
+    python3 -m unittest tests.test_crm_panel
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+from tests.test_crm import ADMIN, BINARY, OUTPUT, CrmBase, call, crm_token, start_edge, stop_edge
+import tests.test_crm_attachments as attachments
+
+PDF, PORT = attachments.PDF, attachments.PORT
+
+CHROME = os.environ.get("CHROME_BINARY") or shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+NODE = shutil.which("node")
+DRIVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel_driver.js")
+
+
+class PanelTests(CrmBase):
+    port = PORT
+    workdir = ""
+    proc = None
+    # Reuse the attachment tests' helpers without inheriting (and re-running) their tests.
+    intake = attachments.AttachmentTests.intake
+    send = attachments.AttachmentTests.send
+    rows = attachments.AttachmentTests.rows
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(BINARY):
+            raise unittest.SkipTest(f"edge_host binary not found at {BINARY}; build it first")
+        if not CHROME or not NODE:
+            raise unittest.SkipTest("Chrome and Node are needed to drive the panel")
+        cls.workdir = tempfile.mkdtemp(prefix="crm-panel-")
+        cls.proc = start_edge(PORT, cls.workdir, {})
+        cls.addClassCleanup(stop_edge, cls.proc)
+
+    @classmethod
+    def tearDownClass(cls):
+        stop_edge(cls.proc)
+        for domain in cls.domains:
+            shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
+        shutil.rmtree(cls.workdir, ignore_errors=True)
+
+    def drive(self, scenario):
+        result = subprocess.run([NODE, DRIVER, CHROME, f"http://127.0.0.1:{PORT}", json.dumps(scenario)],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        out = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["errors"], [], "the panel raised errors in the browser")
+        return out
+
+    def login(self, token):
+        return token
+
+    def test_triagem_setup_creates_and_publishes_both_forms(self):
+        token, domain = self.owner_site(template="triagem")
+        self.enable(token, domain)
+        out = self.drive({"token": token, "setup": {"domain": domain}})["steps"]
+        self.assertIn("formulario-a.html", out["setup_text"])
+        self.assertIn("formulario-b.html", out["setup_text"])
+        self.assertEqual(out["forms_after"], 2)
+        self.assertTrue(out["setup_gone"])
+        _, state = call("GET", f"/api/sites/{domain}/crm", token=token, port=PORT)
+        pages = sorted((f["page"], f["template"], f["published"]) for f in state["forms"])
+        self.assertEqual(pages, [("formulario-a.html", "quote", True), ("formulario-b.html", "contact", True)])
+        home = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertNotIn("intake-button--off", home)    # both buttons now lead to a form
+
+    def test_setup_box_is_only_for_the_triagem_template(self):
+        token, domain = self.owner_site(template="salon")
+        self.enable(token, domain)
+        try:
+            self.drive({"token": token, "setup": {"domain": domain}})
+        except AssertionError as exc:
+            self.assertIn("timeout", str(exc))
+            return
+        self.fail("the triagem box appeared on a site of another template")
+
+    def test_file_field_options_appear_when_the_type_is_file(self):
+        token, domain = self.owner_site()
+        self.enable(token, domain)
+        self.create_form(token, domain)
+        out = self.drive({"token": token, "fileField": {"domain": domain}})["steps"]
+        self.assertFalse(out["options_before"])
+        self.assertTrue(out["options_after"])
+        self.assertEqual(out["option_inputs"], 2)
+
+    def test_owner_sees_the_attachment_and_downloads_it(self):
+        token, domain, form, t = self.intake()
+        self.assertEqual(self.send(domain, form["id"], t, [("cv", "Currículo da Ana.pdf", PDF)])[0], 202)
+        out = self.drive({"token": token, "attachment": {"domain": domain}})["steps"]
+        self.assertIn("Currículo da Ana.pdf", out["attachment_text"])
+        self.assertIn("PDF", out["attachment_text"])
+        self.assertEqual(out["saved"]["name"], "Currículo da Ana.pdf")
+        self.assertEqual(out["saved"]["size"], len(PDF))
+        self.assertFalse(out["token_in_url"])
+        self.assertTrue(self.rows("SELECT id FROM crm_audit WHERE site = ? AND action = 'crm_download'", (domain,)))
+
+    def test_records_can_be_filtered_by_form(self):
+        token, domain, form_a, t_a = self.intake()
+        form_b = self.create_form(token, domain, fields=[{"key": "name", "label": "Nome", "type": "text", "required": True}])
+        t_b = crm_token(call("GET", f"/site/{domain}/index.html", port=PORT)[1], form_b["id"])
+        time.sleep(2.6)
+        self.assertEqual(self.send(domain, form_a["id"], t_a, [("cv", "a.pdf", PDF)], fields={"name": "Da A"})[0], 202)
+        self.assertEqual(self.send(domain, form_b["id"], t_b, [], fields={"name": "Da B"})[0], 202)
+        out = self.drive({"token": token, "filter": {"domain": domain, "form": form_b["id"], "total": 2, "expected": 1}})["steps"]
+        self.assertEqual(out["rows_all"], 2)
+        self.assertEqual(out["form_options"], 3)          # "all" plus the two forms
+        self.assertEqual(out["rows_filtered"], 1)
+        listed = call("GET", f"/api/sites/{domain}/crm/records?form={form_b['id']}", token=token, port=PORT)[1]["records"]
+        self.assertEqual([r["form_id"] for r in listed], [form_b["id"]])
+
+    def test_a_site_with_the_crm_off_says_so_and_keeps_the_records_available(self):
+        token, domain, form, t = self.intake()
+        self.assertEqual(self.send(domain, form["id"], t, [("cv", "a.pdf", PDF)])[0], 202)
+        on = self.drive({"token": token, "on": {"domain": domain}})["steps"]
+        self.assertFalse(on["notice_when_on"])
+        self.enable(token, domain, enabled=False)
+        off = self.drive({"token": token, "off": {"domain": domain}})["steps"]
+        self.assertIn("desligado", off["off_notice"])
+        self.assertEqual(off["rows_when_off"], 1)          # records already received stay available to the owner
+
+    def test_whole_flow_from_the_site_to_the_owner_download(self):
+        """The use case of the template: the owner sets up, a lead picks a button, fills the form with a file, the owner reads it."""
+        token, domain = self.owner_site(template="triagem")
+        self.enable(token, domain)
+        self.drive({"token": token, "setup": {"domain": domain}})            # the owner creates both forms in the panel
+        _, state = call("GET", f"/api/sites/{domain}/crm", token=token, port=PORT)
+        by_page = {f["page"]: f for f in state["forms"]}
+        # The lead opens the home and sees two working buttons, then follows the second one.
+        home = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertEqual(home.count('class="intake-button"'), 2)
+        self.assertNotIn("intake-button--off", home)
+        # Screen A carries the quote form; give it a file field as the owner would in the editor.
+        form_a = by_page["formulario-a.html"]
+        fields = form_a["fields"] + [{"key": "anexo", "label": "Arquivo", "type": "file", "required": True, "max_files": 1,
+                                      "max_bytes": 100000, "accept": ["pdf"]}]
+        status, data = call("PUT", f"/api/sites/{domain}/crm/forms/{form_a['id']}", {"fields": fields, "published": True}, token, port=PORT)
+        self.assertEqual(status, 200, data)
+        page_a = call("GET", f"/site/{domain}/formulario-a.html", port=PORT)[1]
+        self.assertIn('enctype="multipart/form-data"', page_a)
+        page_token = crm_token(page_a, form_a["id"])
+        time.sleep(2.6)
+        quote = {"name": "Ana Souza", "email": "ana@example.com", "phone": "(11) 99999-0000", "service": "Serviço A",
+                 "details": "Preciso de um orçamento para o projeto."}
+        status, _, body = self.send(domain, form_a["id"], page_token, [("anexo", "briefing do projeto.pdf", PDF)], fields=quote)
+        self.assertEqual(status, 202, body)
+        # The owner finds the record under the right form and downloads the exact file in the panel.
+        out = self.drive({"token": token, "attachment": {"domain": domain}})["steps"]
+        self.assertIn("briefing do projeto.pdf", out["attachment_text"])
+        self.assertEqual(out["saved"]["size"], len(PDF))
+        self.assertFalse(out["token_in_url"])
+        records = call("GET", f"/api/sites/{domain}/crm/records", token=token, port=PORT)[1]["records"]
+        self.assertEqual([r["form_id"] for r in records], [form_a["id"]])
+        # Nothing readable at rest.
+        for suffix in ("", "-wal"):
+            path = os.path.join(self.workdir, "hosting_admin.sqlite") + suffix
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    raw = fh.read()
+                self.assertNotIn(b"briefing do projeto", raw)
+                self.assertNotIn(b"ana@example.com", raw)
+
+
+if __name__ == "__main__":
+    unittest.main()

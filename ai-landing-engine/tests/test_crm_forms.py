@@ -164,5 +164,42 @@ class RenderTests(Environment):
         self.assertEqual(out["sobre.html"], "<main></main>")
 
 
+
+class FileField(Environment):
+    def _form(self, **field):
+        base = {"key": "cv", "label": "Currículo", "type": "file", "required": True}
+        base.update(field)
+        f = form()
+        f["fields"] = f["fields"] + [base]
+        return f
+
+    def _state(self, f):
+        return crm_forms.normalize_state({"enabled": True, "forms": [f]})
+
+    def test_defaults_are_filled(self):
+        field = self._state(self._form())["forms"][0]["fields"][-1]
+        self.assertEqual(field["max_files"], 1)
+        self.assertEqual(field["max_bytes"], crm_forms.DEFAULT_FILE_BYTES)
+        self.assertEqual(field["accept"], list(crm_forms.FILE_KINDS))
+        self.assertFalse(field["searchable"])
+
+    def test_invalid_options_are_rejected(self):
+        for bad in ({"max_files": 0}, {"max_files": 6}, {"max_bytes": 0}, {"max_bytes": crm_forms.MAX_FILE_BYTES + 1},
+                    {"accept": ["exe"]}, {"accept": []}, {"max_files": True}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self._state(self._form(**bad))
+
+    def test_form_with_file_is_multipart(self):
+        state = self._state(self._form(max_files=2, accept=["pdf", "png"]))
+        out = crm_forms.inject("a.example.com", DATA(state["forms"][0]), PAGES, now=1000)["index.html"]
+        self.assertIn('enctype="multipart/form-data"', out)
+        self.assertIn('type="file"', out)
+        self.assertIn('accept=".pdf,.png"', out)
+        self.assertIn(" multiple", out)
+
+    def test_form_without_file_is_not_multipart(self):
+        out = crm_forms.inject("a.example.com", DATA(form()), PAGES, now=1000)["index.html"]
+        self.assertNotIn("multipart", out)
+
 if __name__ == "__main__":
     unittest.main()

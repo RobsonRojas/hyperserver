@@ -34,6 +34,8 @@ using json = nlohmann::json;
 constexpr size_t kMaxBody = 32 * 1024;
 constexpr size_t kMaxPairs = 80;
 constexpr int kBatch = 500;
+constexpr int kAttachmentBatch = 10;       // attachments are large: re-encrypt a few at a time
+constexpr size_t kMaxFilesPerSubmission = 10;
 constexpr int kBulkMax = 100;
 constexpr int kPageDefault = 25;
 constexpr int kPageMax = 100;
@@ -42,6 +44,18 @@ constexpr int kExportMax = 10000;
 constexpr int kSiteBusyMs = 2000;
 constexpr long long kRecentSeconds = 600;
 constexpr long long kVersionGraceSeconds = 7 * 24 * 3600;
+
+// Most attachment bytes one site may keep (sum of the stored sizes). A submission that would pass it is refused.
+inline long long site_storage_limit() {
+    return static_cast<long long>(api::env_size("CRM_SITE_STORAGE_BYTES", 256u * 1024u * 1024u));
+}
+
+// Largest accepted multipart submission. The HTTP layer already refuses a declared body above EDGE_MAX_BODY_BYTES, so the
+// effective limit is the smaller of the two.
+inline size_t max_upload_bytes() {
+    size_t limit = api::env_size("CRM_MAX_UPLOAD_BYTES", 8u * 1024u * 1024u);
+    return std::min(limit, api::max_body_bytes());
+}
 
 // ---------------------------------------------------------------- encoding
 
@@ -551,6 +565,33 @@ inline bool insert_record(store::Handle db, const SiteKeys& k, const std::string
     return true;
 }
 
+// Stores one file of a record: name and content sealed with the site key. Joins the caller's transaction, so the record,
+// its files and the audit entry commit together.
+inline bool insert_attachment(store::Handle db, const SiteKeys& k, const std::string& domain, const std::string& form_id,
+                              const std::string& rec_id, const std::string& field_key, const std::string& kind,
+                              const std::string& filename, const std::string& content, int& rc) {
+    std::string att_id = random_id();
+    if (att_id.empty()) { rc = static_cast<int>(store::Result::Error); return false; }
+    std::string name_blob, data_blob;
+    if (!seal_part(k, domain, form_id, rec_id, "fname:" + att_id, filename, name_blob) ||
+        !seal_part(k, domain, form_id, rec_id, "file:" + att_id, content, data_blob)) { rc = static_cast<int>(store::Result::Error); return false; }
+    Stmt ins(db, "INSERT INTO crm_attachments (site_domain, id, record_id, form_id, field_key, kind, size, created_epoch, name, data)"
+                 " VALUES (?,?,?,?,?,?,?,?,?,?)");
+    if (!ins) { rc = static_cast<int>(store::Result::Error); return false; }
+    ins.text(1, domain); ins.text(2, att_id); ins.text(3, rec_id); ins.text(4, form_id); ins.text(5, field_key); ins.text(6, kind);
+    ins.i64(7, static_cast<long long>(content.size())); ins.i64(8, api::now_epoch()); ins.blob(9, name_blob); ins.blob(10, data_blob);
+    store::Result r = ins.step();
+    rc = static_cast<int>(r);
+    return r == store::Result::Done;
+}
+
+inline long long attachment_bytes(store::Handle db, const std::string& domain) {
+    Stmt s(db, "SELECT COALESCE(SUM(size), 0) FROM crm_attachments WHERE site_domain = ?");
+    if (!s) return 0;
+    s.text(1, domain);
+    return s.row() ? s.col_i64(0) : 0;
+}
+
 inline int delete_ids(store::Handle db, const std::string& domain, const std::vector<std::string>& ids) {
     Tx tx(db);
     if (!tx.ok) return -1;
@@ -558,7 +599,10 @@ inline int delete_ids(store::Handle db, const std::string& domain, const std::ve
     for (const std::string& id : ids) {
         Stmt a(db, "DELETE FROM crm_rec_index WHERE site_domain = ? AND record_id = ?");
         Stmt b(db, "DELETE FROM crm_records WHERE site_domain = ? AND id = ?");
-        if (!a || !b) return -1;
+        Stmt f(db, "DELETE FROM crm_attachments WHERE site_domain = ? AND record_id = ?");
+        if (!a || !b || !f) return -1;
+        f.text(1, domain); f.text(2, id);
+        if (!f.run()) return -1;
         a.text(1, domain); a.text(2, id); a.step();
         b.text(1, domain); b.text(2, id);
         if (!b.run()) return -1;
@@ -632,6 +676,37 @@ inline long long rotate_site_key(store::Handle main_db, const std::string& domai
         }
         if (!tx.commit()) { error = "could not commit a batch"; return -1; }
     }
+    // Attachments are sealed with the same key and must follow it, or they would become unreadable after the promotion.
+    for (;;) {
+        struct Att { std::string id, record_id, form_id; };
+        std::vector<Att> atts;
+        {
+            char want[8];
+            std::snprintf(want, sizeof(want), "%02X", k.next_gen);
+            Stmt s(main_db, "SELECT id, record_id, form_id FROM crm_attachments WHERE site_domain = ? AND " + store::sql::blob_byte_hex("data", 2) + " <> ? ORDER BY id LIMIT ?");
+            if (!s) { error = "database error"; return -1; }
+            s.text(1, domain); s.text(2, want); s.i64(3, kAttachmentBatch);
+            while (s.row()) atts.push_back({s.col_text(0), s.col_text(1), s.col_text(2)});
+        }
+        if (atts.empty()) break;
+        Tx tx(main_db);
+        if (!tx.ok) { error = "the database is busy"; return -1; }
+        for (const Att& a : atts) {
+            Stmt s(main_db, "SELECT name, data FROM crm_attachments WHERE site_domain = ? AND id = ?");
+            s.text(1, domain); s.text(2, a.id);
+            if (!s.row()) continue;
+            std::string name_plain, data_plain, name_blob = s.col_blob(0), data_blob = s.col_blob(1);
+            if (!open_part(k, domain, a.form_id, a.record_id, "fname:" + a.id, name_blob, name_plain) ||
+                !open_part(k, domain, a.form_id, a.record_id, "file:" + a.id, data_blob, data_plain)) { error = "an attachment could not be decrypted: " + a.id; return -1; }
+            std::string name_new, data_new;
+            if (!seal_part(k, domain, a.form_id, a.record_id, "fname:" + a.id, name_plain, name_new) ||
+                !seal_part(k, domain, a.form_id, a.record_id, "file:" + a.id, data_plain, data_new)) { error = "encryption failed"; return -1; }
+            Stmt u(main_db, "UPDATE crm_attachments SET name = ?, data = ? WHERE site_domain = ? AND id = ?");
+            u.blob(1, name_new); u.blob(2, data_new); u.text(3, domain); u.text(4, a.id);
+            if (!u.run()) { error = "could not store a re-encrypted attachment"; return -1; }
+        }
+        if (!tx.commit()) { error = "could not commit a batch"; return -1; }
+    }
     // Promote: the old current key stays as `prev` for values written by a worker that had loaded the old key.
     std::string old_wrapped, next_wrapped;
     {
@@ -689,7 +764,7 @@ inline int rewrap_all(store::Handle main_db, int& unreadable) {
 inline bool erase_site(store::Handle main_db, const std::string& domain) {
     Tx tx(main_db);
     if (!tx.ok) return false;
-    for (const char* sql : {"DELETE FROM crm_rec_index WHERE site_domain = ?", "DELETE FROM crm_records WHERE site_domain = ?",
+    for (const char* sql : {"DELETE FROM crm_attachments WHERE site_domain = ?", "DELETE FROM crm_rec_index WHERE site_domain = ?", "DELETE FROM crm_records WHERE site_domain = ?",
                             "DELETE FROM crm_sites WHERE site_domain = ?", "DELETE FROM crm_forms WHERE site_domain = ?"}) {
         Stmt d(main_db, sql);
         if (!d) return false;

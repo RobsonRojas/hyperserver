@@ -59,7 +59,8 @@ if(EDGE_BUILD_TESTS)
     tests/test_core_metrics.cpp
     tests/test_metrics_cardinality.cpp
     tests/test_import_fetch.cpp
-    tests/test_host_routing.cpp)
+    tests/test_host_routing.cpp
+    tests/test_multipart.cpp)
   foreach(test_src ${EDGE_TEST_SOURCES})
     get_filename_component(test_name ${test_src} NAME_WE)
     add_executable(${test_name} ${test_src})

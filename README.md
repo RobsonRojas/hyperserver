@@ -141,6 +141,16 @@ Também há scripts auxiliares na raiz para cenários de integração com múlti
 - O agente faz **re-render seletivo**: páginas afetadas são re-renderizadas; edições free-form preservam conteúdo não relacionada.
 - O customizador é **determinístico primeiro**: instruções simples são resolvidas por regex (custo zero); instruções fora do alcance do regex são interpretadas por um LLM com catálogo fechado de ferramentas (sem chave ou com `LLM_ENABLED=false`, o comportamento é 100% o determinístico). Ver [ai-landing-engine/LLM_SETUP.md](ai-landing-engine/LLM_SETUP.md).
 
+## Triagem com formulários e anexos (CRM)
+
+O template `triagem` gera uma tela inicial com dois botões; cada botão abre uma tela com um formulário do CRM diferente. Os
+formulários aceitam campos de arquivo (PDF, PNG, JPEG, DOCX, XLSX, TXT) e tudo chega ao CRM do painel, cifrado, onde o dono
+vê os contatos, baixa os anexos e muda o status. Para usar: crie o site com o template `triagem`, ligue o CRM e use
+**CRM → Formulários → Criar formulários da triagem**. Limites, variáveis e cuidados de operação: `ops/DEPLOY.md` (seção
+"Anexos nos formulários do CRM").
+
+Testes: `python3 -m unittest tests.test_crm_attachments tests.test_crm_panel` (precisa do `edge_host` compilado; o segundo também de Chrome e Node).
+
 ## Domínios customizados
 
 Um domínio só é servido depois que o dono publica um registro TXT `_superserver.<domínio>` com o token retornado pela API (`GET /api/domains`) e o verifica. Ver [ops/DOMAINS.md](ops/DOMAINS.md) para o fluxo, a carência dos domínios antigos e o rollout. Segredos e variáveis de ambiente: [ops/SECRETS.md](ops/SECRETS.md).

@@ -164,10 +164,40 @@ inline bool crm_token_valid(const CrmForm& form, const std::string& token) {
 
 using CrmInput = std::map<std::string, std::vector<std::string>>;
 
-// 0 ok, 1 unsupported content type, 2 malformed, 3 too many fields
-inline int crm_parse_input(const std::string& body, const std::string& content_type, CrmInput& out) {
+struct CrmFile {
+    std::string field, filename, content;
+};
+using CrmFiles = std::vector<CrmFile>;
+
+// 0 ok, 1 unsupported content type, 2 malformed, 3 too many fields, 4 a part is too large.
+// `files` receives the file parts of a multipart body; without it a multipart body is not accepted (the owner's edit
+// path takes JSON only). A file input left empty by the browser (empty name, no bytes) is dropped.
+inline int crm_parse_input(const std::string& body, const std::string& content_type, CrmInput& out, CrmFiles* files = nullptr,
+                           size_t max_file_bytes = 0) {
     std::string type = lowercase(content_type.substr(0, content_type.find(';')));
     size_t pairs = 0;
+    if (type == "multipart/form-data" && files) {
+        std::vector<core::multipart::Part> parts;
+        auto st = core::multipart::parse(body, content_type, parts, crm::kMaxPairs + crm::kMaxFilesPerSubmission, max_file_bytes);
+        if (st == core::multipart::Status::TooManyParts) return 3;
+        if (st == core::multipart::Status::PartTooLarge) return 4;
+        if (st != core::multipart::Status::Ok) return 2;
+        for (auto& part : parts) {
+            if (part.is_file) {
+                if (part.filename.empty() && part.data.empty()) continue;
+                if (files->size() >= crm::kMaxFilesPerSubmission) return 3;
+                // Only the last path segment of the name is kept (browsers differ), capped; it is stored sealed and never used as a path.
+                std::string name = part.filename.substr(part.filename.find_last_of("/\\") == std::string::npos ? 0 : part.filename.find_last_of("/\\") + 1);
+                name.erase(std::remove_if(name.begin(), name.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; }), name.end());
+                if (name.size() > 200) name.resize(200);
+                files->push_back({part.name, name, std::move(part.data)});
+            } else {
+                if (++pairs > crm::kMaxPairs) return 3;
+                out[part.name].push_back(std::move(part.data));
+            }
+        }
+        return 0;
+    }
     if (type == "application/x-www-form-urlencoded") {
         size_t start = 0;
         while (start <= body.size()) {
@@ -244,11 +274,14 @@ inline json crm_validate(const json& def, const CrmInput& input, json& values, b
     for (const json& f : def.value("fields", json::array())) fields[f.value("key", "")] = f;
     for (const auto& [key, vals] : input) {
         if (public_path && (key == "t" || key == "website" || key == "consent")) continue;
-        if (!fields.count(key)) errors[key] = "campo desconhecido";
+        auto field = fields.find(key);
+        if (field == fields.end()) errors[key] = "campo desconhecido";
+        else if (field->second.value("type", "text") == "file") errors[key] = "envie um arquivo, não texto";
     }
     values = json::object();
     for (const auto& [key, f] : fields) {
         std::string type = f.value("type", "text");
+        if (type == "file") continue;   // files are checked by crm_validate_files and stored apart from the values
         bool required = f.value("required", false);
         auto it = input.find(key);
         std::vector<std::string> vals;
@@ -300,6 +333,33 @@ inline json crm_validate(const json& def, const CrmInput& input, json& values, b
     return errors;
 }
 
+// Checks the files of a submission against the form's file fields and decides each file's type from its bytes.
+// Fills `kinds` (parallel to `files`). Returns per-field errors; messages never carry the file name or content.
+inline json crm_validate_files(const json& def, const CrmFiles& files, std::vector<std::string>& kinds) {
+    json errors = json::object();
+    kinds.assign(files.size(), "");
+    std::map<std::string, json> fields;
+    for (const json& f : def.value("fields", json::array()))
+        if (f.value("type", "text") == "file") fields[f.value("key", "")] = f;
+    std::map<std::string, int> counts;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const CrmFile& file = files[i];
+        auto it = fields.find(file.field);
+        if (it == fields.end()) { errors[file.field] = "campo desconhecido"; continue; }
+        const json& f = it->second;
+        if (++counts[file.field] > f.value("max_files", 1)) { errors[file.field] = "envie no máximo " + std::to_string(f.value("max_files", 1)) + " arquivo(s)"; continue; }
+        if (file.content.empty()) { errors[file.field] = "arquivo vazio"; continue; }
+        if (file.content.size() > static_cast<size_t>(f.value("max_bytes", 5 * 1024 * 1024))) { errors[file.field] = "arquivo maior que o permitido"; continue; }
+        auto detected = core::multipart::detect(file.content);
+        std::vector<std::string> accept = f.value("accept", std::vector<std::string>{});
+        if (detected.kind.empty() || std::find(accept.begin(), accept.end(), detected.kind) == accept.end()) { errors[file.field] = "tipo de arquivo não permitido"; continue; }
+        kinds[i] = detected.kind;
+    }
+    for (const auto& [key, f] : fields)
+        if (f.value("required", false) && counts[key] == 0 && !errors.contains(key)) errors[key] = "é obrigatório";
+    return errors;
+}
+
 // Blind index rows (field, hash) for the e-mail and phone fields and the fields marked searchable.
 inline std::vector<std::pair<std::string, std::string>> crm_index_pairs(const crm::SiteKeys& keys, const json& def, const json& values) {
     std::vector<std::pair<std::string, std::string>> out;
@@ -339,7 +399,8 @@ inline void handle_crm_submit(int sock, const std::string& raw_host, const std::
     if (!crm::active()) { reject_missing(); return; }
     std::string domain = lowercase(raw_host);
     if (!api::valid_domain(domain) || form_id.size() != 16 || form_id.find_first_not_of("0123456789abcdef") != std::string::npos) { reject_missing(); return; }
-    if (body.size() > crm::kMaxBody) { api::error(sock, 413, "form is too large"); return; }
+    bool multipart = lowercase(content_type.substr(0, content_type.find(';'))) == "multipart/form-data";
+    if (body.size() > (multipart ? crm::max_upload_bytes() : crm::kMaxBody)) { api::error(sock, 413, "form is too large"); return; }
     jobs::Db queue;
     if (!queue) { api::error(sock, 500, "forms are not available"); return; }
     // Identity, state, plan and origin: every failure is the same 404.
@@ -357,9 +418,11 @@ inline void handle_crm_submit(int sock, const std::string& raw_host, const std::
         return;
     }
     CrmInput input;
-    int parsed = crm_parse_input(body, content_type, input);
+    CrmFiles files;
+    int parsed = crm_parse_input(body, content_type, input, &files, crm::max_upload_bytes());
     if (parsed == 1) { api::error(sock, 415, "unsupported content type"); return; }
     if (parsed == 2) { api::error(sock, 400, "malformed body"); return; }
+    if (parsed == 4) { api::error(sock, 413, "a file is too large"); return; }
     if (parsed == 3) { api::send_json(sock, "422 Unprocessable Entity", json{{"errors", json{{"_", "too many fields"}}}}); return; }
     auto first = [&](const char* k) { auto it = input.find(k); return (it == input.end() || it->second.empty()) ? std::string() : crm_trim(it->second[0]); };
     // Honeypot: answered as a success, stored nowhere.
@@ -380,6 +443,9 @@ inline void handle_crm_submit(int sock, const std::string& raw_host, const std::
     }
     json values;
     json errors = crm_validate(form.def, input, values, true);
+    std::vector<std::string> kinds;
+    json file_errors = crm_validate_files(form.def, files, kinds);
+    for (auto& [k, v] : file_errors.items()) errors[k] = v;
     if (first("consent") != "on") errors["consent"] = "é necessário aceitar o uso dos dados";
     if (!errors.empty()) {
         if (html) {
@@ -391,8 +457,20 @@ inline void handle_crm_submit(int sock, const std::string& raw_host, const std::
         }
         return;
     }
+    if (!files.empty()) {
+        long long incoming = 0;
+        for (const CrmFile& f : files) incoming += static_cast<long long>(f.content.size());
+        if (crm::attachment_bytes(queue.db, domain) + incoming > crm::site_storage_limit()) {
+            // Same answer whatever the visitor sent; the owner sees the cause in the audit log, never the visitor.
+            crm::audit(queue.db, "visitor", "visitor", "crm_submit", domain, form_id, "failed", client_ip, "attachment storage limit");
+            crm_json(sock, "507 Insufficient Storage", json{{"error", "this form cannot accept files right now"}});
+            return;
+        }
+    }
     // A repeat inside the window (same token and content) is a success that stores nothing more.
-    std::string digest = crm::sha256_hex(first("t") + "|" + values.dump());
+    std::string files_part;
+    for (const CrmFile& f : files) files_part += "|" + f.field + ":" + crm::sha256_hex(f.content);
+    std::string digest = crm::sha256_hex(first("t") + "|" + values.dump() + files_part);
     {
         crm::Stmt rec(queue.db, store::sql::insert_ignore("crm_recent (digest, expires_at) VALUES (?, ?)"));
         if (rec) {
@@ -420,7 +498,10 @@ inline void handle_crm_submit(int sock, const std::string& raw_host, const std::
         crm::Tx tx(queue.db);
         if (tx.ok && crm::audit(queue.db, "visitor", "visitor", "crm_submit", domain, form_id, "ok", client_ip, "") &&
             crm::insert_record(queue.db, keys, domain, form_id, form.version, values, consent, meta, crm_index_pairs(keys, form.def, values), retention, record_id, rc)) {
-            stored = tx.commit();
+            bool files_ok = true;
+            for (size_t i = 0; files_ok && i < files.size(); ++i)
+                files_ok = crm::insert_attachment(queue.db, keys, domain, form_id, record_id, files[i].field, kinds[i], files[i].filename, files[i].content, rc);
+            if (files_ok) stored = tx.commit();
         }
     }
     if (!stored) {
@@ -801,7 +882,64 @@ void crm_get_record(Storage& db, int sock, store::Handle main, const CrmActor& w
     json row = crm_rec_row(domain, r);
     row.erase("preview");
     row["values"] = r.values; row["consent"] = r.consent; row["meta"] = r.meta; row["notes"] = r.notes; row["form"] = form;
+    json attachments = json::array();
+    {
+        crm::Stmt a(main, "SELECT id, field_key, kind, size, name, created_epoch FROM crm_attachments WHERE site_domain = ? AND record_id = ? ORDER BY created_epoch, id");
+        if (a) {
+            a.text(1, domain); a.text(2, id);
+            while (a.row()) {
+                std::string att_id = a.col_text(0), name;
+                if (!crm::open_part(keys, domain, r.form_id, id, "fname:" + att_id, a.col_blob(4), name)) name = "arquivo";
+                attachments.push_back({{"id", att_id}, {"field", a.col_text(1)}, {"kind", a.col_text(2)}, {"size", a.col_i64(3)},
+                                       {"name", name}, {"created_epoch", a.col_i64(5)}});
+            }
+        }
+    }
+    row["attachments"] = attachments;
     crm_json(sock, "200 OK", json{{"record", row}});
+}
+
+// RFC 5987 percent-encoding for the filename* parameter.
+inline std::string crm_pct_encode(const std::string& in) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : in) {
+        if (std::isalnum(c) || c == '.' || c == '-' || c == '_') out += static_cast<char>(c);
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+}
+
+// Streams one stored file to the owner as a download the browser does not render: octet-stream, attachment, nosniff, a
+// sandbox policy in case it is opened anyway. The download is logged; the entry carries ids and size, never content.
+template <class Storage>
+void crm_download_attachment(Storage& db, int sock, store::Handle main, const CrmActor& who, const std::string& domain,
+                             const std::string& record_id, const std::string& att_id) {
+    (void)db;
+    crm::SiteKeys keys;
+    if (!crm::load_site_keys(main, domain, keys)) { crm_not_found(sock); return; }
+    crm::Stmt s(main, "SELECT form_id, kind, size, name, data FROM crm_attachments WHERE site_domain = ? AND record_id = ? AND id = ?");
+    if (!s) { crm_not_found(sock); return; }
+    s.text(1, domain); s.text(2, record_id); s.text(3, att_id);
+    if (!s.row()) { crm_not_found(sock); return; }
+    std::string form_id = s.col_text(0), kind = s.col_text(1), name_blob = s.col_blob(3), data_blob = s.col_blob(4), name, content;
+    if (!crm::open_part(keys, domain, form_id, record_id, "fname:" + att_id, name_blob, name) ||
+        !crm::open_part(keys, domain, form_id, record_id, "file:" + att_id, data_blob, content)) {
+        crm::audit(main, who.id_text(), who.role, "crm_corrupt", domain, att_id, "failed", who.ip, "authentication failed");
+        api::error(sock, 500, "the file could not be read");
+        return;
+    }
+    if (!crm::audit(main, who.id_text(), who.role, "crm_download", domain, att_id, "ok", who.ip,
+                    "record=" + record_id + " kind=" + kind + " size=" + std::to_string(content.size()))) {
+        crm_retry(sock, "503 Service Unavailable", "storage is busy, try again");
+        return;
+    }
+    std::string ascii;
+    for (unsigned char c : name) ascii += (c >= 0x20 && c < 0x7f && c != '"' && c != '\\' && c != '%' && c != ';') ? static_cast<char>(c) : '_';
+    if (ascii.empty()) ascii = "arquivo";
+    crm_reply(sock, "200 OK", "application/octet-stream", content,
+              "Content-Disposition: attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + crm_pct_encode(name) + "\r\n"
+              "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox; default-src 'none'\r\n");
 }
 
 template <class Storage>
@@ -1220,7 +1358,16 @@ bool handle_crm_api(Storage& db, int sock, const std::string& method, const std:
     }
     if (rest.rfind("/records/", 0) == 0) {
         std::string id = rest.substr(9);
+        std::string tail;
+        size_t slash = id.find('/');
+        if (slash != std::string::npos) { tail = id.substr(slash); id = id.substr(0, slash); }
         if (id.size() != 32 || id.find_first_not_of("0123456789abcdef") != std::string::npos) { crm_not_found(sock); return true; }
+        if (!tail.empty()) {
+            std::string att_id = tail.rfind("/files/", 0) == 0 ? tail.substr(7) : "";
+            if (method != "GET" || att_id.size() != 32 || att_id.find_first_not_of("0123456789abcdef") != std::string::npos) { crm_not_found(sock); return true; }
+            crm_download_attachment(db, sock, main, who, domain, id, att_id);
+            return true;
+        }
         if (method == "GET") { crm_get_record(db, sock, main, who, domain, id); return true; }
         if (method == "PATCH" || method == "PUT") { crm_patch_record(db, sock, main, who, domain, id, payload); return true; }
         if (method == "DELETE") { crm_delete_records(db, sock, main, who, domain, {id}, false); return true; }

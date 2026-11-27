@@ -393,6 +393,31 @@ banco da plataforma (tabelas `crm_records` e `crm_rec_index`, isoladas por `site
 
 Pendente em produção: gerar a chave, ligar, enviar um formulário real e conferir que as colunas `data`, `notes` e `meta` de `crm_records` estão cifradas.
 
+### Anexos nos formulários do CRM (change add-two-screen-intake-template)
+
+Um formulário pode ter campos do tipo `file`. Os arquivos ficam na tabela `crm_attachments`, com **nome e conteúdo cifrados**
+pela chave do site e presos ao registro (um blob copiado para outro registro ou site não abre). Não há arquivo em disco.
+
+- **Migração `037_crm_attachments.sql`**: em SQLite o edge aplica ao subir. **Em Postgres ele recusa subir com migração pendente**:
+  rode `ops/pg_migrate.py migrate` antes de reiniciar o edge novo. Recompile o `edge_host`; um binário anterior não conhece a tabela
+  e apagaria registros deixando anexos órfãos.
+- **Limites** (todos em `edge.env`; ver `.env.example`):
+  - `CRM_MAX_UPLOAD_BYTES` (padrão 8 MB): maior envio multipart. O teto real é o menor entre ele e `EDGE_MAX_BODY_BYTES` (padrão 8 MB),
+    que a camada HTTP aplica antes de qualquer rota. Para aceitar mais, suba **os dois**, e confira o limite de corpo do proxy
+    (Caddy/nginx) na frente. Acima do teto HTTP o cliente pode ver a conexão resetada em vez de um `413`.
+  - `CRM_SITE_STORAGE_BYTES` (padrão 256 MB): soma dos anexos por site. Acima dela o envio recebe `507` e a recusa aparece na auditoria do dono.
+  - Por campo, o dono define quantidade (1 a 5) e tamanho (até 10 MB) no editor de formulários; no máximo 10 arquivos por envio.
+- **Tipos aceitos**: PDF, PNG, JPEG, DOCX, XLSX e TXT, decididos pelos **primeiros bytes** do arquivo (o tipo e a extensão que o cliente
+  declara são ignorados). **Não há varredura de malware**: o risco é contido por lista fechada, cifra, download sempre como anexo
+  (`application/octet-stream`, `nosniff`, CSP `sandbox`) e nenhuma execução no servidor. Se o cliente exigir antivírus, é trabalho à parte (ClamAV).
+- **Download**: só o dono do site ou um administrador, pelo painel (CRM → Abrir → Baixar). Cada download vai para a auditoria (ids,
+  tipo e tamanho, nunca nome nem conteúdo).
+- **Ciclo de vida**: os anexos somem junto com o registro (apagar, apagar em lote, retenção do formulário, apagar o site) e são
+  recifrados na rotação de chave do site. Atenção ao **backup**: o banco passa a crescer com os anexos; dimensione o disco e o tempo do dump.
+- **Reversão**: `CRM_ENABLED=false` mantém tudo intacto. Para só impedir novos arquivos, retire os campos `file` dos formulários.
+- **Template `triagem`** (duas telas, dois botões): depois de criar o site, abra CRM → Formulários e use "Criar formulários da triagem".
+  Até lá os botões aparecem como "Indisponível no momento".
+
 ## Escala: drenagem, limite compartilhado, locks e releases (change plan-scale-out)
 
 Veja `docs/cluster.md` (o que existe, o que não existe, operação e reversão) e `docs/capacity.md` (limites medidos).
