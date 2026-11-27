@@ -278,6 +278,7 @@ class EsignTests(CrmBase):
         while time.time() < deadline and not done():
             time.sleep(0.5)
         self.assertTrue(done())
+        time.sleep(7)  # two more reconciliation ticks (ESIGN_RECONCILE_SECONDS=3): a second collector would store the PDF again
         self.assertEqual([r[0] for r in self.rows("SELECT kind FROM crm_attachments WHERE site_domain = ?", (domain,))], ["signed"])
 
     # ---- adapter behaviour through the stub (replaces the unit tests of the old Python client) ----

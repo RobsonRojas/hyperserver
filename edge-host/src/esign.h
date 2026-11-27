@@ -167,6 +167,21 @@ inline void set_attach_pending(store::Handle db, const std::string& domain, cons
     u.run();
 }
 
+// Claims the right to download and store the files of a signed request. attach_pending is 0 (nothing owed), 1 (owed) or
+// 2 (someone is downloading). Only the writer that moves 1 -> 2 collects, so the webhook and the reconciliation, possibly in
+// different worker processes, never store the same signed PDF twice. A claim older than ESIGN_CLAIM_SECONDS is taken over:
+// the process that held it died. Every outcome of a collection ends in set_attach_pending (0 on success, 1 to retry).
+constexpr long long ESIGN_CLAIM_SECONDS = 300;
+inline bool claim_attach(store::Handle db, const std::string& domain, const std::string& id) {
+    long long now = api::now_epoch();
+    crm::Stmt u(db, "UPDATE esign_requests SET attach_pending = 2, updated_epoch = ? WHERE site_domain = ? AND id = ? AND state = 'signed'"
+                    " AND (attach_pending = 1 OR (attach_pending = 2 AND updated_epoch < ?))");
+    if (!u) return false;
+    u.i64(1, now); u.text(2, domain); u.text(3, id); u.i64(4, now - ESIGN_CLAIM_SECONDS);
+    if (!u.run()) return false;
+    return store::changes(db) == 1;
+}
+
 // Moves updated_epoch forward without changing anything else: the request is looked at again after a full interval.
 inline void touch(store::Handle db, const std::string& domain, const std::string& id) {
     crm::Stmt u(db, "UPDATE esign_requests SET updated_epoch = ? WHERE site_domain = ? AND id = ?");

@@ -253,6 +253,7 @@ inline void handle_esign_public(int sock, const std::string& raw_domain, const s
 // Pulls the signed PDF (and the evidence report when the provider has one) into the record's attachments. A download
 // that fails leaves attach_pending set so the reconciliation retries; the quota is respected and a refusal is audited.
 inline void esign_collect(store::Handle main, const crm::SiteKeys& keys, const std::string& domain, const esign::Request& req) {
+    if (!esign::claim_attach(main, domain, req.id)) return;  // another writer is collecting (or already did)
     esign::Provider prov = esign::get_provider(main, domain);
     json creds;
     std::string error;
@@ -326,7 +327,7 @@ inline void esign_reconcile(store::Handle db) {
     std::vector<Row> rows;
     {
         crm::Stmt s(db, "SELECT site_domain, id FROM esign_requests WHERE (state = 'pending' AND external_id <> '' AND updated_epoch < ?)"
-                        " OR (state = 'signed' AND attach_pending = 1) ORDER BY updated_epoch LIMIT 5");
+                        " OR (state = 'signed' AND attach_pending <> 0) ORDER BY updated_epoch LIMIT 5");
         if (!s) return;
         s.i64(1, api::now_epoch() - interval);
         while (s.row()) rows.push_back({s.col_text(0), s.col_text(1)});
