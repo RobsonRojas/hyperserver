@@ -89,6 +89,7 @@ function wsUrl() {
     out.steps.options_before = await evaluate("!!document.querySelector('[data-testid=crm-file-options]')");
     await evaluate(`(() => { const sel = [...document.querySelectorAll('select[aria-label="Tipo"]')].pop(); sel.value = 'file'; sel.dispatchEvent(new Event('change')); return true; })()`);
     await waitFor("!!document.querySelector('[data-testid=crm-file-options]')", "file options");
+    await waitFor("document.querySelectorAll('[data-testid=crm-file-options] input').length > 0", "file option inputs");
     out.steps.options_after = true;
     out.steps.option_inputs = await evaluate("document.querySelectorAll('[data-testid=crm-file-options] input').length");
   }
@@ -125,6 +126,10 @@ function wsUrl() {
     await go("/crm/" + scenario.off.domain, "!!document.querySelector('[data-testid=crm-screen]')", "crm screen");
     await waitFor("!!document.querySelector('[data-testid=crm-off-notice]')", "off notice");
     out.steps.off_notice = await evaluate("document.querySelector('[data-testid=crm-off-notice]').innerText");
+    // The notice renders before the list loads: wait for the rows the test expects instead of counting right away.
+    if (scenario.off.rows !== undefined) {
+      await waitFor("document.querySelectorAll('[data-record]').length === " + scenario.off.rows, "rows when off");
+    }
     out.steps.rows_when_off = await evaluate("document.querySelectorAll('[data-record]').length");
   }
   if (scenario.on) {

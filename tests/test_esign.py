@@ -21,8 +21,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from tests.test_crm import (ADMIN, BINARY, OUTPUT, CrmBase, call, crm_token, page_for, raw_call, start_edge, stop_edge)
 
-PORT = int(os.environ.get("TEST_ESIGN_PORT", "18531"))
-STUB_PORT = int(os.environ.get("TEST_ESIGN_STUB_PORT", "18530"))
+PORT = int(os.environ.get("TEST_ESIGN_PORT", "18571"))
+STUB_PORT = int(os.environ.get("TEST_ESIGN_STUB_PORT", "18570"))
 TOKEN = "zs-LIVE-TOKEN-" + "x9y8z7"
 PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n"
 SIGNED = b"%PDF-1.4 SIGNED-COPY-" + b"A" * 40

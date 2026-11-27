@@ -126,7 +126,7 @@ class PanelTests(CrmBase):
         on = self.drive({"token": token, "on": {"domain": domain}})["steps"]
         self.assertFalse(on["notice_when_on"])
         self.enable(token, domain, enabled=False)
-        off = self.drive({"token": token, "off": {"domain": domain}})["steps"]
+        off = self.drive({"token": token, "off": {"domain": domain, "rows": 1}})["steps"]
         self.assertIn("desligado", off["off_notice"])
         self.assertEqual(off["rows_when_off"], 1)          # records already received stay available to the owner
 
