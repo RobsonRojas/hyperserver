@@ -82,6 +82,21 @@ Ver `ops/PRODUCTION_PENDING.md`, seção de deploy automático. Os passos 1 a 3 
 5. Rodar o deploy manualmente pelo `workflow_dispatch`, na janela combinada.
 6. Fazer um push de teste e confirmar o deploy automático.
 
+## Ligar o deploy automático com um comando
+
+No servidor de produção, com `gh auth login` feito por um administrador do repositório:
+
+```bash
+ops/enable-auto-deploy.sh --dry-run   # só mostra o plano
+ops/enable-auto-deploy.sh             # pede confirmação; --yes para não perguntar
+```
+
+Faz, na ordem e pulando o que já está pronto: provisiona o servidor (`setup-and-deploy.sh setup`), garante `CRM_MASTER_KEY` e
+`DEPLOY_SECRET` no `edge.env` (gera só se faltarem; **guarde uma cópia da `CRM_MASTER_KEY` fora do servidor**), faz um backup do banco
+(SQLite ou Postgres), instala o runner `superserver-prod` como serviço, liga `DEPLOY_ENABLED=true` (só com o runner online), dispara o
+primeiro deploy da `main` e roda `setup-and-deploy.sh verify`. A migração do Postgres (037, 038) roda dentro do `deploy-release.sh`,
+no candidato, antes da troca. Variáveis para pular etapas: `SKIP_BACKUP`, `SKIP_RUNNER`, `NO_GATE`, `SKIP_DISPATCH`.
+
 ## Script de setup e deploy
 
 `ops/setup-and-deploy.sh` provisiona o servidor e faz o deploy manual, sem o runner de CI.
