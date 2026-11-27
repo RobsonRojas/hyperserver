@@ -1,0 +1,112 @@
+// Drives the signature button in headless Chrome (DevTools protocol, Node's built-in WebSocket, no packages).
+// Usage: node esign_driver.js <chrome> <page url> <scenario json>
+// The signing host is faked: any https://app.zapsign.example/ request is answered by the driver, so "the assignment
+// opened the signer" is observable without a network. Prints one JSON object; exits 1 on a timeout.
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const [chrome, pageUrl, scenarioText] = process.argv.slice(2);
+const scenario = JSON.parse(scenarioText);
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), "esign-chrome-"));
+const proc = spawn(chrome, ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
+                   { stdio: ["ignore", "ignore", "pipe"] });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const done = (code, value) => {
+  if (value !== undefined) console.log(JSON.stringify(value));
+  try { proc.kill("SIGKILL"); } catch (e) { /* gone */ }
+  try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) { /* busy */ }
+  process.exit(code);
+};
+setTimeout(() => { console.error("driver timeout"); done(1); }, 60000);
+
+function wsUrl() {
+  return new Promise((resolve) => {
+    let buf = "";
+    proc.stderr.on("data", (d) => { buf += d; const m = buf.match(/DevTools listening on (ws:\/\/\S+)/); if (m) resolve(m[1]); });
+  });
+}
+
+(async () => {
+  const browserWs = await wsUrl();
+  const port = new URL(browserWs).port;
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+  const page = targets.find((t) => t.type === "page");
+  const ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((r) => ws.addEventListener("open", r));
+  let id = 0;
+  const pending = new Map();
+  const errors = [];
+  const api = [];       // calls the page made to /api/esign/
+  const opened = [];    // navigations to the (faked) signing host
+  let send;
+  ws.addEventListener("message", (event) => {
+    const msg = JSON.parse(event.data);
+    if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    if (msg.method === "Runtime.exceptionThrown") errors.push(msg.params.exceptionDetails.text + " " + ((msg.params.exceptionDetails.exception || {}).description || ""));
+    if (msg.method === "Network.requestWillBeSent" && msg.params.request.url.includes("/api/esign/")) {
+      api.push(msg.params.request.method + " " + new URL(msg.params.request.url).pathname.replace(/^.*\/api\/esign\/[^/]+/, ""));
+    }
+    if (msg.method === "Fetch.requestPaused") {
+      const url = msg.params.request.url;
+      if (url.startsWith("https://app.zapsign.example/")) {
+        if (msg.params.resourceType === "Document") opened.push(url);  // not the favicon the browser asks for next
+        send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "text/html" }],
+                                       body: Buffer.from("<html><body id=signer>signer opened</body></html>").toString("base64") });
+      } else {
+        send("Fetch.continueRequest", { requestId: msg.params.requestId });
+      }
+    }
+  });
+  send = (method, params = {}) => new Promise((resolve) => { const n = ++id; pending.set(n, resolve); ws.send(JSON.stringify({ id: n, method, params })); });
+  const evaluate = async (expression) => {
+    const res = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (res.result.exceptionDetails) throw new Error("evaluate failed: " + JSON.stringify(res.result.exceptionDetails).slice(0, 400));
+    return res.result.result.value;
+  };
+  const waitFor = async (expression, label, ms = 15000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { try { if (await evaluate(expression)) return true; } catch (e) { /* navigating */ } await sleep(150); }
+    const seen = await evaluate("location.href + ' | ' + document.body.innerText.slice(0, 300).replace(/\\s+/g, ' ')").catch(() => "(page not readable)");
+    throw new Error("timeout waiting for " + label + "; page shows: " + seen);
+  };
+  await send("Runtime.enable");
+  await send("Page.enable");
+  await send("Network.enable");
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }] });
+  await send("Page.navigate", { url: pageUrl });
+  await waitFor("document.readyState === 'complete'", "page load");
+  const out = { steps: {} };
+
+  out.steps.has_button = await evaluate("!!document.querySelector('[data-esign-open]')");
+  out.steps.unavailable = await evaluate("!!document.querySelector('[data-esign-unavailable]')");
+  if (!out.steps.has_button) { out.errors = errors; out.api = api; out.opened = opened; return done(0, out); }
+
+  out.steps.form_hidden_at_start = await evaluate("document.querySelector('[data-esign-form]').hidden");
+  await evaluate("document.querySelector('[data-esign-open]').click(), true");
+  out.steps.form_visible_after_click = await evaluate("!document.querySelector('[data-esign-form]').hidden");
+  out.steps.expanded = await evaluate("document.querySelector('[data-esign-open]').getAttribute('aria-expanded')");
+
+  const fill = `(() => { const f = document.querySelector('[data-esign-form]');
+    f.elements.name.value = ${JSON.stringify(scenario.name || "")}; f.elements.email.value = ${JSON.stringify(scenario.email || "")};
+    f.elements.consent.checked = ${scenario.consent !== false}; return true; })()`;
+  await evaluate(fill);
+  if (scenario.double_click) {
+    await evaluate("(() => { const f = document.querySelector('[data-esign-form]'); f.requestSubmit(); f.requestSubmit(); return true; })()");
+  } else {
+    await evaluate("document.querySelector('[data-esign-form]').requestSubmit(), true");
+  }
+  if (scenario.expect === "open") {
+    await waitFor("document.body && document.body.id === 'signer'", "signer page");
+  } else {
+    await waitFor("document.querySelector('[data-esign-msg]') && document.querySelector('[data-esign-msg]').textContent.length > 0", "message");
+    await sleep(800);
+    out.steps.message = await evaluate("document.querySelector('[data-esign-msg]').textContent");
+    out.steps.submit_enabled_again = await evaluate("!document.querySelector('[data-esign-form] button[type=submit]').disabled");
+  }
+  out.errors = errors;
+  out.api = api;
+  out.opened = opened;
+  done(0, out);
+})().catch((e) => { console.error(String(e && e.stack || e)); done(1); });

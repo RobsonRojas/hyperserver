@@ -95,3 +95,17 @@ faltar entrada.
 | Price provenance | add-pseo-cost-calculator | `pseo/src/price.h` (`describe_price`, `price_warning`), `pseo/src/main.cpp` | `pseo/tests/test_price.cpp` |
 | Consistent cost cap | add-pseo-cost-calculator | `pseo/src/pipeline.h`, `pseo/src/price.h` | `pseo/tests/test_pipeline.cpp`, `pseo/tests/test_price.cpp` |
 | Token accounting in generation | add-pseo-cost-calculator | `pseo/src/pipeline.h`, `pseo/src/main.cpp` | `pseo/tests/test_pipeline.cpp` |
+| Escolha do provedor por site | add-e-signature-providers | `edge-host/src/esign.h`, `edge-host/src/esign_routes.h`, `edge-host/src/core/esign_state.h` | `tests/test_esign.py`, `edge-host/tests/test_esign_state.cpp` |
+| Credenciais protegidas | add-e-signature-providers | `edge-host/src/esign.h`, `edge-host/src/crm.h` (rotação e apagar o site) | `tests/test_esign.py` |
+| Solicitação de assinatura | add-e-signature-providers | `edge-host/src/esign_routes.h`, `edge-host/src/esign.h` (`zapsign_call`), `edge-host/src/esign_http.h` | `tests/test_esign.py`, `edge-host/tests/test_esign_provider.cpp` |
+| Estados da solicitação | add-e-signature-providers | `edge-host/src/core/esign_state.h`, `edge-host/src/esign.h` (`set_state`) | `edge-host/tests/test_esign_state.cpp`, `tests/test_esign.py` |
+| Webhook autêntico e idempotente | add-e-signature-providers | `edge-host/src/esign_routes.h` (`handle_esign_webhook`, `esign_reconcile`) | `tests/test_esign.py` |
+| Documento assinado no CRM | add-e-signature-providers | `edge-host/src/esign_routes.h` (`esign_collect`) | `tests/test_esign.py` |
+| Retenção e exclusão | add-e-signature-providers | `edge-host/src/crm.h` (`delete_ids`, `erase_site`) | `tests/test_esign.py` |
+| Documento do site | add-e-signature-providers | `edge-host/src/esign_routes.h` (`esign_document_route`), `edge-host/src/esign.h` | `tests/test_esign.py`, `tests/test_crm_panel.py` |
+| Pedido público de assinatura | add-e-signature-providers | `edge-host/src/esign_routes.h` (`handle_esign_public`), `edge-host/src/routes.h` | `tests/test_esign.py` |
+| Gestão no painel | add-e-signature-providers | `admin-panel/index.html`, `edge-host/src/crm_routes.h` | `tests/test_crm_panel.py` |
+| Botão padronizado | add-e-signature-providers | `ai-landing-engine/esign_button.py`, `ai-landing-engine/site_render.py` | `ai-landing-engine/tests/test_esign_button.py`, `tests/test_esign.py` |
+| Abrir o assinador | add-e-signature-providers | `ai-landing-engine/esign.js` | `tests/test_esign.py` (Chrome), `ai-landing-engine/tests/test_esign_button.py` |
+| Botão indisponível sem provedor | add-e-signature-providers | `ai-landing-engine/esign_button.py` | `ai-landing-engine/tests/test_esign_button.py`, `tests/test_esign.py` |
+| Inserção em páginas | add-e-signature-providers | `ai-landing-engine/esign_button.py`, `edge-host/src/esign_routes.h` (`esign_publish`) | `ai-landing-engine/tests/test_esign_button.py`, `tests/test_esign.py` |

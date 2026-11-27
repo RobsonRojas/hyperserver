@@ -879,6 +879,9 @@ void crm_get_record(Storage& db, int sock, store::Handle main, const CrmActor& w
     json form = json::object();
     CrmForm cf;
     if (crm_load_form(main, r.form_id, cf)) form = json{{"id", cf.id}, {"name", cf.name}, {"fields", cf.def.value("fields", json::array())}};
+    else if (r.form_id == "esign")  // records made by the signature button have no form definition of their own
+        form = json{{"id", "esign"}, {"name", "Assinatura"}, {"fields", json::array({json{{"key", "name"}, {"label", "Nome"}}, json{{"key", "email"}, {"label", "E-mail"}},
+                                                                                     json{{"key", "documento"}, {"label", "Documento"}}})}};
     json row = crm_rec_row(domain, r);
     row.erase("preview");
     row["values"] = r.values; row["consent"] = r.consent; row["meta"] = r.meta; row["notes"] = r.notes; row["form"] = form;
@@ -896,6 +899,7 @@ void crm_get_record(Storage& db, int sock, store::Handle main, const CrmActor& w
         }
     }
     row["attachments"] = attachments;
+    row["esign"] = esign::list_requests(main, domain, id);
     crm_json(sock, "200 OK", json{{"record", row}});
 }
 
@@ -1135,6 +1139,8 @@ void crm_audit_list(Storage& db, int sock, store::Handle main, const User& user,
 
 // ---- cleanup run by an idle runner ----
 
+#include "esign_routes.h"
+
 inline void crm_tick(store::Handle db) {
     if (!crm::active()) return;
     {
@@ -1150,6 +1156,7 @@ inline void crm_tick(store::Handle db) {
         long long removed = crm::purge_expired(db, domain);
         if (removed > 0) crm::audit(db, "system", "system", "crm_retention", domain, "", "ok", "", "removed=" + std::to_string(removed));
     }
+    esign_reconcile(db);
 }
 
 // Called when a site is deleted: its CRM data and keys go with it, the audit entries stay.
@@ -1342,6 +1349,23 @@ bool handle_crm_api(Storage& db, int sock, const std::string& method, const std:
         crm_export(db, sock, main, who, {domain}, f);
         return true;
     }
+    if (rest == "/esign/document") { esign_document_route(sock, main, who, domain, method, payload); return true; }
+    if (rest == "/esign") {
+        crm::SiteKeys keys;
+        if (!crm::load_site_keys(main, domain, keys)) { crm_not_found(sock); return true; }
+        if (method == "GET") { crm_json(sock, "200 OK", esign_config_json(main, keys, domain)); return true; }
+        if (method == "PUT") { esign_put_config(sock, main, who, domain, payload); return true; }
+        if (method == "DELETE") {
+            json pages = esign::get_provider(main, domain).pages;
+            bool had = esign::get_provider(main, domain).configured;
+            esign::delete_provider(main, domain);
+            crm::audit(main, who.id_text(), who.role, "esign_config", domain, "", "removed", client_ip, "");
+            if (had && !esign_publish(main, keys, domain, pages)) { api::error(sock, 500, "removed, but the site could not be published"); return true; }
+            crm_json(sock, "200 OK", esign_config_json(main, keys, domain));
+            return true;
+        }
+        return false;
+    }
     if (rest == "/audit" && method == "GET") { crm_audit_list(db, sock, main, user, who, admin, false, domain); return true; }
     if (rest == "/records/bulk-delete" && method == "POST") {
         if (!payload.is_object() || !payload.contains("ids") || !payload["ids"].is_array() || payload["ids"].empty() || payload["ids"].size() > static_cast<size_t>(crm::kBulkMax)) {
@@ -1362,6 +1386,11 @@ bool handle_crm_api(Storage& db, int sock, const std::string& method, const std:
         size_t slash = id.find('/');
         if (slash != std::string::npos) { tail = id.substr(slash); id = id.substr(0, slash); }
         if (id.size() != 32 || id.find_first_not_of("0123456789abcdef") != std::string::npos) { crm_not_found(sock); return true; }
+        if (tail == "/esign") {
+            if (method == "POST") { esign_create_request(sock, main, who, domain, id, payload); return true; }
+            if (method == "GET") { crm_json(sock, "200 OK", json{{"requests", esign::list_requests(main, domain, id)}}); return true; }
+            return false;
+        }
         if (!tail.empty()) {
             std::string att_id = tail.rfind("/files/", 0) == 0 ? tail.substr(7) : "";
             if (method != "GET" || att_id.size() != 32 || att_id.find_first_not_of("0123456789abcdef") != std::string::npos) { crm_not_found(sock); return true; }

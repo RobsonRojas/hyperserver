@@ -1,0 +1,300 @@
+#pragma once
+// E-signature providers (openspec: add-e-signature-providers). Storage of the per-site provider and its sealed
+// credentials, signature requests and their state, and the provider adapters (C++, see "provider adapters" below).
+#include <string>
+
+#include "api.h"
+#include "core/base64.h"
+#include "core/esign_provider.h"
+#include "core/esign_state.h"
+#include "esign_http.h"
+#include "crm.h"
+#include "store.h"
+
+namespace esign {
+
+using json = nlohmann::json;
+using namespace core::esign;
+
+struct Provider {
+    bool configured = false;
+    std::string provider, env;
+    json pages = json::array({"index.html"});  // pages that carry the signature button
+};
+
+// Saves the provider and its credentials (a JSON object). The credentials are sealed with the site's CRM key.
+inline bool save_provider(store::Handle db, const crm::SiteKeys& k, const std::string& domain, const std::string& provider,
+                          const std::string& env, const json& creds, const json& pages) {
+    std::string blob;
+    if (!valid_provider(provider) || !valid_env(env) || !creds.is_object()) return false;
+    if (!crm::seal_part(k, domain, "", "", "esign-creds", creds.dump(), blob)) return false;
+    crm::Stmt s(db, "INSERT INTO esign_providers (site_domain, provider, env, creds, pages, updated_epoch) VALUES (?,?,?,?,?,?)"
+                    " ON CONFLICT(site_domain) DO UPDATE SET provider = excluded.provider, env = excluded.env,"
+                    " creds = excluded.creds, pages = excluded.pages, updated_epoch = excluded.updated_epoch");
+    if (!s) return false;
+    s.text(1, domain); s.text(2, provider); s.text(3, env); s.blob(4, blob); s.text(5, pages.dump()); s.i64(6, api::now_epoch());
+    return s.step() == store::Result::Done;
+}
+
+// What the owner may see: never the credentials.
+inline Provider get_provider(store::Handle db, const std::string& domain) {
+    Provider p;
+    crm::Stmt s(db, "SELECT provider, env, pages FROM esign_providers WHERE site_domain = ?");
+    if (!s) return p;
+    s.text(1, domain);
+    if (s.row()) {
+        p.configured = true; p.provider = s.col_text(0); p.env = s.col_text(1);
+        json pages = json::parse(s.col_text(2), nullptr, false);
+        if (pages.is_array() && !pages.empty()) p.pages = pages;
+    }
+    return p;
+}
+
+inline bool load_credentials(store::Handle db, const crm::SiteKeys& k, const std::string& domain, json& creds) {
+    crm::Stmt s(db, "SELECT creds FROM esign_providers WHERE site_domain = ?");
+    if (!s) return false;
+    s.text(1, domain);
+    if (!s.row()) return false;
+    std::string plain;
+    if (!crm::open_part(k, domain, "", "", "esign-creds", s.col_blob(0), plain)) return false;
+    creds = json::parse(plain, nullptr, false);
+    return creds.is_object();
+}
+
+inline bool delete_provider(store::Handle db, const std::string& domain) {
+    crm::Stmt s(db, "DELETE FROM esign_providers WHERE site_domain = ?");
+    if (!s) return false;
+    s.text(1, domain);
+    return s.run();
+}
+
+struct Document {
+    bool found = false;
+    std::string name, pdf;
+    long long size = 0;
+};
+
+inline bool save_document(store::Handle db, const crm::SiteKeys& k, const std::string& domain, const std::string& name, const std::string& pdf) {
+    std::string name_blob, data_blob;
+    if (!crm::seal_part(k, domain, "", "", "esign-docname", name, name_blob) || !crm::seal_part(k, domain, "", "", "esign-doc", pdf, data_blob)) return false;
+    crm::Stmt s(db, "INSERT INTO esign_documents (site_domain, size, name, data, updated_epoch) VALUES (?,?,?,?,?)"
+                    " ON CONFLICT(site_domain) DO UPDATE SET size = excluded.size, name = excluded.name, data = excluded.data,"
+                    " updated_epoch = excluded.updated_epoch");
+    if (!s) return false;
+    s.text(1, domain); s.i64(2, static_cast<long long>(pdf.size())); s.blob(3, name_blob); s.blob(4, data_blob); s.i64(5, api::now_epoch());
+    return s.step() == store::Result::Done;
+}
+
+// `with_content` false reads only the size (what the panel needs); the content is decrypted only to start a request.
+inline Document load_document(store::Handle db, const crm::SiteKeys& k, const std::string& domain, bool with_content) {
+    Document d;
+    crm::Stmt s(db, "SELECT size, name, data FROM esign_documents WHERE site_domain = ?");
+    if (!s) return d;
+    s.text(1, domain);
+    if (!s.row()) return d;
+    d.size = s.col_i64(0);
+    if (!crm::open_part(k, domain, "", "", "esign-docname", s.col_blob(1), d.name)) return d;
+    if (with_content && !crm::open_part(k, domain, "", "", "esign-doc", s.col_blob(2), d.pdf)) return d;
+    d.found = true;
+    return d;
+}
+
+inline bool delete_document(store::Handle db, const std::string& domain) {
+    crm::Stmt s(db, "DELETE FROM esign_documents WHERE site_domain = ?");
+    if (!s) return false;
+    s.text(1, domain);
+    return s.run();
+}
+
+struct Request {
+    bool found = false;
+    std::string id, record_id, form_id, provider, external_id, state;
+    json signer = json::object();
+    long long created = 0, updated = 0;
+    bool attach_pending = false;
+};
+
+inline bool create_request(store::Handle db, const crm::SiteKeys& k, const std::string& domain, const std::string& record_id,
+                           const std::string& form_id, const std::string& provider, const std::string& external_id,
+                           const json& signer, std::string& id) {
+    id = crm::random_id();
+    std::string blob;
+    if (id.empty() || !crm::seal_part(k, domain, form_id, record_id, "esign-signer:" + id, signer.dump(), blob)) return false;
+    long long now = api::now_epoch();
+    crm::Stmt s(db, "INSERT INTO esign_requests (site_domain, id, record_id, form_id, provider, external_id, state, signer,"
+                    " created_epoch, updated_epoch, attach_pending) VALUES (?,?,?,?,?,?,'pending',?,?,?,0)");
+    if (!s) return false;
+    s.text(1, domain); s.text(2, id); s.text(3, record_id); s.text(4, form_id); s.text(5, provider); s.text(6, external_id);
+    s.blob(7, blob); s.i64(8, now); s.i64(9, now);
+    return s.step() == store::Result::Done;
+}
+
+inline Request get_request(store::Handle db, const crm::SiteKeys& k, const std::string& domain, const std::string& id) {
+    Request r;
+    crm::Stmt s(db, "SELECT record_id, form_id, provider, external_id, state, signer, created_epoch, updated_epoch, attach_pending"
+                    " FROM esign_requests WHERE site_domain = ? AND id = ?");
+    if (!s) return r;
+    s.text(1, domain); s.text(2, id);
+    if (!s.row()) return r;
+    r.found = true; r.id = id; r.record_id = s.col_text(0); r.form_id = s.col_text(1); r.provider = s.col_text(2);
+    r.external_id = s.col_text(3); r.state = s.col_text(4); r.created = s.col_i64(6); r.updated = s.col_i64(7);
+    r.attach_pending = s.col_i64(8) != 0;
+    std::string plain;
+    if (crm::open_part(k, domain, r.form_id, r.record_id, "esign-signer:" + id, s.col_blob(5), plain)) {
+        json j = json::parse(plain, nullptr, false);
+        if (j.is_object()) r.signer = j;
+    }
+    return r;
+}
+
+// Finds the request a provider event is about, by the provider's own document id. Only the site and the id
+// are returned: the caller then loads the request with the site's keys.
+inline bool find_by_external(store::Handle db, const std::string& provider, const std::string& external_id,
+                             std::string& domain, std::string& id) {
+    if (external_id.empty()) return false;
+    crm::Stmt s(db, "SELECT site_domain, id FROM esign_requests WHERE provider = ? AND external_id = ?");
+    if (!s) return false;
+    s.text(1, provider); s.text(2, external_id);
+    if (!s.row()) return false;
+    domain = s.col_text(0); id = s.col_text(1);
+    return true;
+}
+
+inline void set_attach_pending(store::Handle db, const std::string& domain, const std::string& id, bool pending) {
+    crm::Stmt u(db, "UPDATE esign_requests SET attach_pending = ?, updated_epoch = ? WHERE site_domain = ? AND id = ?");
+    if (!u) return;
+    u.i64(1, pending ? 1 : 0); u.i64(2, api::now_epoch()); u.text(3, domain); u.text(4, id);
+    u.run();
+}
+
+// Moves updated_epoch forward without changing anything else: the request is looked at again after a full interval.
+inline void touch(store::Handle db, const std::string& domain, const std::string& id) {
+    crm::Stmt u(db, "UPDATE esign_requests SET updated_epoch = ? WHERE site_domain = ? AND id = ?");
+    if (!u) return;
+    u.i64(1, api::now_epoch()); u.text(2, domain); u.text(3, id);
+    u.run();
+}
+
+inline json list_requests(store::Handle db, const std::string& domain, const std::string& record_id) {
+    json rows = json::array();
+    crm::Stmt s(db, "SELECT id, provider, state, created_epoch, updated_epoch, attach_pending FROM esign_requests"
+                    " WHERE site_domain = ? AND record_id = ? ORDER BY created_epoch, id");
+    if (!s) return rows;
+    s.text(1, domain); s.text(2, record_id);
+    while (s.row())
+        rows.push_back(json{{"id", s.col_text(0)}, {"provider", s.col_text(1)}, {"state", s.col_text(2)}, {"created_epoch", s.col_i64(3)},
+                            {"updated_epoch", s.col_i64(4)}, {"attachments_pending", s.col_i64(5) != 0}});
+    return rows;
+}
+
+enum class Move { Changed, Same, Refused, Missing, Error };
+
+// Single place where the state changes (webhook, reconciliation, gov.br upload). A final state is never left;
+// repeating the current state is `Same`, so duplicate events do nothing.
+inline Move set_state(store::Handle db, const std::string& domain, const std::string& id, const std::string& to) {
+    crm::Stmt cur(db, "SELECT state, attach_pending FROM esign_requests WHERE site_domain = ? AND id = ?");
+    if (!cur) return Move::Error;
+    cur.text(1, domain); cur.text(2, id);
+    if (!cur.row()) return Move::Missing;
+    std::string from = cur.col_text(0);
+    long long owed = cur.col_i64(1);
+    if (!can_transition(from, to)) return Move::Refused;
+    if (from == to) return Move::Same;
+    // "signed" owes the files until they are stored. The value is computed here and bound as an integer, so the statement has
+    // no expression over a bound text (Postgres cannot always infer the type of a parameter used that way). The `state = ?`
+    // guard keeps a concurrent writer from being overwritten.
+    if (to == "signed") owed = 1;
+    crm::Stmt u(db, "UPDATE esign_requests SET state = ?, updated_epoch = ?, attach_pending = ? WHERE site_domain = ? AND id = ? AND state = ?");
+    if (!u) return Move::Error;
+    u.text(1, to); u.i64(2, api::now_epoch()); u.i64(3, owed); u.text(4, domain); u.text(5, id); u.text(6, from);
+    if (!u.run()) return Move::Error;
+    return store::changes(db) == 1 ? Move::Changed : Move::Same;  // lost a race: another writer already moved it
+}
+
+// ---- provider adapters (C++; replaces the Python client of the first version) ----
+// The same contract for every provider: create -> {external_id, sign_url}; status -> {state}; fetch -> {pdf_b64};
+// parse-webhook -> {external_id} (no network). Credentials come in `payload["creds"]` and are only ever put in the
+// Authorization header of one request; error text is fixed phrases (never a provider body, a header or a credential).
+
+inline json fail(std::string& error, const std::string& message) {
+    error = message;
+    return json::object();
+}
+
+inline std::string zapsign_base(const std::string& env) {
+    const char* over = std::getenv("ESIGN_API_BASE_ZAPSIGN");
+    if (over && *over && import_fetch::loopback_allowed()) return over;  // the test stub only; production ignores it
+    // Verified against docs.zapsign.com.br: production host. The sandbox host is NOT in the documentation (an assumption).
+    return env == "sandbox" ? "https://sandbox.api.zapsign.com.br/api/v1" : "https://api.zapsign.com.br/api/v1";
+}
+
+inline json zapsign_call(const std::string& command, const json& p, std::string& error) {
+    using core::esign_provider::pct_encode;
+    if (command == "parse-webhook") {
+        std::string doc = core::esign_provider::zapsign_webhook_document(p.value("body", json()));
+        if (doc.empty()) return fail(error, "webhook without a document");
+        return json{{"external_id", doc}};
+    }
+    json creds = p.value("creds", json::object());
+    std::string token = creds.is_object() && creds.value("api_token", json()).is_string() ? creds["api_token"].get<std::string>() : "";
+    std::string env = p.value("env", "");
+    if (token.empty() || !valid_env(env)) return fail(error, "invalid provider settings");
+    std::string base = zapsign_base(env);
+    esign_http::Headers auth = {{"Authorization", "Bearer " + token}};
+    auto get_json = [&](const std::string& external, json& doc) {
+        esign_http::Response r = esign_http::request("GET", base + "/docs/" + pct_encode(external) + "/", auth, "");
+        if (r.status == 0) { error = r.error; return false; }
+        if (r.status != 200) { error = "provider answered HTTP " + std::to_string(r.status); return false; }
+        doc = json::parse(r.body, nullptr, false);
+        if (!doc.is_object()) { error = "provider returned invalid JSON"; return false; }
+        return true;
+    };
+    if (command == "create") {
+        json signer = p.value("signer", json::object());
+        json body = {{"name", p.value("name", "Documento")}, {"base64_pdf", p.value("pdf_b64", "")}, {"lang", "pt-br"},
+                     {"signers", json::array({json{{"name", signer.value("name", "")}, {"email", signer.value("email", "")}, {"auth_mode", "assinaturaTela"}}})}};
+        esign_http::Headers h = auth;
+        h.push_back({"Content-Type", "application/json"});
+        esign_http::Response r = esign_http::request("POST", base + "/docs/", h, body.dump());
+        if (r.status == 0) return fail(error, r.error);
+        if (r.status != 200 && r.status != 201) return fail(error, "provider answered HTTP " + std::to_string(r.status));
+        json doc = json::parse(r.body, nullptr, false);
+        std::string external = doc.is_object() && doc.value("token", json()).is_string() ? doc["token"].get<std::string>() : "";
+        std::string url;
+        if (doc.is_object() && doc.value("signers", json()).is_array() && !doc["signers"].empty() && doc["signers"][0].is_object() &&
+            doc["signers"][0].value("sign_url", json()).is_string())
+            url = doc["signers"][0]["sign_url"].get<std::string>();
+        if (external.empty() || url.rfind("https://", 0) != 0) return fail(error, "provider did not return a signing link");
+        return json{{"external_id", external}, {"sign_url", url}};
+    }
+    std::string external = p.value("external_id", "");
+    if (external.empty()) return fail(error, "missing field external_id");
+    if (command == "status") {
+        json doc;
+        if (!get_json(external, doc)) return json::object();
+        return json{{"state", core::esign_provider::zapsign_state(doc)}};
+    }
+    if (command == "fetch") {
+        json doc;
+        if (!get_json(external, doc)) return json::object();
+        // signed_file is a temporary link (60 minutes) and null until signing ends; it is fetched without credentials.
+        std::string url = doc.value("signed_file", json()).is_string() ? doc["signed_file"].get<std::string>() : "";
+        if (url.empty()) return fail(error, "signed file is not available yet");
+        esign_http::Response r = esign_http::request("GET", url, {}, "");
+        if (r.status == 0) return fail(error, r.error);
+        if (r.status != 200 || r.body.empty()) return fail(error, "signed file is not available yet");
+        return json{{"pdf_b64", core::base64::encode(r.body)}};
+    }
+    return fail(error, "unknown command");
+}
+
+// Runs one adapter command. Same signature the routes already use, so they do not change with the provider.
+inline json call(const std::string& command, const json& payload, std::string& error) {
+    error.clear();
+    std::string provider = payload.value("provider", "");
+    if (!valid_provider(provider)) return fail(error, "unknown provider");
+    if (provider == "zapsign") return zapsign_call(command, payload, error);
+    return fail(error, "provider is not implemented");
+}
+
+}  // namespace esign

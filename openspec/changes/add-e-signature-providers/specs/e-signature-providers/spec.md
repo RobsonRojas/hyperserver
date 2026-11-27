@@ -1,0 +1,166 @@
+## Purpose
+
+Permite que o dono de um site escolha um provedor de assinatura eletrônica e use esse provedor para colher assinaturas de documentos, guardando o resultado no CRM do site.
+
+## ADDED Requirements
+
+### Requirement: Escolha do provedor por site
+O sistema SHALL permitir que o dono do site selecione exatamente um provedor entre ZapSign, Clicksign, D4Sign, Autentique, DocuSign e gov.br, e SHALL recusar qualquer outro valor.
+
+#### Scenario: Dono seleciona um provedor
+- **WHEN** o dono salva o provedor "zapsign" com credenciais válidas
+- **THEN** a configuração fica ativa para o site e as solicitações seguintes usam esse provedor
+
+#### Scenario: Provedor desconhecido
+- **WHEN** o pedido traz um provedor fora da lista
+- **THEN** o sistema responde 422 e não altera a configuração
+
+#### Scenario: Outro usuário
+- **WHEN** quem não é o dono tenta ler ou alterar a configuração
+- **THEN** o sistema responde 403
+
+### Requirement: Credenciais protegidas
+O sistema SHALL guardar as credenciais do provedor cifradas com a chave do site e SHALL NOT devolvê-las em nenhuma resposta, log ou auditoria.
+
+#### Scenario: Leitura da configuração
+- **WHEN** o dono consulta a configuração
+- **THEN** a resposta informa o provedor, o ambiente e se há credencial salva, sem o valor
+
+#### Scenario: Chave do site rotacionada
+- **WHEN** a chave do site é rotacionada
+- **THEN** as credenciais continuam utilizáveis
+
+#### Scenario: Apagar o site
+- **WHEN** o site é apagado
+- **THEN** a configuração e as credenciais são removidas
+
+### Requirement: Solicitação de assinatura
+O sistema SHALL criar uma solicitação de assinatura vinculada a um registro do CRM a partir de um PDF e dos dados do signatário (nome e e-mail), chamar o provedor configurado e devolver o link de assinatura.
+
+#### Scenario: Solicitação criada
+- **WHEN** o dono ou um formulário do CRM pede a assinatura de um PDF para um signatário
+- **THEN** o provedor recebe o documento, a solicitação fica "pendente" e o link de assinatura é devolvido
+
+#### Scenario: Sem provedor configurado
+- **WHEN** o site não tem provedor ativo
+- **THEN** o sistema responde 409 com um código que indica provedor ausente
+
+#### Scenario: Provedor indisponível
+- **WHEN** a chamada ao provedor falha ou excede o tempo limite
+- **THEN** a solicitação fica em "erro", a falha é registrada sem dados do documento e o chamador recebe 502
+
+#### Scenario: Documento inválido
+- **WHEN** o arquivo não é um PDF ou excede o limite de tamanho
+- **THEN** o sistema responde 422 e não chama o provedor
+
+### Requirement: Estados da solicitação
+O sistema SHALL manter para cada solicitação um dos estados pendente, assinado, recusado, expirado ou erro, e SHALL permitir só transições válidas: de pendente para assinado, recusado, expirado ou erro, e nunca a partir de um estado final.
+
+#### Scenario: Assinatura concluída
+- **WHEN** o provedor informa que todos assinaram
+- **THEN** o estado passa para "assinado"
+
+#### Scenario: Evento fora de ordem
+- **WHEN** chega um evento "pendente" depois de "assinado"
+- **THEN** o estado continua "assinado"
+
+### Requirement: Webhook autêntico e idempotente
+O sistema SHALL receber o webhook de cada provedor em uma rota pública, SHALL verificar a autenticidade pelo mecanismo do provedor (segredo, assinatura ou consulta de volta à API) e SHALL tratar eventos repetidos sem efeito duplicado.
+
+#### Scenario: Evento autêntico
+- **WHEN** chega um webhook com verificação válida
+- **THEN** o estado da solicitação é atualizado e o evento entra na auditoria
+
+#### Scenario: Evento sem autenticidade
+- **WHEN** a verificação falha
+- **THEN** o sistema responde 401 e não altera nada
+
+#### Scenario: Evento repetido
+- **WHEN** o mesmo evento chega duas vezes
+- **THEN** o documento assinado é baixado e guardado uma única vez
+
+#### Scenario: Solicitação desconhecida
+- **WHEN** o webhook cita um documento que o sistema não conhece
+- **THEN** o sistema responde 404 sem criar registro
+
+### Requirement: Documento assinado no CRM
+Ao concluir, o sistema SHALL baixar o PDF assinado e o relatório de evidências do provedor, guardá-los como anexos cifrados do registro, com hash SHA-256, e SHALL registrar a conclusão na trilha de auditoria.
+
+#### Scenario: Anexos guardados
+- **WHEN** a solicitação passa para "assinado"
+- **THEN** o registro ganha o PDF assinado e o relatório como anexos, baixáveis só pelo dono
+
+#### Scenario: Falha no download
+- **WHEN** o provedor marca como assinado mas o download falha
+- **THEN** o estado fica "assinado", o sistema tenta de novo depois e o dono vê que o anexo está pendente
+
+#### Scenario: Cota de armazenamento
+- **WHEN** guardar os anexos excederia a cota do site
+- **THEN** o estado é mantido, os anexos não são guardados e a auditoria registra o motivo
+
+### Requirement: gov.br em modo manual
+O sistema SHALL oferecer o gov.br como provedor sem integração por API: o botão leva ao Assinador gov.br e o PDF assinado volta por upload, que o sistema SHALL validar como PDF com assinatura digital antes de marcar "assinado".
+
+#### Scenario: Upload de PDF assinado
+- **WHEN** o signatário envia um PDF com assinatura digital
+- **THEN** a solicitação passa para "assinado" e o arquivo vira anexo
+
+#### Scenario: PDF sem assinatura
+- **WHEN** o arquivo enviado não contém assinatura digital
+- **THEN** o sistema responde 422 e a solicitação continua "pendente"
+
+### Requirement: Retenção e exclusão
+O sistema SHALL apagar solicitações e anexos de assinatura junto com o registro do CRM (retenção, exclusão em lote e apagar o site).
+
+#### Scenario: Registro excluído
+- **WHEN** o registro do CRM é excluído
+- **THEN** suas solicitações e anexos de assinatura são removidos
+
+### Requirement: Documento do site
+O sistema SHALL guardar, por site, um PDF escolhido pelo dono, cifrado com a chave do site, e SHALL usá-lo como o documento que o botão de assinatura apresenta. O sistema SHALL devolver ao dono só o nome e o tamanho.
+
+#### Scenario: Dono envia o PDF
+- **WHEN** o dono envia um PDF válido dentro do limite de tamanho
+- **THEN** o documento fica guardado cifrado e o botão do site passa a estar disponível, se houver provedor
+
+#### Scenario: Arquivo que não é PDF
+- **WHEN** o dono envia um arquivo que não é PDF
+- **THEN** o sistema responde 422 e mantém o documento anterior
+
+#### Scenario: Remover o documento
+- **WHEN** o dono remove o documento
+- **THEN** o botão do site passa a aparecer indisponível
+
+### Requirement: Pedido público de assinatura
+O sistema SHALL aceitar o pedido de assinatura vindo do botão do site apenas com um token de uso único e curta duração, com o consentimento do visitante e com origem no próprio site, SHALL limitar a quantidade de pedidos por IP e por site em uma hora, e SHALL registrar o visitante como registro no CRM do site, com o consentimento.
+
+#### Scenario: Pedido válido
+- **WHEN** o visitante envia nome, e-mail, consentimento e um token válido
+- **THEN** o sistema cria o registro no CRM, inicia a solicitação no provedor e devolve só o link de assinatura e o estado
+
+#### Scenario: Token reutilizado ou forjado
+- **WHEN** o token já foi usado, expirou ou não foi emitido pelo sistema
+- **THEN** o sistema recusa o pedido e não chama o provedor
+
+#### Scenario: Sem consentimento
+- **WHEN** o visitante não aceita o uso dos dados
+- **THEN** o sistema responde 422 e não guarda nada
+
+#### Scenario: Limite por hora
+- **WHEN** o site já recebeu o máximo de pedidos na última hora
+- **THEN** o sistema responde 429 e registra a recusa na auditoria
+
+#### Scenario: Falha do provedor
+- **WHEN** o provedor falha
+- **THEN** o visitante recebe uma mensagem genérica, sem detalhes do provedor, e o dono vê a solicitação com estado "erro"
+
+### Requirement: Gestão no painel
+O painel SHALL permitir ao dono escolher o provedor e o ambiente, informar o token da API sem nunca exibi-lo de volta, escolher as páginas do botão, enviar o documento, ver o endereço do webhook e ver as solicitações de cada registro com o estado.
+
+#### Scenario: Salvar provedor
+- **WHEN** o dono salva o provedor com o token
+- **THEN** o painel mostra o endereço do webhook e não mostra o token
+
+#### Scenario: Solicitações no registro
+- **WHEN** o dono abre um registro com solicitações de assinatura
+- **THEN** o painel lista cada solicitação com o estado e indica quando o documento assinado ainda está sendo baixado

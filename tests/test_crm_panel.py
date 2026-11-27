@@ -41,7 +41,7 @@ class PanelTests(CrmBase):
         if not CHROME or not NODE:
             raise unittest.SkipTest("Chrome and Node are needed to drive the panel")
         cls.workdir = tempfile.mkdtemp(prefix="crm-panel-")
-        cls.proc = start_edge(PORT, cls.workdir, {})
+        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": "http://127.0.0.1:1", "IMPORT_ALLOW_LOOPBACK": "1"})  # a dead provider: requests end as "error"
         cls.addClassCleanup(stop_edge, cls.proc)
 
     @classmethod
@@ -129,6 +129,33 @@ class PanelTests(CrmBase):
         off = self.drive({"token": token, "off": {"domain": domain}})["steps"]
         self.assertIn("desligado", off["off_notice"])
         self.assertEqual(off["rows_when_off"], 1)          # records already received stay available to the owner
+
+    def test_owner_configures_the_signature_provider_and_document_in_the_panel(self):
+        import base64
+        token, domain, form, t = self.intake()
+        self.assertEqual(self.send(domain, form["id"], t, [("cv", "a.pdf", PDF)])[0], 202)
+        record = self.rows("SELECT id FROM crm_records WHERE site_domain = ?", (domain,))[0][0]
+        pdf_path = os.path.join(self.workdir, "Procuracao.pdf")
+        with open(pdf_path, "wb") as fh:
+            fh.write(PDF)
+        call("PUT", f"/api/sites/{domain}/crm/esign", {"provider": "zapsign", "env": "sandbox", "credentials": {"api_token": "tok"}}, token, port=PORT)
+        status, _ = call("POST", f"/api/sites/{domain}/crm/records/{record}/esign", {"pdf_b64": base64.b64encode(PDF).decode(), "signer": {"name": "Maria", "email": "m@example.com"}}, token, port=PORT)
+        self.assertEqual(status, 502)  # the request is kept as "error" so the owner sees it
+        out = self.drive({"token": token, "esign": {"domain": domain, "token": "panel-secret-token-1", "pdf_path": pdf_path, "record": True}})["steps"]
+        self.assertEqual(out["providers"], ["ZapSign", "Clicksign", "D4Sign", "Autentique", "DocuSign", "gov.br (manual)"])
+        self.assertIn("Nenhum documento", out["doc_state_before"])
+        self.assertTrue(out["token_is_password"])
+        self.assertTrue(out["webhook"].endswith(call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]["webhook_path"]))
+        self.assertEqual(out["token_after_save"], "")
+        self.assertFalse(out["token_in_page"])
+        self.assertIn("Procuracao", out["doc_state_after"])
+        cfg = call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]
+        self.assertEqual((cfg["provider"], cfg["has_credentials"]), ("zapsign", True))
+        self.assertNotIn("panel-secret-token-1", json.dumps(cfg))
+        page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertIn("data-esign-open", page)
+        self.assertIn("Erro", out["request_text"])
+        self.assertEqual([r["state"] for r in call("GET", f"/api/sites/{domain}/crm/records/{record}", token=token, port=PORT)[1]["record"]["esign"]], ["error"])
 
     def test_whole_flow_from_the_site_to_the_owner_download(self):
         """The use case of the template: the owner sets up, a lead picks a button, fills the form with a file, the owner reads it."""

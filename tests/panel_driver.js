@@ -52,8 +52,8 @@ function wsUrl() {
   const waitFor = async (expression, label, ms = 15000) => {
     const end = Date.now() + ms;
     while (Date.now() < end) { try { if (await evaluate(expression)) return true; } catch (e) { /* page navigating */ } await sleep(150); }
-    const seen = await evaluate("location.href + ' | ' + document.body.innerText.slice(0, 300).replace(/\\s+/g, ' ')").catch(() => "(page not readable)");
-    throw new Error("timeout waiting for " + label + "; page shows: " + seen);
+    const seen = await evaluate("location.href + ' | ' + document.body.innerText.slice(0, 1200).replace(/\\s+/g, ' ')").catch(() => "(page not readable)");
+    throw new Error("timeout waiting for " + label + "; page shows: " + seen + (errors.length ? " | browser errors: " + errors.join(" ; ").slice(0, 600) : ""));
   };
   await send("Runtime.enable");
   await send("Page.enable");
@@ -131,6 +131,42 @@ function wsUrl() {
     await go("/crm/" + scenario.on.domain, "!!document.querySelector('[data-testid=crm-screen]')", "crm screen");
     await waitFor("document.querySelectorAll('[data-record]').length > 0", "records");
     out.steps.notice_when_on = await evaluate("!!document.querySelector('[data-testid=crm-off-notice]')");
+  }
+
+  if (scenario.esign) {
+    const sc = scenario.esign;
+    await go("/crm/" + sc.domain, "!!document.querySelector('[data-testid=crm-screen]')", "crm screen");
+    await click('[data-tab="esign"]');
+    await waitFor("!!document.querySelector('[data-testid=crm-esign] [data-field=provider]')", "esign tab");
+    out.steps.providers = await evaluate("[...document.querySelectorAll('[data-field=provider] option')].map(o => o.textContent)");
+    out.steps.doc_state_before = await evaluate("document.querySelector('[data-testid=esign-doc-state]').innerText");
+    const set = (field, value) => evaluate(`(() => { const el = document.querySelector('[data-field=${field}]'); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input')); return true; })()`);
+    await set("provider", "zapsign");
+    out.steps.token_is_password = await evaluate("document.querySelector('[data-field=token]').type === 'password'");
+    await set("token", sc.token);
+    await set("pages", "index.html");
+    await click('[data-action="esign-save"]');
+    await waitFor("!!document.querySelector('[data-testid=esign-webhook]')", "webhook address");
+    out.steps.webhook = await evaluate("document.querySelector('[data-testid=esign-webhook]').innerText");
+    await sleep(500);
+    out.steps.token_after_save = await evaluate("document.querySelector('[data-field=token]').value");
+    out.steps.token_in_page = await evaluate(`document.documentElement.innerHTML.includes(${JSON.stringify(sc.token)})`);
+    // The file input is filled the way a person would: through the browser's file chooser.
+    const root = await send("DOM.getDocument", {});
+    const node = await send("DOM.querySelector", { nodeId: root.result.root.nodeId, selector: "[data-field=document]" });
+    await send("DOM.setFileInputFiles", { nodeId: node.result.nodeId, files: [sc.pdf_path] });
+    await waitFor("document.querySelector('[data-testid=esign-doc-state]').innerText.includes('KB') || document.querySelector('[data-testid=esign-doc-state]').innerText.includes(' B')", "document saved");
+    out.steps.doc_state_after = await evaluate("document.querySelector('[data-testid=esign-doc-state]').innerText");
+    if (sc.record) {
+      await click('[data-tab="records"]');
+      await waitFor("!!document.querySelector('[data-action=open]')", "a record row");
+      await sleep(1500);  // the tab shows the rows it already had while it reloads them; reloading closes an open detail
+      await click('[data-action="open"]');
+      await waitFor("!!document.querySelector('[data-testid=crm-attachments]')", "record detail");
+      out.steps.detail_text = await evaluate("document.querySelector('[data-testid=crm-attachments]').parentElement.innerText");
+      await waitFor("!!document.querySelector('[data-testid=crm-esign-requests] [data-esign-request]')", "request row");
+      out.steps.request_text = await evaluate("document.querySelector('[data-testid=crm-esign-requests]').innerText");
+    }
   }
 
   out.errors = errors;

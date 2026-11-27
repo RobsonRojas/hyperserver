@@ -83,7 +83,7 @@ def site_file(crm_dir, domain):
     return os.path.join(crm_dir, hashlib.sha256(("crm-site|" + domain).encode()).hexdigest()[:32] + ".sqlite")
 
 
-def start_edge(port, workdir, env_extra, key=KEY1):
+def start_edge(port, workdir, env_extra, key=KEY1, log_path=None):
     env = dict(os.environ, EDGE_PORT=str(port), EDGE_DEV_MODE="1", DEPLOY_SECRET="crm-test-secret", EDGE_RATE_LIMIT_MAX="1000",
                LLM_ENABLED="false", ADMIN_USERNAME=ADMIN[0], ADMIN_PASSWORD=ADMIN[1], CRM_DATA_DIR=os.path.join(workdir, "crm"),
                LEAD_RETENTION_INTERVAL_SECONDS="2")
@@ -91,7 +91,8 @@ def start_edge(port, workdir, env_extra, key=KEY1):
     if key:
         env["CRM_MASTER_KEY"] = key
     env.update(env_extra)
-    proc = subprocess.Popen([BINARY], cwd=workdir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
+    log = open(log_path, "wb") if log_path else subprocess.DEVNULL
+    proc = subprocess.Popen([BINARY], cwd=workdir, env=env, stdout=log, stderr=subprocess.STDOUT if log_path else subprocess.DEVNULL, preexec_fn=os.setsid)
     deadline = time.time() + 10
     while time.time() < deadline:
         try:

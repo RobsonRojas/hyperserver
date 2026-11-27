@@ -393,6 +393,24 @@ banco da plataforma (tabelas `crm_records` e `crm_rec_index`, isoladas por `site
 
 Pendente em produção: gerar a chave, ligar, enviar um formulário real e conferir que as colunas `data`, `notes` e `meta` de `crm_records` estão cifradas.
 
+### Assinatura de documentos (change add-e-signature-providers)
+
+O dono do site escolhe um provedor em **CRM → Assinatura**, informa o token da API (guardado cifrado pela chave do site; o painel
+nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje só o **ZapSign** tem adaptador.
+
+- **Migração `038_esign.sql`**: em SQLite o edge aplica ao subir. **Em Postgres rode `ops/pg_migrate.py migrate` antes de reiniciar o edge novo.**
+- **Webhook**: o painel mostra o endereço (`/api/esign/webhook/<domínio>/<segredo>`). O dono o cola no painel do provedor
+  (no ZapSign: Configurações > Integrações > API; depende do plano). O segredo está no caminho porque o ZapSign não assina os eventos;
+  o corpo do evento só indica qual documento mudou e o estado é sempre confirmado na API do provedor. Se o endereço vazar,
+  reconfigure o provedor com o endereço novo: troque a chave do site (`rotate-key`) não muda o segredo, que vem da chave de índice.
+- **Rede**: o edge chama o provedor diretamente (C++, sem Python); precisa de saída HTTPS para o provedor (`api.zapsign.com.br`; sandbox em `sandbox.api.zapsign.com.br`, a confirmar na conta).
+  O ZapSign devolve o PDF assinado por um link que vale 60 minutos; o edge baixa na hora e, se falhar, tenta de novo (`ESIGN_RECONCILE_SECONDS`).
+- **Limites** (`edge.env`; ver `.env.example`): `ESIGN_SITE_HOURLY` (30) pedidos por site por hora, porque cada clique gasta a cota do dono
+  no provedor; `ESIGN_TOKEN_SECONDS` (600) vida do token de uso único do botão.
+- **Dados**: o visitante vira um registro do CRM (formulário "esign") com o consentimento; o PDF assinado vira anexo desse registro e entra
+  na cota de anexos do site. Backup do banco inclui as credenciais cifradas: guarde a `CRM_MASTER_KEY` junto.
+- **Depois do deploy**: `rerender-all` para os sites existentes não é necessário; o botão só aparece nos sites cujo dono configurou o provedor.
+
 ### Anexos nos formulários do CRM (change add-two-screen-intake-template)
 
 Um formulário pode ter campos do tipo `file`. Os arquivos ficam na tabela `crm_attachments`, com **nome e conteúdo cifrados**

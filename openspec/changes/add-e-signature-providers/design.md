@@ -1,0 +1,47 @@
+## Context
+
+Ver `proposal.md`. O CRM do site já cifra registros e anexos com a DEK do site (`crm.h`), valida upload e tem trilha de auditoria encadeada. O motor de sites (`ai-landing-engine`) gera páginas estáticas, então o botão precisa de uma rota dinâmica no edge para criar solicitações. As APIs dos provedores diferem em autenticação, formato do documento e webhooks.
+
+## Goals / Non-Goals
+
+**Goals:**
+- Um contrato único de adaptador, para trocar de provedor sem mudar páginas, botão ou CRM.
+- Segredos nunca no navegador, no repositório ou nos logs.
+- Seguir o padrão existente de anexos, cota, auditoria e exclusão.
+
+**Non-Goals:**
+- Gerar o PDF da procuração (outra change).
+- Assinatura qualificada própria ou e-Notariado.
+- Cobrança ou contratação de provedores.
+
+## Decisions
+
+1. **Adaptadores em C++, dentro do edge.** Cada adaptador é código C++ (`esign.h`, `esign_http.h`, `core/esign_provider.h`) que chama a API do provedor por HTTPS e devolve o resultado ao código das rotas. O cliente HTTP reaproveita as defesas do `import_fetch.h` (endereço verificado antes de conectar, sem segunda resolução de DNS, certificado verificado) e acrescenta o que uma chamada de provedor precisa: método e corpo, cabeçalho `Authorization`, respostas de até 20 MB e nenhum redirecionamento. As credenciais decifradas nunca saem do processo do edge. Os erros são frases fixas, sem corpo de resposta, cabeçalho ou credencial. Uma primeira versão usou um cliente Python chamado por processo (como o Stripe); foi trocada por C++ para manter o segredo no processo e evitar o custo de abrir um interpretador por chamada. Contrato: `create(pdf, signer) → {external_id, sign_url}`, `status(external_id) → state`, `fetch(external_id) → {pdf}` e `parse-webhook(body) → external_id`, sem rede. Os pontos puros (mapa de estados, leitura do webhook) ficam em `core/esign_provider.h`, com teste unitário.
+2. **Autenticidade do webhook.** O corpo do webhook é só uma dica de qual documento mudou (`parse-webhook`); o estado vem sempre de `status`, consultado na API do provedor com as credenciais do site. Onde o provedor também assina o evento, verificar o HMAC antes. Nunca confiar no corpo do webhook sozinho.
+3. **Credenciais**: JSON cifrado com a DEK do site (AAD `esign:<site>`), na mesma rotação de chave do CRM. Alternativa: variáveis de ambiente globais, descartada porque cada dono tem a sua conta.
+4. **Botão**: HTML estático fixo mais um script pequeno. Ele chama `POST /esign/<domínio>/request` e abre o `sign_url` devolvido. Token de uso único por clique, para impedir duplicidade e abuso; limite de taxa por IP.
+5. **Solicitação ligada ao registro do CRM.** Reaproveita `crm_attachments` para o PDF assinado e o relatório (`kind` novo `signed` e `evidence`), então cota, download protegido e exclusão já valem.
+6. **gov.br manual**: o adaptador devolve a URL do Assinador gov.br e aceita o PDF de volta por upload. A conferência verifica que o PDF tem assinatura digital (dicionário `/Sig`, `ByteRange`); a verificação criptográfica completa fica para depois, e o estado deixa isso explícito.
+7. **Máquina de estados** em uma única função de transição, usada por webhook, polling de reconciliação e upload gov.br. Estados finais não mudam.
+8. **Reconciliação**: tarefa periódica consulta solicitações pendentes há mais de N minutos, para cobrir webhook perdido, e baixa anexos pendentes.
+
+9. **Documento fixo por site (opção 1).** O dono envia um PDF; o botão sempre assina esse modelo. O PDF fica cifrado em `esign_documents`. Gerar o PDF a partir dos dados do formulário fica para outra change.
+10. **Registro do visitante.** O botão cria um registro no CRM com `form_id` "esign" (nome, e-mail e o consentimento), para que o PDF assinado tenha onde ficar anexado e o dono veja quem pediu. O painel dá a esse registro uma definição de campos própria.
+11. **Defesas do endpoint público.** Origem do próprio site, token de uso único (HMAC com `DEPLOY_SECRET`, lembrado em `crm_recent`), limite por IP do roteador e teto por site por hora (`ESIGN_SITE_HOURLY`, padrão 30), porque cada pedido gasta a cota do provedor do dono.
+
+## Risks / Trade-offs
+
+- [APIs mudam ou divergem da documentação] → Adaptadores isolados, com cliente HTTP simulado nos testes e sandbox de cada provedor na validação manual.
+- [Webhook forjado] → Decisão 2.
+- [Vazamento de credencial] → Cifra, ausência em respostas e logs, teste que procura o segredo nas saídas.
+- [Dados pessoais no PDF (CPF, RG)] → Mesmo tratamento cifrado dos anexos; sem cópia em logs; retenção do registro.
+- [Seis adaptadores é muito para uma entrega] → Entregar ZapSign primeiro e o contrato validado por ele; os demais seguem o mesmo contrato, um por vez.
+- [Chamada ao provedor bloqueia o edge] → Tempo limite curto e execução fora da thread principal de requisições.
+
+## Migration Plan
+
+Nova migração só adiciona tabelas. Sem provedor configurado nada muda nos sites existentes. Reverter é desligar o provedor e remover o botão das páginas.
+
+## Open Questions
+
+- Qual formato o DocuSign aceita para documentos sem conta de empresa (OAuth JWT ou código de autorização)? Pode ser decidido ao implementar esse adaptador, sem mudar o contrato.

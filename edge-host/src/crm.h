@@ -600,9 +600,12 @@ inline int delete_ids(store::Handle db, const std::string& domain, const std::ve
         Stmt a(db, "DELETE FROM crm_rec_index WHERE site_domain = ? AND record_id = ?");
         Stmt b(db, "DELETE FROM crm_records WHERE site_domain = ? AND id = ?");
         Stmt f(db, "DELETE FROM crm_attachments WHERE site_domain = ? AND record_id = ?");
-        if (!a || !b || !f) return -1;
+        Stmt g(db, "DELETE FROM esign_requests WHERE site_domain = ? AND record_id = ?");
+        if (!a || !b || !f || !g) return -1;
         f.text(1, domain); f.text(2, id);
         if (!f.run()) return -1;
+        g.text(1, domain); g.text(2, id);
+        if (!g.run()) return -1;
         a.text(1, domain); a.text(2, id); a.step();
         b.text(1, domain); b.text(2, id);
         if (!b.run()) return -1;
@@ -707,6 +710,48 @@ inline long long rotate_site_key(store::Handle main_db, const std::string& domai
         }
         if (!tx.commit()) { error = "could not commit a batch"; return -1; }
     }
+    // Provider credentials (openspec: add-e-signature-providers, 1.2) are sealed with the same key.
+    {
+        char want[8];
+        std::snprintf(want, sizeof(want), "%02X", k.next_gen);
+        std::string blob;
+        {
+            Stmt s(main_db, "SELECT creds FROM esign_providers WHERE site_domain = ? AND " + store::sql::blob_byte_hex("creds", 2) + " <> ?");
+            if (!s) { error = "database error"; return -1; }
+            s.text(1, domain); s.text(2, want);
+            if (s.row()) blob = s.col_blob(0);
+        }
+        if (!blob.empty()) {
+            std::string plain, fresh;
+            if (!open_part(k, domain, "", "", "esign-creds", blob, plain)) { error = "provider credentials could not be decrypted"; return -1; }
+            if (!seal_part(k, domain, "", "", "esign-creds", plain, fresh)) { error = "encryption failed"; return -1; }
+            Stmt u(main_db, "UPDATE esign_providers SET creds = ? WHERE site_domain = ?");
+            if (!u) { error = "database error"; return -1; }
+            u.blob(1, fresh); u.text(2, domain);
+            if (!u.run()) { error = "could not store re-encrypted credentials"; return -1; }
+        }
+    }
+    // The site's signature document (openspec: add-e-signature-providers, 4.0) follows the key too.
+    {
+        char want[8];
+        std::snprintf(want, sizeof(want), "%02X", k.next_gen);
+        std::string name_blob, data_blob;
+        {
+            Stmt s(main_db, "SELECT name, data FROM esign_documents WHERE site_domain = ? AND " + store::sql::blob_byte_hex("data", 2) + " <> ?");
+            if (!s) { error = "database error"; return -1; }
+            s.text(1, domain); s.text(2, want);
+            if (s.row()) { name_blob = s.col_blob(0); data_blob = s.col_blob(1); }
+        }
+        if (!data_blob.empty()) {
+            std::string name_plain, data_plain, name_new, data_new;
+            if (!open_part(k, domain, "", "", "esign-docname", name_blob, name_plain) || !open_part(k, domain, "", "", "esign-doc", data_blob, data_plain)) { error = "the signature document could not be decrypted"; return -1; }
+            if (!seal_part(k, domain, "", "", "esign-docname", name_plain, name_new) || !seal_part(k, domain, "", "", "esign-doc", data_plain, data_new)) { error = "encryption failed"; return -1; }
+            Stmt u(main_db, "UPDATE esign_documents SET name = ?, data = ? WHERE site_domain = ?");
+            if (!u) { error = "database error"; return -1; }
+            u.blob(1, name_new); u.blob(2, data_new); u.text(3, domain);
+            if (!u.run()) { error = "could not store the re-encrypted document"; return -1; }
+        }
+    }
     // Promote: the old current key stays as `prev` for values written by a worker that had loaded the old key.
     std::string old_wrapped, next_wrapped;
     {
@@ -764,7 +809,7 @@ inline int rewrap_all(store::Handle main_db, int& unreadable) {
 inline bool erase_site(store::Handle main_db, const std::string& domain) {
     Tx tx(main_db);
     if (!tx.ok) return false;
-    for (const char* sql : {"DELETE FROM crm_attachments WHERE site_domain = ?", "DELETE FROM crm_rec_index WHERE site_domain = ?", "DELETE FROM crm_records WHERE site_domain = ?",
+    for (const char* sql : {"DELETE FROM esign_requests WHERE site_domain = ?", "DELETE FROM esign_providers WHERE site_domain = ?", "DELETE FROM esign_documents WHERE site_domain = ?", "DELETE FROM crm_attachments WHERE site_domain = ?", "DELETE FROM crm_rec_index WHERE site_domain = ?", "DELETE FROM crm_records WHERE site_domain = ?",
                             "DELETE FROM crm_sites WHERE site_domain = ?", "DELETE FROM crm_forms WHERE site_domain = ?"}) {
         Stmt d(main_db, sql);
         if (!d) return false;

@@ -14,6 +14,7 @@ from __future__ import annotations
 import site_compression
 import lead_form
 import crm_forms
+import esign_button
 import release_store
 import seo
 import badge
@@ -261,6 +262,8 @@ def render_site(name: str, domain: str, data: dict) -> dict[str, str]:
     pages = lead_form.inject(domain, data, pages)
     # CRM forms when the owner enabled the CRM (add-crm-module).
     pages = crm_forms.inject(domain, data, pages)
+    # E-signature button when the owner picked a provider (add-e-signature-providers).
+    pages = esign_button.inject(domain, data, pages)
     # Platform badge for plans without removal (add-powered-by-badge), before SEO so its link is in the sitemap pass.
     pages = share.apply(domain, data, pages)
     # GTM and Meta Pixel behind a consent notice (add-tracking-integrations-and-seo).
@@ -432,6 +435,16 @@ def set_crm(site_dir: str, state: dict) -> dict:
     return result
 
 
+def set_esign(site_dir: str, state: dict) -> dict:
+    """Saves where the e-signature button goes and whether it is usable, and publishes the site again."""
+    data = read_site_data(site_dir)
+    cleaned = esign_button.normalize_state(state)
+    data.setdefault("site", {})["esign"] = cleaned
+    result = publish_rerender(site_dir, data)
+    result["esign"] = cleaned
+    return result
+
+
 def set_seo(site_dir: str, settings: dict) -> dict:
     """Saves the owner's SEO settings in the site data and publishes the site again."""
     data = read_site_data(site_dir)
@@ -545,6 +558,10 @@ def _cli(argv: list[str] | None = None) -> int:
     p_crm.add_argument("--site-dir", required=True)
     p_crm.set_defaults(func=lambda a: _cmd_crm_set(a))
 
+    p_esign = sub.add_parser("esign-set", help="save the e-signature button state (JSON on stdin) and re-render")
+    p_esign.add_argument("--site-dir", required=True)
+    p_esign.set_defaults(func=lambda a: _cmd_esign_set(a))
+
     p_crm_t = sub.add_parser("crm-templates", help="print the CRM form template catalog as JSON")
     p_crm_t.set_defaults(func=lambda a: _cmd_crm_templates(a))
 
@@ -621,6 +638,18 @@ def _cmd_form_set(args) -> int:
 
     try:
         result = set_form(args.site_dir, json.load(sys.stdin))
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 3
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_esign_set(args) -> int:
+    import json
+
+    try:
+        result = set_esign(args.site_dir, json.load(sys.stdin))
     except ValueError as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         return 3

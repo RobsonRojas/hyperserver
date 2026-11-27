@@ -36,6 +36,7 @@
 #include "growth.h"
 #include "reports.h"
 #include "crm.h"
+#include "esign.h"
 #include "models.h"
 #include "core/host_routing.h"
 #include "core/multipart.h"
@@ -5079,6 +5080,23 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         size_t slash = rest.find('/');
         if (slash == std::string::npos || rest.find('/', slash + 1) != std::string::npos) { crm_not_found(sock); return true; }
         handle_crm_submit(sock, rest.substr(0, slash), rest.substr(slash + 1), body, content_type, client_ip, origin, referer, accept, user_agent);
+        return true;
+    }
+    // Public button endpoints of the e-signature module: /api/esign/<domain>/{token,request}.
+    if (path.rfind("/api/esign/", 0) == 0 && path.rfind("/api/esign/webhook/", 0) != 0 && (method == "GET" || method == "POST")) {
+        std::string rest = path.substr(11);
+        size_t slash = rest.find('/');
+        if (slash == std::string::npos || rest.find('/', slash + 1) != std::string::npos) { crm_not_found(sock); return true; }
+        if (limited("esign")) { api::error(sock, 429, "too many requests, try again later"); return true; }
+        handle_esign_public(sock, rest.substr(0, slash), rest.substr(slash + 1), method, payload, client_ip, origin, referer, user_agent);
+        return true;
+    }
+    // E-signature provider webhook (openspec: add-e-signature-providers): public, guarded by the site's secret path.
+    if (path.rfind("/api/esign/webhook/", 0) == 0 && method == "POST") {
+        std::string rest = path.substr(19);
+        size_t slash = rest.find('/');
+        if (slash == std::string::npos || rest.find('/', slash + 1) != std::string::npos) { crm_not_found(sock); return true; }
+        handle_esign_webhook(sock, rest.substr(0, slash), rest.substr(slash + 1), body);
         return true;
     }
     // CSP violation reports (openspec: enforce-csp-policy): public, aggregate counts only.

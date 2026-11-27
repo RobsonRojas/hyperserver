@@ -151,6 +151,15 @@ vê os contatos, baixa os anexos e muda o status. Para usar: crie o site com o t
 
 Testes: `python3 -m unittest tests.test_crm_attachments tests.test_crm_panel` (precisa do `edge_host` compilado; o segundo também de Chrome e Node).
 
+## Assinatura de documentos
+
+O dono escolhe um provedor de assinatura eletrônica (ZapSign hoje; Clicksign, D4Sign, Autentique, DocuSign e gov.br estão planejados na
+change `add-e-signature-providers`), envia o PDF e o site ganha o botão padronizado "Assinar documento". Quem clica informa nome, e-mail e
+consentimento e é levado ao assinador do provedor; o PDF assinado volta ao CRM como anexo. Configuração e operação: `ops/DEPLOY.md`
+(seção "Assinatura de documentos").
+
+Testes: `python3 -m unittest tests.test_esign` e `ctest` em `edge-host` (`test_esign_provider`, `test_esign_state`, `test_base64`) (o primeiro precisa do `edge_host` compilado e, para o botão, de Chrome e Node).
+
 ## Domínios customizados
 
 Um domínio só é servido depois que o dono publica um registro TXT `_superserver.<domínio>` com o token retornado pela API (`GET /api/domains`) e o verifica. Ver [ops/DOMAINS.md](ops/DOMAINS.md) para o fluxo, a carência dos domínios antigos e o rollout. Segredos e variáveis de ambiente: [ops/SECRETS.md](ops/SECRETS.md).
