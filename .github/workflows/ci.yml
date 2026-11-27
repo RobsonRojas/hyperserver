@@ -131,6 +131,9 @@ jobs:
           if PG_LOG_CMD="docker logs --since $(date +%s -d '-2 minutes') pg" tests/pg_log_gate.sh; then
             echo "the log gate passed on a log that contains an unexpected error: it is not reading the log"; exit 1
           fi
+          # The suite gate reads the log from the epoch second it starts. Let that second pass, or the deliberate error above
+          # (logged a moment ago, in the same second) is counted as an unexpected one.
+          sleep 3
 
       # PG_LOG_CMD makes the run fail on any unexpected ERROR in the server log. @SINCE@ is the start of the run (epoch).
       - name: The whole platform suite with the edge on Postgres (isolated schema per test process)
