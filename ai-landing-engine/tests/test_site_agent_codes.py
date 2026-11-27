@@ -16,7 +16,7 @@ import llm_adapter  # noqa: E402
 
 class AgentErrorCodes(unittest.TestCase):
     def run_cli(self, instruction):
-        args = mock.Mock(site_dir=self.tmp, instruction=instruction)
+        args = mock.Mock(site_dir=self.tmp, instruction=instruction, customization_mode=None)
         out = io.StringIO()
         with redirect_stdout(out):
             rc = site_agent._cmd_apply(args)
