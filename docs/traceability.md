@@ -90,3 +90,8 @@ faltar entrada.
 | Static Customizer Inventory | map-uploaded-sites-to-customizer | `ai-landing-engine/site_agent.py`, `edge-host/src/routes.h` | `ai-landing-engine/tests/test_uploaded_static_agent.py`, `tests/test_site_upload.py`, `tests/test_platform_api.py` |
 | Explicit Customizer Routing | map-uploaded-sites-to-customizer | `ai-landing-engine/site_agent.py`, `edge-host/src/routes.h` | `ai-landing-engine/tests/test_uploaded_static_agent.py`, `tests/test_site_upload.py`, `tests/test_platform_api.py` |
 | www DNS check | add-www-alias-for-custom-domains | `edge-host/src/routes.h` (`handle_domain_www_check`), `admin-panel/index.html` | `edge-host/tests/test_domain_verify.cpp` |
+| Batch cost forecast | add-pseo-cost-calculator | `pseo/src/main.cpp` (`estimate`), `pseo/src/pipeline.h` (`estimate_batch`) | `pseo/tests/test_pipeline.cpp` |
+| Token price resolution | add-pseo-cost-calculator | `pseo/src/price.h` | `pseo/tests/test_price.cpp` |
+| Price provenance | add-pseo-cost-calculator | `pseo/src/price.h` (`describe_price`, `price_warning`), `pseo/src/main.cpp` | `pseo/tests/test_price.cpp` |
+| Consistent cost cap | add-pseo-cost-calculator | `pseo/src/pipeline.h`, `pseo/src/price.h` | `pseo/tests/test_pipeline.cpp`, `pseo/tests/test_price.cpp` |
+| Token accounting in generation | add-pseo-cost-calculator | `pseo/src/pipeline.h`, `pseo/src/main.cpp` | `pseo/tests/test_pipeline.cpp` |
