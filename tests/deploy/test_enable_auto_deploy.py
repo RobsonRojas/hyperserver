@@ -63,6 +63,15 @@ class EnableAutoDeploy(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("not an admin", r.stderr)
 
+    def test_without_gh_the_dry_run_says_it_would_install_it(self):
+        os.remove(os.path.join(self.tmp, "gh"))
+        e = dict(os.environ, PATH="/usr/bin:/bin", REPO="owner/name")
+        if subprocess.run(["sh", "-c", "command -v gh"], env=e, capture_output=True).returncode == 0:
+            self.skipTest("a system gh is installed")
+        r = subprocess.run(["bash", SCRIPT, "--dry-run"], capture_output=True, text=True, env=e, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cli.github.com", r.stdout)
+
     def test_unknown_option_is_refused(self):
         self.assertNotEqual(self.run_script("--nope").returncode, 0)
 

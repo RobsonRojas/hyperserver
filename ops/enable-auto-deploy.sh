@@ -67,13 +67,32 @@ as_root_ro() {
   if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
 
+# Installs the GitHub CLI from the official apt repository (Debian/Ubuntu) when it is missing.
+install_gh() {
+  command -v apt-get >/dev/null || die "gh not found and this is not a Debian/Ubuntu host: install the GitHub CLI by hand (https://cli.github.com)"
+  log "gh not found: installing the GitHub CLI from cli.github.com"
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '  (dry-run) add the cli.github.com apt repository and: apt-get install -y gh\n'
+    printf '\nThe rest of the plan needs gh. Install it (rerun without --dry-run, or: sudo apt install gh), run `gh auth login`, then repeat --dry-run.\n'
+    exit 0
+  fi
+  as_root mkdir -p -m 755 /etc/apt/keyrings
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | as_root tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
+  as_root chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+    | as_root tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+  as_root apt-get update -y
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y gh
+  command -v gh >/dev/null || die "gh install failed"
+}
+
 # ---- 1. preflight -------------------------------------------------------------------------------------------------
 preflight() {
   log "1/8 preflight"
-  command -v gh >/dev/null   || die "gh not found: install the GitHub CLI and run 'gh auth login'"
   command -v curl >/dev/null || die "curl not found"
+  command -v gh >/dev/null   || install_gh
   command -v git >/dev/null  || die "git not found"
-  gh auth status >/dev/null 2>&1 || die "gh is not logged in: run 'gh auth login' (scopes: repo, workflow)"
+  gh auth status >/dev/null 2>&1 || die "gh is not logged in: run 'gh auth login' (scopes: repo, workflow), or export GH_TOKEN with a token that has them, then run this script again"
   if [ "$(id -u)" -ne 0 ] && [ "$DRY_RUN" != 1 ]; then sudo -v || die "this script needs sudo"; fi
 
   if [ -z "${REPO:-}" ]; then
