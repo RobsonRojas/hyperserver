@@ -11,6 +11,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import shutil as _shutil
 import subprocess
 import shutil
@@ -18,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -1259,6 +1261,12 @@ class EsignTests(CrmBase):
         c.update(over)
         return c
 
+    @staticmethod
+    def ds_logins(integration):
+        """Token exchanges made with this integration key. The reconciliation of pending requests left by other tests logs in
+        in the background with their own keys, so the global counter cannot be used."""
+        return len([j for j in DsStub.jwts if j["claims"]["iss"] == integration])
+
     def ds_site(self):
         token, domain, record = self.mk(provider=False)
         status = self.configure(token, domain, provider="docusign", credentials=self.ds_creds(), pages=["index.html"])
@@ -1297,15 +1305,22 @@ class EsignTests(CrmBase):
         self.assertEqual((view["returnUrl"], view["email"], view["userName"], view["clientUserId"]), (f"https://{domain}/", "maria@example.com", "Maria Souza", "1000"))
 
     def test_81_docusign_reuses_the_token_and_recovers_from_a_401(self):
-        token, domain, record = self.ds_site()
+        token, domain, record = self.mk(provider=False)
+        # A key pair and an integration key of their own: the edge keeps sessions in memory across tests, and an earlier test may
+        # already hold one for ds_creds().
+        pem, _ = _make_rsa_pair()
+        mine = str(uuid.uuid4())
+        DsStub.lenient = True
+        self.assertEqual(self.configure(token, domain, provider="docusign", credentials=self.ds_creds(private_key=pem, integration_key=mine), pages=["index.html"])[0], 200)
+        self.set_document(token, domain)
         for _ in range(12):
             self.assertEqual(self.request(token, domain, record)[0], 201)
         # The edge serves with 4 worker processes and each keeps its own in-memory session: at most one login per worker.
-        self.assertTrue(0 < DsStub.token_posts <= 4, f"{DsStub.token_posts} token exchanges for 12 requests")
-        before = DsStub.token_posts
+        self.assertTrue(0 < self.ds_logins(mine) <= 4, f"{self.ds_logins(mine)} token exchanges for 12 requests")
+        before = self.ds_logins(mine)
         DsStub.reject_next_api_with_401 = True
         self.assertEqual(self.request(token, domain, record)[0], 201)       # one 401, then a fresh token and the call again
-        self.assertIn(DsStub.token_posts - before, (1, 2))
+        self.assertIn(self.ds_logins(mine) - before, (1, 2))
 
     def test_82_docusign_missing_consent_is_a_failure_that_hides_details(self):
         token, domain, record = self.ds_site()
@@ -1388,12 +1403,13 @@ class EsignTests(CrmBase):
     def test_89_docusign_never_sends_the_token_to_an_address_outside_docusign(self):
         token, domain, record = self.mk(provider=False)
         pem2, _ = _make_rsa_pair()          # a key pair of its own: no cached session can answer for it
-        self.assertEqual(self.configure(token, domain, provider="docusign", credentials=self.ds_creds(private_key=pem2), pages=["index.html"])[0], 200)
+        mine = str(uuid.uuid4())
+        self.assertEqual(self.configure(token, domain, provider="docusign", credentials=self.ds_creds(private_key=pem2, integration_key=mine), pages=["index.html"])[0], 200)
         DsStub.lenient = True
         DsStub.evil_base = True
         status, _ = self.request(token, domain, record)
         self.assertEqual(status, 502)
-        self.assertEqual(DsStub.token_posts, 1, "the login happened and userinfo answered with a foreign host")
+        self.assertEqual(self.ds_logins(mine), 1, "the login happened and userinfo answered with a foreign host")
         # (status polls of other tests' pending requests may run in the background; nothing may be created for this one)
         self.assertEqual([c for c in DsStub.calls if c[0] in ("POST", "PUT")], [], "no API call may be made to an address outside docusign.net")
         DsStub.evil_base = False
@@ -1559,6 +1575,70 @@ class EsignTests(CrmBase):
         self.assertEqual(steps["message"], "Documento assinado recebido. Obrigado!")
         self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "signed")
         self.assertEqual(out["opened"], [])
+
+    # ---- uploaded static sites (the owner's own HTML gets the same button) ----
+
+    STATIC_PAGE = ("<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>Procuração</title></head><body>"
+                   "<main><h1>Procuração</h1><p>Texto do próprio dono do site.</p></main><footer>rodapé</footer></body></html>")
+
+    def static_site(self, html=None):
+        username = "st" + uuid.uuid4().hex[:10]
+        call("POST", "/api/register", {"username": username, "password": "senha12345", "email": username + "@example.test", "consent": True, "privacy_accepted": True}, port=PORT)
+        token = call("POST", "/api/login", {"username": username, "password": "senha12345"}, port=PORT)[1]["token"]
+        status, site = call("POST", "/api/sites/upload", {"name": "Estatico " + username, "files": [{"path": "index.html", "content": html or self.STATIC_PAGE}]}, token, port=PORT)
+        self.assertEqual(status, 201, site)
+        domain = site["site"]["domain"]
+        self.domains.append(domain)
+        self.owner_tokens[domain] = token
+        self.enable(token, domain)
+        return token, domain
+
+    def test_110_a_static_upload_gets_the_button_and_signs_through_it(self):
+        token, domain = self.static_site()
+        self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)      # was a 500: nothing to re-render from
+        self.assertEqual(self.set_document(token, domain)[0], 200)
+        page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertIn("Texto do próprio dono do site.", page)
+        self.assertIn("data-esign-open", page)
+        self.assertIn("rodapé", page)
+        self.assertTrue(page.index("data-esign-open") < page.index("<footer>"))               # inside <main>, before the footer
+        self.assertEqual(call("GET", f"/site/{domain}/esign.js", port=PORT)[0], 200)
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open"})
+        self.assertEqual(out["api"], ["GET /token", "POST /request"])
+        self.assertEqual(len(out["opened"]), 1)
+        self.assertEqual(len(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,))), 1)
+
+    def test_111_a_static_page_survives_new_saves_and_removing_the_provider_disables_the_button(self):
+        token, domain = self.static_site()
+        self.configure(token, domain, pages=["index.html"])
+        self.set_document(token, domain)
+        self.configure(token, domain, pages=["index.html"])                                    # saved again
+        self.assertEqual(self.set_document(token, domain, name="Outro nome")[0], 200)          # the document changes too
+        page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertEqual(page.count("data-esign-open"), 1)
+        self.assertEqual(page.count('src="esign.js"'), 1)
+        self.assertEqual(call("DELETE", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[0], 200)
+        page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertIn("data-esign-unavailable", page)
+        self.assertNotIn("data-esign-open", page)
+        self.assertIn("Texto do próprio dono do site.", page)
+
+    def test_112_the_real_desmultado_page_keeps_working_with_the_button(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Desmultado.html")
+        if not os.path.isfile(path):
+            self.skipTest("Desmultado.html is not in the repository root")
+        with open(path, encoding="utf-8") as fh:
+            original = fh.read()
+        token, domain = self.static_site(html=original)
+        self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)
+        self.assertEqual(self.set_document(token, domain)[0], 200)
+        page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertIn("data-esign-open", page)
+        without = re.sub(r'<section class="esign" data-esign-button.*?</section>', "", page, count=1, flags=re.S).replace('<script src="esign.js" defer></script>', "")
+        self.assertEqual(without, original, "the page of the owner must be unchanged except for the button and its script")
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open"})
+        self.assertEqual(out["api"], ["GET /token", "POST /request"])
+        self.assertEqual(len(out["opened"]), 1)
 
     # ---- keys and deletion (1.2, 2.6) ----
 

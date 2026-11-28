@@ -86,3 +86,45 @@ def inject(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), SCRIPT), encoding="utf-8") as fh:
             out[SCRIPT] = fh.read()
     return out
+
+_BLOCK_RE = re.compile(r'<section class="esign" data-esign-button\b.*?</section>', re.S)
+_SCRIPT_RE = re.compile(r'<script src="(?:\.\./)*' + re.escape(SCRIPT) + r'" defer></script>')
+
+
+def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, str]:
+    """The same button for an UPLOADED static site, whose HTML is the owner's own file and is edited in place.
+
+    Unlike ``inject`` it must be repeatable on its own output (the site is not regenerated from data): a button already on
+    the page is replaced where it stands, otherwise it goes in a ``<div data-esign-slot></div>`` the owner left, before
+    ``</main>``, or before ``</body>``. The script tag is kept to one. Pages that are missing are skipped; the script file is
+    returned only when a usable button was placed."""
+    if not state or not state.get("pages"):
+        return pages
+    block = render_button(domain, bool(state.get("available")))
+    out = dict(pages)
+    used = False
+    for page in state["pages"]:
+        content = out.get(page)
+        if content is None:
+            continue
+        content = _SCRIPT_RE.sub("", content)
+        slot = re.search(r'<div\s+data-esign-slot\s*></div>', content)
+        if _BLOCK_RE.search(content):
+            content = _BLOCK_RE.sub(lambda _m: block, content, count=1)
+        elif slot:
+            content = content[:slot.start()] + block + content[slot.end():]
+        elif "</main>" in content:
+            content = content.replace("</main>", block + "</main>", 1)
+        elif "</body>" in content:
+            content = content.replace("</body>", block + "</body>", 1)
+        else:
+            continue
+        if state.get("available") and "</body>" in content:
+            src = "../" * page.count("/") + SCRIPT
+            content = content.replace("</body>", f'<script src="{src}" defer></script></body>', 1)
+        out[page] = content
+        used = used or bool(state.get("available"))
+    if used:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), SCRIPT), encoding="utf-8") as fh:
+            out[SCRIPT] = fh.read()
+    return out

@@ -90,5 +90,81 @@ class Button(unittest.TestCase):
             self.assertIn("esign.js", pages)
 
 
+class StaticSite(unittest.TestCase):
+    """An uploaded static site: the owner's own HTML is edited in place and must survive repeated saves."""
+    STATE = {"available": True, "pages": ["index.html"]}
+
+    def run_twice(self, page):
+        once = esign_button.inject_static("a.example", self.STATE, {"index.html": page})
+        twice = esign_button.inject_static("a.example", self.STATE, {"index.html": once["index.html"]})
+        return once, twice
+
+    def test_repeated_saves_leave_one_button_and_one_script(self):
+        once, twice = self.run_twice(PAGE)
+        self.assertEqual(once["index.html"], twice["index.html"])
+        self.assertEqual(twice["index.html"].count("data-esign-open"), 1)
+        self.assertEqual(twice["index.html"].count('src="esign.js"'), 1)
+        self.assertIn("esign.js", twice)
+
+    def test_it_goes_before_main_ends_or_in_the_owners_slot_or_before_body(self):
+        self.assertIn("</section></main>", esign_button.inject_static("a.example", self.STATE, {"index.html": PAGE})["index.html"])
+        slot = "<html><body><p>a</p><div data-esign-slot></div><p>b</p></body></html>"
+        out = esign_button.inject_static("a.example", self.STATE, {"index.html": slot})["index.html"]
+        self.assertTrue(out.index("<p>a</p>") < out.index("data-esign-open") < out.index("<p>b</p>"))
+        self.assertNotIn("data-esign-slot", out)
+        bare = "<html><body><p>só isto</p></body></html>"
+        self.assertIn("data-esign-open", esign_button.inject_static("a.example", self.STATE, {"index.html": bare})["index.html"])
+        self.assertEqual(esign_button.inject_static("a.example", self.STATE, {"index.html": "<p>fragment</p>"})["index.html"], "<p>fragment</p>")
+
+    def test_a_button_already_there_is_replaced_where_it_stands(self):
+        once = esign_button.inject_static("a.example", self.STATE, {"index.html": "<html><body><div data-esign-slot></div><footer>f</footer></body></html>"})
+        off = esign_button.inject_static("a.example", {"available": False, "pages": ["index.html"]}, {"index.html": once["index.html"]})
+        html = off["index.html"]
+        self.assertIn("data-esign-unavailable", html)
+        self.assertNotIn("data-esign-open", html)
+        self.assertNotIn("esign.js", html)                       # no script for a disabled button
+        self.assertTrue(html.index("data-esign-unavailable") < html.index("<footer>"))
+        self.assertNotIn("esign.js", off)
+
+    def test_missing_pages_are_skipped_and_the_script_only_comes_with_a_usable_button(self):
+        out = esign_button.inject_static("a.example", {"available": True, "pages": ["nope.html"]}, {})
+        self.assertEqual(out, {})
+        off = esign_button.inject_static("a.example", {"available": False, "pages": ["index.html"]}, {"index.html": PAGE})
+        self.assertNotIn("esign.js", off)
+
+    def test_set_esign_edits_the_files_of_an_uploaded_site_and_is_repeatable(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            site = os.path.join(root, "meu-site-u1")
+            os.makedirs(site)
+            with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as fh:
+                fh.write("<!doctype html><html><body><main><h1>Olá, procuração</h1></main></body></html>")
+            first = site_render.set_esign(site, {"available": True, "pages": ["index.html", "outra.html"]})
+            self.assertEqual((first["static"], first["written"], first["missing"]), (True, ["esign.js", "index.html"], ["outra.html"]))
+            html = open(os.path.join(site, "index.html"), encoding="utf-8").read()
+            self.assertIn('data-esign-domain="meu-site-u1"', html)
+            self.assertIn("Olá, procuração", html)
+            second = site_render.set_esign(site, {"available": True, "pages": ["index.html"]})
+            self.assertEqual(second["written"], [])                      # nothing changed: nothing rewritten
+            site_render.set_esign(site, {"available": False, "pages": ["index.html"]})
+            self.assertIn("data-esign-unavailable", open(os.path.join(site, "index.html"), encoding="utf-8").read())
+            self.assertEqual([n for n in os.listdir(site) if n.endswith(".tmp")], [])
+
+    def test_set_crm_on_an_uploaded_site_validates_and_changes_no_page(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            site = os.path.join(root, "meu-site-u1")
+            os.makedirs(site)
+            page = "<!doctype html><html><body><main>x</main></body></html>"
+            with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as fh:
+                fh.write(page)
+            result = site_render.set_crm(site, {"enabled": True, "forms": []})
+            self.assertEqual((result["static"], result["crm"]["enabled"]), (True, True))
+            self.assertEqual(open(os.path.join(site, "index.html"), encoding="utf-8").read(), page)
+            with self.assertRaises(ValueError):
+                site_render.set_crm(site, {"forms": "not a list"})          # still validated
+
+
 if __name__ == "__main__":
     unittest.main()

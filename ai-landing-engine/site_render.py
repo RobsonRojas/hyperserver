@@ -427,8 +427,12 @@ def set_form(site_dir: str, form: dict) -> dict:
 
 def set_crm(site_dir: str, state: dict) -> dict:
     """Saves the CRM state (enabled flag and form definitions) in the site data and publishes the site again."""
-    data = read_site_data(site_dir)
     cleaned = crm_forms.normalize_state(state)
+    if not read_site_meta(site_dir).get("template"):
+        # An uploaded static site has no template to regenerate and its HTML is the owner's own: the state is validated and
+        # kept by the edge (the records, keys and the e-signature button need it), but no form is placed in the pages.
+        return {"status": "unchanged", "static": True, "crm": cleaned}
+    data = read_site_data(site_dir)
     data.setdefault("site", {})["crm"] = cleaned
     result = publish_rerender(site_dir, data)
     result["crm"] = cleaned  # the edge stores exactly what the engine validated
@@ -437,12 +441,43 @@ def set_crm(site_dir: str, state: dict) -> dict:
 
 def set_esign(site_dir: str, state: dict) -> dict:
     """Saves where the e-signature button goes and whether it is usable, and publishes the site again."""
-    data = read_site_data(site_dir)
     cleaned = esign_button.normalize_state(state)
+    if not read_site_meta(site_dir).get("template"):
+        return _set_esign_static(site_dir, cleaned)
+    data = read_site_data(site_dir)
     data.setdefault("site", {})["esign"] = cleaned
     result = publish_rerender(site_dir, data)
     result["esign"] = cleaned
     return result
+
+
+def _set_esign_static(site_dir: str, cleaned: dict) -> dict:
+    """An uploaded static site has no template to re-render from: the button is edited into the owner's own HTML files
+    (each written aside and renamed, so a visitor never sees a half-written page). Missing pages are reported, not fatal."""
+    domain = os.path.basename(os.path.abspath(site_dir))
+    pages = {}
+    for name in cleaned["pages"]:
+        path = os.path.join(site_dir, name)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                pages[name] = fh.read()
+    out = esign_button.inject_static(domain, cleaned, pages)
+    written = []
+    for name, content in out.items():
+        path = os.path.join(site_dir, name)
+        current = pages.get(name)
+        if current is None and os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                current = fh.read()
+        if current == content:
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp, path)
+        written.append(name)
+    return {"status": "published", "static": True, "written": sorted(written), "missing": [n for n in cleaned["pages"] if n not in pages], "esign": cleaned}
 
 
 def set_seo(site_dir: str, settings: dict) -> dict:
