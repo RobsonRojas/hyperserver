@@ -75,8 +75,8 @@ class Button(unittest.TestCase):
             js = fh.read()
         # Only an embedded-widget provider is named, and only through its fixed hosts: any other provider signs through a
         # link the server returns, so the script knows nothing about it.
-        self.assertNotRegex(js.lower(), r"zapsign|d4sign|autentique|docusign")
-        self.assertEqual(sorted(set(re.findall(r"https://[a-z0-9.-]+", js))), ["https://app.clicksign.com", "https://cdn-public-library.clicksign.com", "https://sandbox.clicksign.com"])
+        self.assertNotRegex(js.lower(), r"zapsign|autentique|docusign")
+        self.assertEqual(sorted(set(re.findall(r"https://[a-z0-9.-]+", js))), ["https://app.clicksign.com", "https://cdn-public-library.clicksign.com", "https://sandbox.clicksign.com", "https://sandbox.d4sign.com.br", "https://secure.d4sign.com.br"])
         self.assertIn('var CLICKSIGN_SCRIPT = "https://cdn-public-library.clicksign.com/', js)
         self.assertNotIn("innerHTML", js)
         self.assertIn('indexOf("https://") !== 0', js)  # only https links are opened

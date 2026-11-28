@@ -411,7 +411,7 @@ Pendente em produção: gerar a chave, ligar, enviar um formulário real e confe
 ### Assinatura de documentos (change add-e-signature-providers)
 
 O dono do site escolhe um provedor em **CRM → Assinatura**, informa o token da API (guardado cifrado pela chave do site; o painel
-nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje têm adaptador o **ZapSign** e o **Clicksign**.
+nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje têm adaptador o **ZapSign**, o **Clicksign** e o **D4Sign**.
 
 - **Migração `038_esign.sql`**: em SQLite o edge aplica ao subir. **Em Postgres rode `ops/pg_migrate.py migrate` antes de reiniciar o edge novo.**
 - **Webhook**: o painel mostra o endereço (`/api/esign/webhook/<domínio>/<segredo>`). O dono o cola no painel do provedor
@@ -427,6 +427,11 @@ nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão 
   Cadastre o webhook (endereço mostrado no painel) com **todos os eventos**; o estado é sempre relido na API. O IP de origem dos webhooks
   é 34.204.113.69 (produção) e 3.232.199.65 (sandbox), se quiser liberar só eles no firewall. Token no cabeçalho `Authorization`, sem `Bearer`.
   O nome do visitante precisa ter ao menos duas palavras. O host de produção da API (`app.clicksign.com`) é hipótese a confirmar no sandbox.
+- **D4Sign**: informe o token da API (Conta > Dev API), o **UUID do cofre** onde os documentos serão guardados e, só se a conta exigir, a chave de
+  criptografia (`cryptKey`). O D4Sign recebe as credenciais **na URL**; o edge nunca as registra em log nem em erro. O visitante assina num quadro do
+  próprio D4Sign dentro da página (a CSP já permite `secure.d4sign.com.br` e `sandbox.d4sign.com.br`). O webhook chega em form-data: ative o Webhook 2.0 do
+  cofre (Opções da conta > Dev API > Webhook) com o endereço mostrado no painel; sem webhook, a reconciliação confere o estado a cada
+  `ESIGN_RECONCILE_SECONDS`. O host do quadro no sandbox (`sandbox.d4sign.com.br`) e o uso sem CPF (`foreign: "1"`) são hipóteses a confirmar no sandbox.
 - **Limites** (`edge.env`; ver `.env.example`): `ESIGN_SITE_HOURLY` (30) pedidos por site por hora, porque cada clique gasta a cota do dono
   no provedor; `ESIGN_TOKEN_SECONDS` (600) vida do token de uso único do botão.
 - **Dados**: o visitante vira um registro do CRM (formulário "esign") com o consentimento; o PDF assinado vira anexo desse registro e entra

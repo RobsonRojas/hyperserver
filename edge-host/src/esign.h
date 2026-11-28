@@ -411,6 +411,81 @@ inline json clicksign_call(const std::string& command, const json& p, std::strin
     return fail(error, "unknown command");
 }
 
+// ---- D4Sign (API v1) ----
+// Facts from docapi.d4sign.com.br: tokenAPI (and cryptKey, when the account enables it) travel as query parameters; the document
+// is uploaded to a safe the owner names; signers are registered with createlist and the document is sent with sendtosigner. The
+// visitor signs in the embed iframe (host/embed/viewblob/<document>?email=...), so no e-mail is sent (skipemail / skip_email).
+// Hosts: secure.d4sign.com.br (production) and sandbox.d4sign.com.br (sandbox); the sandbox embed host is an assumption.
+inline std::string d4sign_host(const std::string& env) {
+    return env == "sandbox" ? "https://sandbox.d4sign.com.br" : "https://secure.d4sign.com.br";
+}
+inline std::string d4sign_base(const std::string& env) {
+    const char* over = std::getenv("ESIGN_API_BASE_D4SIGN");
+    if (over && *over && import_fetch::loopback_allowed()) return over;  // the test stub only; production ignores it
+    return d4sign_host(env) + "/api/v1";
+}
+
+inline json d4sign_call(const std::string& command, const json& p, std::string& error) {
+    namespace ep = core::esign_provider;
+    if (command == "parse-webhook") {
+        std::string doc = ep::d4sign_webhook_document(p.value("body", json()));
+        if (doc.empty()) return fail(error, "webhook without a document");
+        return json{{"external_id", doc}};
+    }
+    json creds = p.value("creds", json::object());
+    auto cred = [&](const char* k) { return creds.is_object() && creds.value(k, json()).is_string() ? creds[k].get<std::string>() : std::string(); };
+    std::string token = cred("api_token"), crypt = cred("crypt_key"), safe = cred("safe_uuid"), env = p.value("env", "");
+    if (token.empty() || !valid_env(env) || !ep::is_uuid(safe)) return fail(error, "invalid provider settings");
+    std::string base = d4sign_base(env);
+    std::string auth = "?tokenAPI=" + ep::pct_encode(token) + (crypt.empty() ? "" : "&cryptKey=" + ep::pct_encode(crypt));
+    esign_http::Headers h = {{"Content-Type", "application/json"}};
+    // One call. The credentials are in the query string, so the URL is never put in an error or a log: errors are fixed phrases.
+    auto api = [&](const char* method, const std::string& path, const json& body, json& out) {
+        esign_http::Response r = esign_http::request(method, base + path + auth, h, body.is_null() ? "" : body.dump());
+        if (r.status == 0) { error = r.error; return false; }
+        if (r.status != 200 && r.status != 201) { error = "provider answered HTTP " + std::to_string(r.status); return false; }
+        out = r.body.empty() ? json::object() : json::parse(r.body, nullptr, false);
+        if (!out.is_object() && !out.is_array()) { error = "provider returned invalid JSON"; return false; }
+        return true;
+    };
+
+    if (command == "create") {
+        json signer = p.value("signer", json::object()), r;
+        std::string name = p.value("name", "Documento");
+        json upload = {{"base64_binary_file", p.value("pdf_b64", "")}, {"mime_type", "application/pdf"}, {"name", "documento.pdf"}};
+        if (!api("POST", "/documents/" + safe + "/uploadbinary", upload, r)) return json::object();
+        std::string uuid = r.is_object() ? ep::str_at(r, "uuid") : "";
+        if (!ep::is_uuid(uuid)) return fail(error, "provider did not return a document");
+        // Whatever fails after the upload leaves a document behind: cancel it (best effort, never an error of its own).
+        auto abandon = [&]() { json ignore; std::string keep = error; api("POST", "/documents/" + uuid + "/cancel", json::object(), ignore); error = keep; return json::object(); };
+        // embed_methodauth email: the signing page confirms the signer by the e-mail address. foreign "1": no CPF is asked (the
+        // button collects a name and an e-mail only). skipemail: the visitor signs in the page, no e-mail with a link goes out.
+        json signers = {{"signers", json::array({json{{"email", signer.value("email", "")}, {"act", "1"}, {"foreign", "1"}, {"foreign_lang", "pt"},
+                                                       {"certificadoicpbr", "0"}, {"assinatura_presencial", "0"}, {"embed_methodauth", "email"}, {"skipemail", "1"}}})}};
+        if (!api("POST", "/documents/" + uuid + "/createlist", signers, r)) return abandon();
+        if (!api("POST", "/documents/" + uuid + "/sendtosigner", json{{"skip_email", "1"}, {"workflow", "0"}, {"message", name.substr(0, 120)}}, r)) return abandon();
+        return json{{"external_id", uuid}, {"embed", json{{"provider", "d4sign"}, {"host", d4sign_host(env)}, {"document", uuid}}}};
+    }
+
+    std::string uuid = p.value("external_id", "");
+    if (!ep::is_uuid(uuid)) return fail(error, "missing field external_id");
+    json r;
+    if (command == "status") {
+        if (!api("GET", "/documents/" + uuid, json(), r)) return json::object();
+        return json{{"state", ep::d4sign_state(r)}};
+    }
+    if (command == "fetch") {
+        if (!api("POST", "/documents/" + uuid + "/download", json{{"type", "pdf"}, {"language", "pt"}}, r)) return json::object();
+        std::string url = r.is_object() ? ep::str_at(r, "url") : "";
+        if (url.empty()) return fail(error, "signed file is not available yet");
+        esign_http::Response f = esign_http::request("GET", url, {}, "");  // a temporary link: no credentials (https is enforced there)
+        if (f.status == 0) return fail(error, f.error);
+        if (f.status != 200 || f.body.empty()) return fail(error, "signed file is not available yet");
+        return json{{"pdf_b64", core::base64::encode(f.body)}};
+    }
+    return fail(error, "unknown command");
+}
+
 // Runs one adapter command. Same signature the routes already use, so they do not change with the provider.
 inline json call(const std::string& command, const json& payload, std::string& error) {
     error.clear();
@@ -418,6 +493,7 @@ inline json call(const std::string& command, const json& payload, std::string& e
     if (!valid_provider(provider)) return fail(error, "unknown provider");
     if (provider == "zapsign") return zapsign_call(command, payload, error);
     if (provider == "clicksign") return clicksign_call(command, payload, error);
+    if (provider == "d4sign") return d4sign_call(command, payload, error);
     return fail(error, "provider is not implemented");
 }
 

@@ -54,6 +54,11 @@ function wsUrl() {
         if (msg.params.resourceType === "Document") opened.push(url);  // not the favicon the browser asks for next
         send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "text/html" }],
                                        body: Buffer.from("<html><body id=signer>signer opened</body></html>").toString("base64") });
+      } else if (url.startsWith("https://sandbox.d4sign.com.br/")) {
+        // D4Sign's signing page, replaced by one that tells its parent "signed" (what the real page posts when the signer finishes).
+        const page = "<html><body>d4sign<script>setTimeout(function () { parent.postMessage('signed', '*'); }, 300);</script></body></html>";
+        send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "text/html" }],
+                                       body: Buffer.from(page).toString("base64") });
       } else if (url.startsWith("https://cdn-public-library.clicksign.com/")) {
         // The embedded widget's script, replaced by a recorder: the test only needs to see how the page drives it.
         const script = "window.Clicksign = function (id) { window.__cs = { id: id, events: [] }; window.__csw = this; };" +
@@ -81,7 +86,7 @@ function wsUrl() {
   await send("Runtime.enable");
   await send("Page.enable");
   await send("Network.enable");
-  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }, { urlPattern: "https://cdn-public-library.clicksign.com/*" }] });
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }, { urlPattern: "https://cdn-public-library.clicksign.com/*" }, { urlPattern: "https://sandbox.d4sign.com.br/*" }] });
   await send("Page.navigate", { url: pageUrl });
   await waitFor("document.readyState === 'complete'", "page load");
   const out = { steps: {} };
@@ -104,7 +109,14 @@ function wsUrl() {
   } else {
     await evaluate("document.querySelector('[data-esign-form]').requestSubmit(), true");
   }
-  if (scenario.expect === "embed") {
+  if (scenario.expect === "d4") {
+    await waitFor("!!document.querySelector('[data-esign-embed] iframe')", "the signing frame");
+    out.steps.iframe_src = await evaluate("document.querySelector('[data-esign-embed] iframe').src");
+    out.steps.form_hidden = await evaluate("document.querySelector('[data-esign-form]').hidden");
+    out.steps.embed_visible = await evaluate("!document.querySelector('[data-esign-embed]').hidden");
+    await waitFor("document.querySelector('[data-esign-msg]').textContent.indexOf('Assinatura conclu') === 0", "the signed message");
+    out.steps.message = await evaluate("document.querySelector('[data-esign-msg]').textContent");
+  } else if (scenario.expect === "embed") {
     await waitFor("window.__cs && !!window.__cs.mounted", "the embedded widget");
     out.steps.widget = await evaluate("({ id: window.__cs.id, endpoint: window.__cs.endpoint, mounted: window.__cs.mounted, origin: window.__cs.origin, events: window.__cs.events })");
     out.steps.form_hidden = await evaluate("document.querySelector('[data-esign-form]').hidden");

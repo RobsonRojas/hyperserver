@@ -26,6 +26,10 @@ Ao ser acionado, o botão SHALL pedir uma solicitação de assinatura ao sistema
 - **WHEN** o provedor não devolve um link de assinatura e oferece um assinador embutido (Clicksign)
 - **THEN** o botão carrega o script do assinador a partir de um endereço fixo no código da página, mostra o assinador dentro da própria página e nunca carrega script indicado pela resposta do servidor
 
+#### Scenario: Página de assinatura embutida
+- **WHEN** o provedor oferece a página de assinatura para ser exibida em um quadro (D4Sign)
+- **THEN** o botão monta o quadro a partir de um host fixo no código, do id do documento validado e do nome e e-mail que o visitante digitou, aceita mensagens só da origem do quadro e mostra a conclusão, sem tratar a mensagem como prova de assinatura
+
 #### Scenario: Falha
 - **WHEN** a solicitação falha
 - **THEN** o botão mostra uma mensagem clara e permite tentar de novo, sem expor detalhes internos

@@ -62,6 +62,29 @@ int main() {
     EXPECT_TRUE(clicksign_webhook_document(json{{"document", json{{"key", "not-a-uuid"}}}}).empty());
     EXPECT_TRUE(clicksign_webhook_document(json{{"document", "x"}}).empty());
     EXPECT_TRUE(clicksign_webhook_document(json("{}")).empty() && clicksign_webhook_document(json("nope")).empty());
+    // D4Sign
+    EXPECT_TRUE(d4sign_state(json{{"statusId", "4"}}) == "signed");
+    EXPECT_TRUE(d4sign_state(json{{"statusId", 4}}) == "signed");
+    EXPECT_TRUE(d4sign_state(json{{"statusId", "6"}}) == "refused");
+    for (const char* pending : {"1", "2", "3", "5", "7", "0", "x", ""}) EXPECT_TRUE(d4sign_state(json{{"statusId", pending}}) == "pending");
+    EXPECT_TRUE(d4sign_state(json::array({json{{"statusId", "4"}}})) == "signed");   // a list with one document
+    EXPECT_TRUE(d4sign_state(json::array()) == "pending" && d4sign_state(json::object()) == "pending" && d4sign_state(json("x")) == "pending");
+    EXPECT_TRUE(d4sign_state(json{{"statusId", json::array()}}) == "pending");
+    EXPECT_TRUE(d4sign_webhook_document(json{{"uuid", D}, {"type_post", "1"}}) == D);
+    EXPECT_TRUE(d4sign_webhook_document(json("{\"uuid\":\"" + D + "\"}")) == D);
+    EXPECT_TRUE(d4sign_webhook_document(json{{"uuid", "nope"}}).empty() && d4sign_webhook_document(json{{"uuid", 7}}).empty());
+    EXPECT_TRUE(d4sign_webhook_document(json::object()).empty() && d4sign_webhook_document(json("nope")).empty());
+    // webhook bodies
+    EXPECT_TRUE(percent_decode("a%20b+c%2F%zz%4") == "a b c/%zz%4");
+    json f1 = webhook_fields("uuid=" + D + "&type_post=1&message=Finished+document", "application/x-www-form-urlencoded");
+    EXPECT_TRUE(f1.is_object() && f1["uuid"] == D && f1["type_post"] == "1" && f1["message"] == "Finished document");
+    json f2 = webhook_fields("--XX\r\nContent-Disposition: form-data; name=\"uuid\"\r\n\r\n" + D + "\r\n--XX\r\nContent-Disposition: form-data; name=\"type_post\"\r\n\r\n4\r\n--XX--\r\n", "multipart/form-data; boundary=XX");
+    EXPECT_TRUE(f2.is_object() && f2["uuid"] == D && f2["type_post"] == "4");
+    EXPECT_TRUE(webhook_fields("{\"uuid\":\"x\"}", "application/json")["uuid"] == "x");
+    EXPECT_TRUE(webhook_fields("nope", "application/json").is_null() && webhook_fields("[1]", "application/json").is_null());
+    EXPECT_TRUE(webhook_fields("garbage", "multipart/form-data; boundary=XX").is_null());
+    EXPECT_TRUE(webhook_fields("uuid=" + D, "application/x-www-form-urlencoded").is_object());
+    EXPECT_TRUE(d4sign_webhook_document(webhook_fields("uuid=" + D + "&type_post=1", "application/x-www-form-urlencoded")) == D);
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::puts("ok");
     return 0;

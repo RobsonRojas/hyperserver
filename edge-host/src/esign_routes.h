@@ -48,6 +48,15 @@ inline void esign_put_config(int sock, store::Handle main, const CrmActor& who, 
         crm_json(sock, "422 Unprocessable Entity", json{{"error", "api_token is required"}, {"code", "invalid_credentials"}});
         return;
     }
+    if (provider == "d4sign") {   // the document goes into a safe the owner names; cryptKey is optional (accounts that enable it)
+        std::string safe = creds.value("safe_uuid", "");
+        for (auto& [k, v] : creds.items())
+            if (k != "api_token" && k != "crypt_key" && k != "safe_uuid") { safe.clear(); break; }
+        if (!core::esign_provider::is_uuid(safe)) {
+            crm_json(sock, "422 Unprocessable Entity", json{{"error", "safe_uuid (the D4Sign safe) is required"}, {"code", "invalid_credentials"}});
+            return;
+        }
+    }
     json pages = esign::get_provider(main, domain).pages;
     if (p.contains("pages")) {
         pages = p["pages"];
@@ -287,7 +296,7 @@ inline void esign_collect(store::Handle main, const crm::SiteKeys& keys, const s
 
 // Public webhook: POST /api/esign/webhook/<domain>/<token>. The token proves the sender knows the site's secret path; the
 // body is only a hint of which document changed, and the state is read back from the provider.
-inline void handle_esign_webhook(int sock, const std::string& raw_domain, const std::string& token, const std::string& body) {
+inline void handle_esign_webhook(int sock, const std::string& raw_domain, const std::string& token, const std::string& body, const std::string& content_type) {
     std::string domain = lowercase(raw_domain);
     jobs::Db queue;
     if (!queue || !crm::active() || !api::valid_domain(domain)) { crm_not_found(sock); return; }
@@ -302,8 +311,10 @@ inline void handle_esign_webhook(int sock, const std::string& raw_domain, const 
     }
     esign::Provider prov = esign::get_provider(main, domain);
     if (!prov.configured) { crm_not_found(sock); return; }
+    json fields = core::esign_provider::webhook_fields(body, content_type);
+    if (fields.is_null()) { api::error(sock, 400, "invalid webhook body"); return; }
     std::string error;
-    json hint = esign::call("parse-webhook", json{{"provider", prov.provider}, {"body", body}}, error);
+    json hint = esign::call("parse-webhook", json{{"provider", prov.provider}, {"body", fields}}, error);
     std::string site, id;
     if (hint.empty() || !esign::find_by_external(main, prov.provider, hint.value("external_id", ""), site, id) || site != domain) { crm_not_found(sock); return; }
     esign::Request req = esign::get_request(main, keys, domain, id);

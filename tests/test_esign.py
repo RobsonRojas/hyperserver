@@ -150,6 +150,74 @@ class ClickStub(BaseHTTPRequestHandler):
         self._route()
 
 
+D4_TOKEN = "d4-LIVE-TOKEN-" + "k7j6h5"
+D4_CRYPT = "d4-CRYPT-" + "m3n2b1"
+D4_SAFE = "9f08bf18-bf4b-410f-9701-c286e5b1cad1"
+D4_STUB_PORT = int(os.environ.get("TEST_ESIGN_D4_STUB_PORT", "18573"))
+
+
+class D4Stub(BaseHTTPRequestHandler):
+    """Minimal D4Sign API v1: upload to a safe, createlist, sendtosigner, status, download. Credentials ride in the query string."""
+    calls: list = []       # (method, path without query)
+    queries: list = []
+    bodies: list = []
+    docs: dict = {}        # uuid -> statusId
+    fail_on = ""
+    counter = 0
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj=None, raw=None):
+        body = raw if raw is not None else json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _route(self):
+        from urllib.parse import parse_qs, urlsplit
+        parts = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        n = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(n)) if n else None
+        if parts.path.startswith("/files/"):
+            return self._send(200, raw=SIGNED)
+        D4Stub.calls.append((self.command, parts.path))
+        D4Stub.queries.append(q)
+        D4Stub.bodies.append(body)
+        if q.get("tokenAPI") != D4_TOKEN or q.get("cryptKey") != D4_CRYPT:
+            return self._send(401, {"message": "bad credentials " + D4_TOKEN})
+        if D4Stub.fail_on and parts.path.endswith(D4Stub.fail_on) and not parts.path.endswith("/cancel"):
+            return self._send(500, {"message": "boom"})
+        seg = parts.path.removeprefix("/api/v1").strip("/").split("/")   # documents/<uuid>[/action]
+        if self.command == "POST" and len(seg) == 3 and seg[0] == "documents" and seg[1] == D4_SAFE and seg[2] == "uploadbinary":
+            D4Stub.counter += 1
+            uuid = "d4d4d4d4-0000-4000-8000-%012d" % D4Stub.counter
+            D4Stub.docs[uuid] = "1"
+            return self._send(200, {"uuid": uuid})
+        if len(seg) >= 2 and seg[0] == "documents" and seg[1] in D4Stub.docs:
+            uuid, action = seg[1], seg[2] if len(seg) > 2 else ""
+            if self.command == "POST" and action == "createlist":
+                D4Stub.docs[uuid] = "2"
+                return self._send(200, [{"key_signer": "NwYu=", "email": body["signers"][0]["email"], "status": "created"}])
+            if self.command == "POST" and action == "sendtosigner":
+                D4Stub.docs[uuid] = "3"
+                return self._send(200, {})
+            if self.command == "POST" and action == "cancel":
+                D4Stub.docs[uuid] = "6"
+                return self._send(200, {"statusId": "6"})
+            if self.command == "GET" and not action:
+                return self._send(200, [{"uuidDoc": uuid, "statusId": D4Stub.docs[uuid], "statusName": "x"}])
+            if self.command == "POST" and action == "download":
+                if D4Stub.docs[uuid] != "4":
+                    return self._send(400, {"message": "not finalized"})
+                return self._send(200, {"url": f"http://127.0.0.1:{D4_STUB_PORT}/files/{uuid}.pdf", "name": "documento.pdf"})
+        self._send(404, {"message": "not found"})
+
+    do_GET = do_POST = _route
+
+
 CHROME = os.environ.get("CHROME_BINARY") or _shutil.which("google-chrome") or _shutil.which("chromium") or _shutil.which("chromium-browser")
 NODE = _shutil.which("node")
 DRIVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "esign_driver.js")
@@ -168,9 +236,11 @@ class EsignTests(CrmBase):
         threading.Thread(target=cls.stub.serve_forever, daemon=True).start()
         cls.click_stub = HTTPServer(("127.0.0.1", CLICK_STUB_PORT), ClickStub)
         threading.Thread(target=cls.click_stub.serve_forever, daemon=True).start()
+        cls.d4_stub = HTTPServer(("127.0.0.1", D4_STUB_PORT), D4Stub)
+        threading.Thread(target=cls.d4_stub.serve_forever, daemon=True).start()
         cls.workdir = tempfile.mkdtemp(prefix="esign-")
         cls.log = os.path.join(cls.workdir, "edge.log")
-        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_RECONCILE_SECONDS": "3", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
+        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_RECONCILE_SECONDS": "3", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
         cls.addClassCleanup(stop_edge, cls.proc)
         _, login = call("POST", "/api/login", {"username": ADMIN[0], "password": ADMIN[1]}, port=PORT)
         cls.admin = login["token"]
@@ -179,6 +249,7 @@ class EsignTests(CrmBase):
     def tearDownClass(cls):
         cls.stub.shutdown()
         cls.click_stub.shutdown()
+        cls.d4_stub.shutdown()
         stop_edge(cls.proc)
         for domain in cls.domains:
             shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
@@ -188,6 +259,8 @@ class EsignTests(CrmBase):
         Stub.fail_create = False
         ClickStub.fail_on = ""
         ClickStub.calls.clear(); ClickStub.bodies.clear(); ClickStub.headers_seen.clear()
+        D4Stub.fail_on = ""
+        D4Stub.calls.clear(); D4Stub.queries.clear(); D4Stub.bodies.clear()
 
     def site_with_record(self, provider=True):
         token, domain = self.owner_site()
@@ -706,6 +779,128 @@ class EsignTests(CrmBase):
         self.assertIn("https://cdn-public-library.clicksign.com", policy.split("script-src")[1].split(";")[0])
         self.assertIn("https://sandbox.clicksign.com", policy.split("frame-src")[1].split(";")[0])
         self.assertNotIn("clicksign", policy.split("connect-src")[1].split(";")[0] if "connect-src" in policy else "")
+
+    # ---- D4Sign (embed iframe; credentials in the query string; form-data webhook) ----
+
+    D4_CREDS = {"api_token": D4_TOKEN, "crypt_key": D4_CRYPT, "safe_uuid": D4_SAFE}
+
+    def d4_site(self):
+        token, domain, record = self.mk(provider=False)
+        self.configure(token, domain, provider="d4sign", credentials=dict(self.D4_CREDS), pages=["index.html"])
+        self.set_document(token, domain)
+        return token, domain, record
+
+    def d4_doc(self, domain):
+        return self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
+
+    def d4_hook(self, domain, uuid, kind="urlencoded"):
+        token = self.webhook_token(domain)
+        if kind == "urlencoded":
+            return raw_call("POST", f"/api/esign/webhook/{domain}/{token}", raw=f"uuid={uuid}&type_post=1&message=Finished+document",
+                            headers={"Content-Type": "application/x-www-form-urlencoded"}, port=PORT)
+        b = "----d4boundary"
+        body = "".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in (("uuid", uuid), ("type_post", "1"))) + f"--{b}--\r\n"
+        return raw_call("POST", f"/api/esign/webhook/{domain}/{token}", raw=body, headers={"Content-Type": f"multipart/form-data; boundary={b}"}, port=PORT)
+
+    def test_50_d4sign_uploads_registers_the_signer_and_answers_with_the_embed_data(self):
+        token, domain, record = self.d4_site()
+        status, data = self.request(token, domain, record, signer={"name": "Maria Souza", "email": "maria@example.com"})
+        self.assertEqual(status, 201, data)
+        uuid = self.d4_doc(domain)
+        self.assertEqual(data["sign_url"], "")
+        self.assertEqual(data["embed"], {"provider": "d4sign", "host": "https://sandbox.d4sign.com.br", "document": uuid})
+        self.assertEqual([(m, p.removeprefix("/api/v1").split("/")[-1]) for m, p in D4Stub.calls],
+                         [("POST", "uploadbinary"), ("POST", "createlist"), ("POST", "sendtosigner")])
+        self.assertTrue(all(q == {"tokenAPI": D4_TOKEN, "cryptKey": D4_CRYPT} for q in D4Stub.queries))
+        upload = D4Stub.bodies[0]
+        self.assertEqual((upload["mime_type"], base64.b64decode(upload["base64_binary_file"])), ("application/pdf", base64.b64decode(base64.b64encode(PDF))))
+        signer = D4Stub.bodies[1]["signers"][0]
+        self.assertEqual((signer["email"], signer["act"], signer["embed_methodauth"], signer["skipemail"]), ("maria@example.com", "1", "email", "1"))
+        self.assertEqual(D4Stub.bodies[2]["skip_email"], "1")    # the visitor signs in the page: no e-mail with a link
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "pending")
+
+    def test_51_d4sign_settings_need_the_safe_and_nothing_unknown(self):
+        token, domain, _ = self.mk(provider=False)
+        self.assertEqual(self.configure(token, domain, provider="d4sign", credentials={"api_token": D4_TOKEN})[0], 422)
+        self.assertEqual(self.configure(token, domain, provider="d4sign", credentials={"api_token": D4_TOKEN, "safe_uuid": "not-a-uuid"})[0], 422)
+        self.assertEqual(self.configure(token, domain, provider="d4sign", credentials={"api_token": D4_TOKEN, "safe_uuid": D4_SAFE, "other": "x"})[0], 422)
+        self.assertEqual(self.configure(token, domain, provider="d4sign", credentials={"api_token": D4_TOKEN, "safe_uuid": D4_SAFE})[0], 200)  # cryptKey is optional
+        cfg = call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]
+        self.assertNotIn(D4_TOKEN, json.dumps(cfg))
+
+    def test_52_d4sign_form_webhook_finalizes_and_stores_the_pdf_once(self):
+        token, domain, record = self.d4_site()
+        self.assertEqual(self.request(token, domain, record)[0], 201)
+        uuid = self.d4_doc(domain)
+        D4Stub.docs[uuid] = "4"
+        self.assertEqual(self.d4_hook(domain, uuid)[0], 200)
+        self.assertEqual(self.d4_hook(domain, uuid)[0], 200)
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
+        self.assertEqual([r[0] for r in self.rows("SELECT kind FROM crm_attachments WHERE site_domain = ?", (domain,))], ["signed"])
+
+    def test_53_d4sign_multipart_webhook_is_understood_too(self):
+        token, domain, record = self.d4_site()
+        self.request(token, domain, record)
+        uuid = self.d4_doc(domain)
+        D4Stub.docs[uuid] = "6"
+        self.assertEqual(self.d4_hook(domain, uuid, kind="multipart")[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "refused")
+
+    def test_54_d4sign_webhook_needs_the_secret_and_a_known_document(self):
+        token, domain, record = self.d4_site()
+        self.request(token, domain, record)
+        self.assertEqual(raw_call("POST", f"/api/esign/webhook/{domain}/{'0' * 64}", raw=f"uuid={self.d4_doc(domain)}", headers={"Content-Type": "application/x-www-form-urlencoded"}, port=PORT)[0], 401)
+        self.assertEqual(self.d4_hook(domain, "99999999-9999-4999-8999-999999999999")[0], 404)
+        self.assertEqual(raw_call("POST", f"/api/esign/webhook/{domain}/{self.webhook_token(domain)}", raw="garbage", headers={"Content-Type": "multipart/form-data; boundary=x"}, port=PORT)[0], 400)
+
+    def test_55_d4sign_pending_requests_are_reconciled_without_a_webhook(self):
+        token, domain, record = self.d4_site()
+        self.request(token, domain, record)
+        D4Stub.docs[self.d4_doc(domain)] = "4"      # finished at the provider, no webhook sent
+        deadline = time.time() + 25
+        while time.time() < deadline and self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)) != [("signed", 0)]:
+            time.sleep(0.5)
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
+
+    def test_56_d4sign_failure_after_the_upload_cancels_the_document_and_hides_details(self):
+        token, domain, record = self.d4_site()
+        D4Stub.fail_on = "/createlist"
+        status, data = self.request(token, domain, record)
+        self.assertEqual(status, 502)
+        self.assertNotIn(D4_TOKEN, json.dumps(data))
+        self.assertTrue([c for c in D4Stub.calls if c[1].endswith("/cancel")], "the uploaded document must be canceled")
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "error")
+
+    def test_57_d4sign_credentials_in_the_query_never_reach_the_edge_log(self):
+        token, domain, record = self.d4_site()
+        self.request(token, domain, record)                        # ok path
+        D4Stub.fail_on = "/sendtosigner"
+        self.request(token, domain, record)                        # failing path: the one that prints the most
+        time.sleep(0.5)
+        with open(self.log, "rb") as fh:
+            logged = fh.read()
+        self.assertNotIn(D4_TOKEN.encode(), logged)
+        self.assertNotIn(D4_CRYPT.encode(), logged)
+
+    def test_58_browser_d4sign_frames_the_signing_page_and_hears_signed(self):
+        token, domain, record = self.d4_site()
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "d4"})
+        uuid = self.d4_doc(domain)
+        self.assertEqual(out["steps"]["iframe_src"], f"https://sandbox.d4sign.com.br/embed/viewblob/{uuid}?email=maria%40example.com&display_name=Maria%20Souza")
+        self.assertEqual((out["steps"]["form_hidden"], out["steps"]["embed_visible"]), (True, True))
+        self.assertEqual(out["steps"]["message"], "Assinatura concluída. Obrigado!")
+        self.assertEqual(out["opened"], [])
+
+    def test_59_the_site_policy_frames_d4sign_hosts_only(self):
+        token, domain, _ = self.d4_site()
+        conn = http.client.HTTPConnection("127.0.0.1", PORT)
+        conn.request("GET", f"/site/{domain}/index.html")
+        resp = conn.getresponse()
+        policy = resp.getheader("Content-Security-Policy") or resp.getheader("Content-Security-Policy-Report-Only") or ""
+        frames = policy.split("frame-src")[1].split(";")[0]
+        self.assertIn("https://secure.d4sign.com.br", frames)
+        self.assertIn("https://sandbox.d4sign.com.br", frames)
+        self.assertNotIn("d4sign", policy.split("script-src")[1].split(";")[0])
 
     # ---- keys and deletion (1.2, 2.6) ----
 

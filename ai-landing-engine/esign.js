@@ -19,6 +19,10 @@
     var CLICKSIGN_HOSTS = ["https://app.clicksign.com", "https://sandbox.clicksign.com"];
     var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+    // D4Sign has no script: its signing page is an iframe, whose address this page builds from fixed hosts, a validated document id
+    // and what the visitor typed (the e-mail and name are not sent to us again).
+    var D4SIGN_HOSTS = ["https://secure.d4sign.com.br", "https://sandbox.d4sign.com.br"];
+
     function loadScript(src, ok, bad) {
         if (window.Clicksign) { ok(); return; }
         var el = document.createElement("script");
@@ -77,6 +81,27 @@
                 .then(function (res) {
                     if (!res) return;
                     var embed = res.ok && res.d && res.d.embed;
+                    if (embed && embed.provider === "d4sign") {
+                        if (D4SIGN_HOSTS.indexOf(embed.host) === -1 || !UUID.test(String(embed.document))) { fail(res, res.d); return; }
+                        var holder = root.querySelector("[data-esign-embed]");
+                        var frame = document.createElement("iframe");
+                        frame.src = embed.host + "/embed/viewblob/" + embed.document + "?email=" + encodeURIComponent(email) + "&display_name=" + encodeURIComponent(name);
+                        frame.title = "Assinatura do documento";
+                        frame.setAttribute("allow", "geolocation");
+                        frame.style.cssText = "border:0;width:100%;min-height:520px";
+                        window.addEventListener("message", function (event) {
+                            // Only the signing page we framed may talk to this one; its word is a convenience (the owner's state comes from the webhook).
+                            if (event.origin !== embed.host) return;
+                            if (event.data === "signed") say("Assinatura concluída. Obrigado!");
+                            else if (event.data === "wrong-data") say("Os dados informados não conferem. Confira o nome e o e-mail.");
+                        });
+                        form.hidden = true;
+                        open.hidden = true;
+                        holder.hidden = false;
+                        holder.appendChild(frame);
+                        say("");
+                        return;
+                    }
                     if (embed) {
                         if (embed.provider !== "clicksign" || !UUID.test(String(embed.signer_id)) || CLICKSIGN_HOSTS.indexOf(embed.endpoint) === -1) { fail(res, res.d); return; }
                         say("Carregando o assinador…");

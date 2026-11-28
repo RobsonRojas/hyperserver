@@ -961,6 +961,11 @@
                                 <label class="text-sm">Ambiente <select v-model="esign.form.env" class="border rounded px-2 py-1 w-full" data-field="env"><option value="sandbox">Teste (sandbox)</option><option value="production">Produção</option></select></label>
                             </div>
                             <label v-if="esign.form.provider !== 'govbr'" class="text-sm block mb-2">Token da API <input v-model="esign.form.token" type="password" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="token" :placeholder="esign.cfg.has_credentials ? 'salvo (digite para trocar)' : ''"></label>
+                            <div v-if="esign.form.provider === 'd4sign'" data-testid="esign-d4sign-fields">
+                                <label class="text-sm block mb-2">UUID do cofre (onde os documentos serão guardados) <input v-model="esign.form.safe" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="safe"></label>
+                                <label class="text-sm block mb-2">Chave de criptografia (cryptKey, só se a conta exigir) <input v-model="esign.form.cryptKey" type="password" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="crypt-key"></label>
+                                <p class="text-xs text-gray-500 mb-2">D4Sign: o token e a chave ficam em Conta &gt; Dev API no D4Sign. A assinatura acontece dentro da página do site. Para o estado chegar na hora, ative o Webhook 2.0 do cofre no D4Sign (Opções da conta &gt; Dev API &gt; Webhook) com o endereço abaixo; sem webhook, o sistema confere o estado a cada 10 minutos.</p>
+                            </div>
                             <label class="text-sm block mb-2">Páginas com o botão (separadas por vírgula) <input v-model="esign.form.pages" class="border rounded px-2 py-1 w-full" data-field="pages"></label>
                             <p v-if="esign.form.provider === 'govbr'" class="text-xs text-gray-500 mb-2">O gov.br funciona em modo manual: sem API de assinatura para empresas, o assinador é aberto pelo link e o PDF assinado volta por envio de arquivo.</p>
                             <p v-if="esign.form.provider === 'clicksign'" class="text-xs text-gray-500 mb-2" data-testid="esign-clicksign-note">Clicksign: a assinatura acontece dentro da página do site (widget do Clicksign). A conta precisa ter a API de Envelopes liberada. No painel do Clicksign, cadastre o webhook abaixo com todos os eventos: o Clicksign não permite consultas periódicas, então o estado só muda quando o webhook chega. O nome do visitante deve ter pelo menos duas palavras.</p>
@@ -2067,7 +2072,7 @@ const app = createApp({
         // E-signature (openspec: add-e-signature-providers, group 5). The token is write-only: the API never returns it.
         const esignProviders = [['zapsign', 'ZapSign'], ['clicksign', 'Clicksign'], ['d4sign', 'D4Sign'], ['autentique', 'Autentique'], ['docusign', 'DocuSign'], ['govbr', 'gov.br (manual)']]
         const esignStates = { pending: 'Aguardando assinatura', signed: 'Assinado', refused: 'Recusado', expired: 'Expirado', error: 'Erro' }
-        const esign = reactive({ cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', pages: 'index.html' } })
+        const esign = reactive({ cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', pages: 'index.html' } })
         const esignOrigin = () => window.location.origin
         const loadEsign = async () => {
             if (!crm.site) return
@@ -2077,14 +2082,15 @@ const app = createApp({
                 esign.cfg = cfg.data
                 if (cfg.data.configured) { esign.form.provider = cfg.data.provider; esign.form.env = cfg.data.env }
                 esign.form.pages = (cfg.data.pages || ['index.html']).join(', ')
-                esign.form.token = ''
+                esign.form.token = ''; esign.form.cryptKey = ''
             } else handleFailure(cfg)
             if (doc.ok) esign.doc = doc.data
         }
         const esignSave = async () => {
             const body = { provider: esign.form.provider, env: esign.form.env, pages: esign.form.pages.split(',').map(x => x.trim()).filter(Boolean),
-                credentials: esign.form.provider === 'govbr' ? {} : { api_token: esign.form.token } }
+                credentials: esign.form.provider === 'govbr' ? {} : (esign.form.provider === 'd4sign' ? Object.assign({ api_token: esign.form.token, safe_uuid: esign.form.safe.trim() }, esign.form.cryptKey ? { crypt_key: esign.form.cryptKey } : {}) : { api_token: esign.form.token }) }
             if (esign.form.provider !== 'govbr' && !esign.form.token) { notify('Informe o token da API do provedor.', 'error'); return }
+            if (esign.form.provider === 'd4sign' && !esign.form.safe.trim()) { notify('Informe o UUID do cofre do D4Sign.', 'error'); return }
             const result = await api('/api/sites/' + crm.site + '/crm/esign', { method: 'PUT', body: JSON.stringify(body) })
             if (result.ok) { notify('Provedor salvo e site publicado.'); await loadEsign() } else handleFailure(result)
         }

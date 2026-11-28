@@ -5016,7 +5016,9 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
 
     json payload = json::object();
     // Form posts are not JSON; handle_form_submit reads the body in its own format.
-    if (!body.empty() && path.rfind("/forms/", 0) != 0 && path.rfind("/crm/", 0) != 0 && path.rfind("/api/reports/unsubscribe/", 0) != 0) {
+    // Provider webhooks come in the provider's own format (D4Sign posts form-data): that handler reads the body itself.
+    if (!body.empty() && path.rfind("/forms/", 0) != 0 && path.rfind("/crm/", 0) != 0 && path.rfind("/api/reports/unsubscribe/", 0) != 0 &&
+        path.rfind("/api/esign/webhook/", 0) != 0) {
         try {
             payload = json::parse(body);
         } catch (...) {
@@ -5096,7 +5098,7 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
         std::string rest = path.substr(19);
         size_t slash = rest.find('/');
         if (slash == std::string::npos || rest.find('/', slash + 1) != std::string::npos) { crm_not_found(sock); return true; }
-        handle_esign_webhook(sock, rest.substr(0, slash), rest.substr(slash + 1), body);
+        handle_esign_webhook(sock, rest.substr(0, slash), rest.substr(slash + 1), body, content_type);
         return true;
     }
     // CSP violation reports (openspec: enforce-csp-policy): public, aggregate counts only.

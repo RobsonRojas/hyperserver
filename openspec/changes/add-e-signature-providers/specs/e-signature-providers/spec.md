@@ -183,3 +183,27 @@ O sistema SHALL integrar o Clicksign pela API v3 de envelopes: criar o envelope,
 #### Scenario: Sem consulta periódica
 - **WHEN** uma solicitação do Clicksign fica pendente além do intervalo de reconciliação
 - **THEN** a reconciliação não consulta o Clicksign; só os anexos devidos de solicitações já assinadas são baixados
+
+### Requirement: D4Sign
+O sistema SHALL integrar o D4Sign pela API v1: enviar o PDF ao cofre informado pelo dono, cadastrar o signatário (autenticação por e-mail, sem e-mail de solicitação) e enviar o documento para assinatura, devolvendo à página os dados da página de assinatura embutida (endereço do ambiente e id do documento). As credenciais (token, chave de criptografia opcional e UUID do cofre) SHALL ser guardadas cifradas e as credenciais, que o D4Sign recebe na URL, SHALL NOT aparecer em logs, erros ou respostas. O sistema SHALL aceitar o webhook do D4Sign em form-data (urlencoded ou multipart) ou JSON.
+
+#### Scenario: Documento enviado e signatário cadastrado
+- **WHEN** o visitante pede a assinatura em um site com D4Sign
+- **THEN** o sistema envia o PDF ao cofre, cadastra o signatário, envia o documento e devolve o endereço do ambiente e o id do documento
+
+#### Scenario: Configuração exige o cofre
+- **WHEN** o dono salva o D4Sign sem o UUID do cofre, com um UUID inválido ou com credencial desconhecida
+- **THEN** o sistema recusa com 422
+
+#### Scenario: Falha depois do envio do PDF
+- **WHEN** o cadastro do signatário ou o envio para assinatura falha
+- **THEN** o documento enviado é cancelado, a solicitação fica em "error" e o visitante não vê detalhe do provedor
+
+#### Scenario: Webhook em form-data
+- **WHEN** o D4Sign envia o evento em form-data com o uuid do documento
+- **THEN** o sistema confere o estado na API (4 = finalizado, 6 = cancelado), guarda o PDF assinado uma única vez e responde 200
+
+#### Scenario: Credenciais na URL
+- **WHEN** qualquer chamada ao D4Sign falha
+- **THEN** o token e a chave de criptografia não aparecem no log do edge nem na resposta
+

@@ -3,8 +3,10 @@
 // URL encoding. No I/O, so they are unit-tested alone; the HTTP side is in esign_http.h / esign_providers.h.
 #include <cctype>
 #include <string>
+#include <vector>
 
 #include "../../vendor/nlohmann/json.hpp"
+#include "multipart.h"
 
 namespace core::esign_provider {
 
@@ -105,6 +107,74 @@ inline std::string clicksign_webhook_document(const json& payload_body) {
     if (!body.is_object() || !body.contains("document") || !body["document"].is_object()) return "";
     std::string key = str_at(body["document"], "key");
     return is_uuid(key) ? key : "";
+}
+
+// ---- D4Sign (API v1) ----
+// Document status ids (docs): 1 processing, 2 waiting signers, 3 waiting signatures, 4 finalized, 5 archived, 6 canceled,
+// 7 editing. Only 4 is signed and only 6 is refused; everything else, archived included, stays pending: a finalized document
+// is already signed (final states never change), and an unknown value must never end a request.
+inline std::string d4sign_state(const json& doc_in) {
+    const json* doc = &doc_in;
+    if (doc_in.is_array() && !doc_in.empty()) doc = &doc_in[0];     // the API answers a list with one document
+    if (!doc->is_object()) return "pending";
+    std::string id;
+    auto it = doc->find("statusId");
+    if (it != doc->end()) id = it->is_string() ? it->get<std::string>() : (it->is_number_integer() ? std::to_string(it->get<long long>()) : "");
+    if (id == "4") return "signed";
+    if (id == "6") return "refused";
+    return "pending";
+}
+
+// The webhook is form-data (or a JSON body) with the document uuid in `uuid` and an event in `type_post` (1 finalized,
+// 2 e-mail not delivered, 3 canceled, 4 signed). Only the uuid matters: the state is read back from the API.
+inline std::string d4sign_webhook_document(const json& payload_body) {
+    json body = payload_body;
+    if (body.is_string()) body = json::parse(body.get<std::string>(), nullptr, false);
+    if (!body.is_object()) return "";
+    std::string uuid = str_at(body, "uuid");
+    return is_uuid(uuid) ? uuid : "";
+}
+
+// ---- webhook bodies ----
+inline std::string percent_decode(const std::string& in) {
+    std::string out;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '+') out += ' ';
+        else if (in[i] == '%' && i + 2 < in.size() && std::isxdigit(static_cast<unsigned char>(in[i + 1])) && std::isxdigit(static_cast<unsigned char>(in[i + 2]))) {
+            out += static_cast<char>(std::stoi(in.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        } else out += in[i];
+    }
+    return out;
+}
+
+// A webhook body as a JSON object: JSON as is, or the text fields of a form (urlencoded or multipart, which is what D4Sign
+// sends). Null when the body is none of those. Bounded by the HTTP body cap and by the number of fields.
+inline json webhook_fields(const std::string& body, const std::string& content_type) {
+    std::string type = lower(content_type.substr(0, content_type.find(';')));
+    json out = json::object();
+    if (type == "application/x-www-form-urlencoded") {
+        size_t start = 0;
+        int n = 0;
+        while (start <= body.size() && n++ < 64) {
+            size_t amp = body.find('&', start);
+            std::string pair = body.substr(start, amp == std::string::npos ? std::string::npos : amp - start);
+            size_t eq = pair.find('=');
+            if (!pair.empty()) out[percent_decode(pair.substr(0, eq))] = eq == std::string::npos ? "" : percent_decode(pair.substr(eq + 1));
+            if (amp == std::string::npos) break;
+            start = amp + 1;
+        }
+        return out;
+    }
+    if (type == "multipart/form-data") {
+        std::vector<multipart::Part> parts;
+        if (multipart::parse(body, content_type, parts, 64, 0, 4096) != multipart::Status::Ok) return json();
+        for (const auto& part : parts)
+            if (!part.is_file && !part.name.empty()) out[part.name] = part.data;
+        return out;
+    }
+    json j = json::parse(body, nullptr, false);
+    return j.is_object() ? j : json();
 }
 
 }  // namespace core::esign_provider
