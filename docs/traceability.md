@@ -98,6 +98,7 @@ faltar entrada.
 | Escolha do provedor por site | add-e-signature-providers | `edge-host/src/esign.h`, `edge-host/src/esign_routes.h`, `edge-host/src/core/esign_state.h` | `tests/test_esign.py`, `edge-host/tests/test_esign_state.cpp` |
 | Credenciais protegidas | add-e-signature-providers | `edge-host/src/esign.h`, `edge-host/src/crm.h` (rotação e apagar o site) | `tests/test_esign.py` |
 | Solicitação de assinatura | add-e-signature-providers | `edge-host/src/esign_routes.h`, `edge-host/src/esign.h` (`zapsign_call`), `edge-host/src/esign_http.h` | `tests/test_esign.py`, `edge-host/tests/test_esign_provider.cpp` |
+| Clicksign | add-e-signature-providers | `edge-host/src/esign_routes.h`, `edge-host/src/esign.h` (`clicksign_call`), `edge-host/src/esign_http.h` | `tests/test_esign.py`, `edge-host/tests/test_esign_provider.cpp` |
 | Estados da solicitação | add-e-signature-providers | `edge-host/src/core/esign_state.h`, `edge-host/src/esign.h` (`set_state`) | `edge-host/tests/test_esign_state.cpp`, `tests/test_esign.py` |
 | Webhook autêntico e idempotente | add-e-signature-providers | `edge-host/src/esign_routes.h` (`handle_esign_webhook`, `esign_reconcile`) | `tests/test_esign.py` |
 | Documento assinado no CRM | add-e-signature-providers | `edge-host/src/esign_routes.h` (`esign_collect`) | `tests/test_esign.py` |

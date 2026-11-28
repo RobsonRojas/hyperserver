@@ -73,7 +73,11 @@ class Button(unittest.TestCase):
     def test_script_has_no_provider_and_uses_textcontent_only(self):
         with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "esign.js"), encoding="utf-8") as fh:
             js = fh.read()
-        self.assertNotRegex(js.lower(), r"zapsign|clicksign|d4sign|autentique|docusign")
+        # Only an embedded-widget provider is named, and only through its fixed hosts: any other provider signs through a
+        # link the server returns, so the script knows nothing about it.
+        self.assertNotRegex(js.lower(), r"zapsign|d4sign|autentique|docusign")
+        self.assertEqual(sorted(set(re.findall(r"https://[a-z0-9.-]+", js))), ["https://app.clicksign.com", "https://cdn-public-library.clicksign.com", "https://sandbox.clicksign.com"])
+        self.assertIn('var CLICKSIGN_SCRIPT = "https://cdn-public-library.clicksign.com/', js)
         self.assertNotIn("innerHTML", js)
         self.assertIn('indexOf("https://") !== 0', js)  # only https links are opened
 

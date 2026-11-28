@@ -8,6 +8,7 @@ building edge-host:
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import shutil as _shutil
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from tests.test_crm import (ADMIN, BINARY, OUTPUT, CrmBase, call, crm_token, page_for, raw_call, start_edge, stop_edge)
@@ -67,6 +69,87 @@ class Stub(BaseHTTPRequestHandler):
         self._send(200, {"status": Stub.docs[doc], "signers": signers, "signed_file": f"http://127.0.0.1:{STUB_PORT}/files/{doc}.pdf"})
 
 
+CLICK_TOKEN = "ck-LIVE-TOKEN-" + "q1w2e3"
+CLICK_STUB_PORT = int(os.environ.get("TEST_ESIGN_CLICK_STUB_PORT", "18572"))
+UID = "00000000-0000-4000-8000-%012d"
+
+
+class ClickStub(BaseHTTPRequestHandler):
+    """Minimal Clicksign API v3 (JSON:API): envelopes, documents, signers, requirements, activation."""
+    calls: list = []          # (method, path) in order
+    bodies: list = []
+    headers_seen: list = []
+    envelopes: dict = {}      # id -> {"status", "signed", "document"}
+    fail_on = ""              # path suffix that answers 500
+    counter = 0
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj=None, raw=None):
+        body = raw if raw is not None else (json.dumps(obj).encode() if obj is not None else b"")
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(n)) if n else None
+
+    def _record(self, body):
+        ClickStub.calls.append((self.command, self.path))
+        ClickStub.bodies.append(body)
+        ClickStub.headers_seen.append({k.lower(): v for k, v in self.headers.items()})
+
+    def _new_id(self):
+        ClickStub.counter += 1
+        return UID % ClickStub.counter
+
+    def _route(self):
+        body = self._body()
+        self._record(body)
+        if self.headers.get("Authorization") != CLICK_TOKEN:
+            return self._send(401, {"errors": [{"detail": "bad token " + CLICK_TOKEN}]})
+        parts = self.path.removeprefix("/api/v3").strip("/").split("/")   # envelopes[/id[/documents[/id]|signers|requirements]]
+        if ClickStub.fail_on and self.path.endswith(ClickStub.fail_on) and self.command != "DELETE":
+            return self._send(500, {"errors": [{"detail": "boom"}]})
+        if self.command == "POST" and parts == ["envelopes"]:
+            eid = self._new_id()
+            ClickStub.envelopes[eid] = {"status": "draft", "signed": False, "document": None}
+            return self._send(201, {"data": {"id": eid, "type": "envelopes"}})
+        if len(parts) >= 2 and parts[1] in ClickStub.envelopes:
+            env = ClickStub.envelopes[parts[1]]
+            if self.command == "POST" and parts[2:] == ["documents"]:
+                env["document"] = self._new_id()
+                return self._send(201, {"data": {"id": env["document"], "type": "documents"}})
+            if self.command == "POST" and parts[2:] == ["signers"]:
+                return self._send(201, {"data": {"id": self._new_id(), "type": "signers"}})
+            if self.command == "POST" and parts[2:] == ["requirements"]:
+                return self._send(201, {"data": {"id": self._new_id(), "type": "requirements"}})
+            if self.command == "PATCH" and len(parts) == 2:
+                env["status"] = "running"
+                return self._send(200, {"data": {"id": parts[1], "type": "envelopes", "attributes": {"status": "running"}}})
+            if self.command == "DELETE" and len(parts) == 2:
+                ClickStub.envelopes.pop(parts[1], None)
+                return self._send(204)
+            if self.command == "GET" and len(parts) == 2:
+                return self._send(200, {"data": {"id": parts[1], "type": "envelopes", "attributes": {"status": env["status"]}}})
+            if self.command == "GET" and len(parts) == 4 and parts[2] == "documents" and parts[3] == env["document"]:
+                files = {"original": f"http://127.0.0.1:{CLICK_STUB_PORT}/files/original"}
+                if env["signed"]:
+                    files["signed"] = f"http://127.0.0.1:{CLICK_STUB_PORT}/files/signed.pdf"
+                return self._send(200, {"data": {"id": parts[3], "type": "documents", "links": {"files": files}}})
+        self._send(404, {"errors": [{"detail": "not found"}]})
+
+    do_POST = do_PATCH = do_DELETE = _route
+
+    def do_GET(self):
+        if self.path.startswith("/files/"):
+            return self._send(200, raw=SIGNED)
+        self._route()
+
+
 CHROME = os.environ.get("CHROME_BINARY") or _shutil.which("google-chrome") or _shutil.which("chromium") or _shutil.which("chromium-browser")
 NODE = _shutil.which("node")
 DRIVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "esign_driver.js")
@@ -83,9 +166,11 @@ class EsignTests(CrmBase):
             raise unittest.SkipTest(f"edge_host binary not found at {BINARY}; build it first")
         cls.stub = HTTPServer(("127.0.0.1", STUB_PORT), Stub)
         threading.Thread(target=cls.stub.serve_forever, daemon=True).start()
+        cls.click_stub = HTTPServer(("127.0.0.1", CLICK_STUB_PORT), ClickStub)
+        threading.Thread(target=cls.click_stub.serve_forever, daemon=True).start()
         cls.workdir = tempfile.mkdtemp(prefix="esign-")
         cls.log = os.path.join(cls.workdir, "edge.log")
-        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
+        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_RECONCILE_SECONDS": "3", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
         cls.addClassCleanup(stop_edge, cls.proc)
         _, login = call("POST", "/api/login", {"username": ADMIN[0], "password": ADMIN[1]}, port=PORT)
         cls.admin = login["token"]
@@ -93,6 +178,7 @@ class EsignTests(CrmBase):
     @classmethod
     def tearDownClass(cls):
         cls.stub.shutdown()
+        cls.click_stub.shutdown()
         stop_edge(cls.proc)
         for domain in cls.domains:
             shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
@@ -100,6 +186,8 @@ class EsignTests(CrmBase):
 
     def setUp(self):
         Stub.fail_create = False
+        ClickStub.fail_on = ""
+        ClickStub.calls.clear(); ClickStub.bodies.clear(); ClickStub.headers_seen.clear()
 
     def site_with_record(self, provider=True):
         token, domain = self.owner_site()
@@ -486,6 +574,138 @@ class EsignTests(CrmBase):
             logged = fh.read()
         self.assertGreater(len(logged), 0)
         self.assertNotIn(TOKEN.encode(), logged)
+
+    # ---- Clicksign (embedded widget; webhook only) ----
+
+    def click_site(self):
+        token, domain, record = self.mk(provider=False)
+        self.configure(token, domain, provider="clicksign", credentials={"api_token": CLICK_TOKEN}, pages=["index.html"])
+        self.set_document(token, domain)
+        return token, domain, record
+
+    def click_request(self, token, domain, record, name="Maria Souza"):
+        status, data = self.request(token, domain, record, signer={"name": name, "email": "maria@example.com"})
+        return status, data
+
+    def click_webhook(self, domain, document_id, token=None):
+        token = token or self.webhook_token(domain)
+        body = json.dumps({"event": {"name": "document_closed", "occurred_at": "2026-01-01T00:00:00.000-03:00"}, "document": {"key": document_id}})
+        return raw_call("POST", f"/api/esign/webhook/{domain}/{token}", raw=body, headers={"Content-Type": "application/json"}, port=PORT)
+
+    def click_ids(self, domain):
+        external = self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
+        document, envelope = external.split(".")
+        return envelope, document
+
+    def test_40_clicksign_builds_the_envelope_in_order_and_answers_with_the_widget_data(self):
+        token, domain, record = self.click_site()
+        status, data = self.click_request(token, domain, record)
+        self.assertEqual(status, 201, data)
+        self.assertEqual(data["sign_url"], "")
+        self.assertEqual(data["embed"]["provider"], "clicksign")
+        self.assertEqual(data["embed"]["endpoint"], "https://sandbox.clicksign.com")
+        self.assertRegex(data["embed"]["signer_id"], r"^[0-9a-f-]{36}$")
+        sequence = [(m, p.removeprefix("/api/v3").split("/")[-1] if m != "PATCH" else "envelope") for m, p in ClickStub.calls]
+        self.assertEqual(sequence, [("POST", "envelopes"), ("POST", "documents"), ("POST", "signers"), ("POST", "requirements"),
+                                    ("POST", "requirements"), ("PATCH", "envelope")])
+        # the token goes raw (no Bearer) and the bodies are JSON:API
+        self.assertTrue(all(h.get("authorization") == CLICK_TOKEN for h in ClickStub.headers_seen))
+        self.assertTrue(all(h.get("content-type") == "application/vnd.api+json" for h in ClickStub.headers_seen))
+        document = ClickStub.bodies[1]["data"]["attributes"]
+        self.assertTrue(document["content_base64"].startswith("data:application/pdf;base64,"))
+        signer = ClickStub.bodies[2]["data"]["attributes"]
+        self.assertEqual(signer["communicate_events"]["signature_request"], "none")   # no e-mail with a link: it signs in the page
+        self.assertIs(signer["has_documentation"], False)
+        reqs = [b["data"]["attributes"] for b in ClickStub.bodies[3:5]]
+        self.assertEqual(reqs, [{"action": "agree", "role": "sign"}, {"action": "provide_evidence", "auth": "embedded_signature"}])
+        self.assertEqual(ClickStub.bodies[5]["data"]["attributes"], {"status": "running"})
+        envelope, document_id = self.click_ids(domain)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "pending")
+
+    def test_41_clicksign_signed_envelope_stores_the_pdf_once(self):
+        token, domain, record = self.click_site()
+        self.assertEqual(self.click_request(token, domain, record)[0], 201)
+        envelope, document = self.click_ids(domain)
+        ClickStub.envelopes[envelope].update(status="closed", signed=True)
+        self.assertEqual(self.click_webhook(domain, document)[0], 200)
+        self.assertEqual(self.click_webhook(domain, document)[0], 200)          # a repeated event adds nothing
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
+        self.assertEqual([r[0] for r in self.rows("SELECT kind FROM crm_attachments WHERE site_domain = ?", (domain,))], ["signed"])
+
+    def test_42_clicksign_closed_without_a_signed_file_stays_pending(self):
+        token, domain, record = self.click_site()
+        self.click_request(token, domain, record)
+        envelope, document = self.click_ids(domain)
+        ClickStub.envelopes[envelope].update(status="closed", signed=False)   # e.g. closed at its deadline with no signature
+        self.assertEqual(self.click_webhook(domain, document)[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "pending")
+        self.assertEqual(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ?", (domain,)), [])
+
+    def test_43_clicksign_canceled_envelope_is_refused(self):
+        token, domain, record = self.click_site()
+        self.click_request(token, domain, record)
+        envelope, document = self.click_ids(domain)
+        ClickStub.envelopes[envelope]["status"] = "canceled"
+        self.assertEqual(self.click_webhook(domain, document)[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "refused")
+
+    def test_44_clicksign_webhook_needs_the_site_secret_and_a_known_document(self):
+        token, domain, record = self.click_site()
+        self.click_request(token, domain, record)
+        envelope, document = self.click_ids(domain)
+        self.assertEqual(self.click_webhook(domain, document, token="0" * 64)[0], 401)
+        self.assertEqual(self.click_webhook(domain, "99999999-9999-4999-8999-999999999999")[0], 404)
+        self.assertIn(self.click_webhook(domain, "x%_y")[0], (400, 404))       # not a uuid: never a LIKE wildcard
+
+    def test_45_clicksign_pending_requests_are_never_polled(self):
+        token, domain, record = self.click_site()
+        self.click_request(token, domain, record)
+        envelope, _ = self.click_ids(domain)
+        ClickStub.envelopes[envelope].update(status="closed", signed=True)    # it IS finished at the provider...
+        ClickStub.calls.clear()
+        time.sleep(8)                                                           # ...but reconcile (every 3 s here) must not ask
+        self.assertEqual([c for c in ClickStub.calls if c[0] == "GET" and envelope in c[1]], [])
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "pending")
+
+    def test_46_clicksign_failure_midway_removes_the_draft_and_hides_details(self):
+        token, domain, record = self.click_site()
+        ClickStub.fail_on = "/requirements"
+        status, data = self.click_request(token, domain, record)
+        self.assertEqual(status, 502)
+        self.assertNotIn(CLICK_TOKEN, json.dumps(data))
+        self.assertTrue([c for c in ClickStub.calls if c[0] == "DELETE"], "the draft envelope must be removed")
+        self.assertTrue(all(v["status"] != "draft" for v in ClickStub.envelopes.values()))
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "error")
+
+    def test_47_clicksign_wrong_token_is_a_provider_failure_not_a_leak(self):
+        token, domain, record = self.mk(provider=False)
+        self.configure(token, domain, provider="clicksign", credentials={"api_token": "wrong-token"})
+        status, data = self.click_request(token, domain, record)
+        self.assertEqual(status, 502)
+        self.assertNotIn("wrong-token", json.dumps(data))
+
+    def test_48_browser_clicksign_mounts_the_embedded_widget(self):
+        token, domain, record = self.click_site()
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "embed"})
+        cs = out["steps"]["widget"]
+        self.assertRegex(cs["id"], r"^[0-9a-f-]{36}$")
+        self.assertEqual((cs["endpoint"], cs["mounted"]), ("https://sandbox.clicksign.com", "esign-embed"))
+        self.assertEqual((out["steps"]["form_hidden"], out["steps"]["embed_visible"]), (True, True))
+        self.assertEqual(out["steps"]["after_signed"], "Assinatura concluída. Obrigado!")
+        self.assertEqual(out["opened"], [])
+        self.assertEqual(len(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,))), 1)
+        page = urllib.request.urlopen(f"http://127.0.0.1:{PORT}/site/{domain}/index.html").read().decode()
+        self.assertNotIn("clicksign", page.lower())     # the page names no provider: the script comes from esign.js on demand
+
+    def test_49_the_site_policy_allows_the_widget_hosts_only(self):
+        token, domain, _ = self.click_site()
+        conn = http.client.HTTPConnection("127.0.0.1", PORT)
+        conn.request("GET", f"/site/{domain}/index.html")
+        resp = conn.getresponse()
+        policy = resp.getheader("Content-Security-Policy") or resp.getheader("Content-Security-Policy-Report-Only") or ""
+        self.assertIn("https://cdn-public-library.clicksign.com", policy.split("script-src")[1].split(";")[0])
+        self.assertIn("https://sandbox.clicksign.com", policy.split("frame-src")[1].split(";")[0])
+        self.assertNotIn("clicksign", policy.split("connect-src")[1].split(";")[0] if "connect-src" in policy else "")
 
     # ---- keys and deletion (1.2, 2.6) ----
 

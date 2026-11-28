@@ -60,4 +60,51 @@ inline std::string zapsign_webhook_document(const json& payload_body) {
     return token.size() <= 200 ? token : "";
 }
 
+// ---- Clicksign (API v3, envelopes) ----
+// An id Clicksign hands out: a UUID. Anything else is refused before it is put in a URL or a LIKE pattern.
+inline bool is_uuid(const std::string& s) {
+    if (s.size() != 36) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? c != '-' : !std::isxdigit(static_cast<unsigned char>(c))) return false;
+    }
+    return true;
+}
+
+// The webhook names the DOCUMENT (document.key) and carries no envelope id, while the status lives on the envelope.
+// The request therefore keeps both: "<document>.<envelope>". Lookups by the document alone use a prefix match.
+inline std::string clicksign_pack(const std::string& envelope, const std::string& document) {
+    return is_uuid(envelope) && is_uuid(document) ? document + "." + envelope : "";
+}
+inline bool clicksign_unpack(const std::string& packed, std::string& envelope, std::string& document) {
+    if (packed.size() != 73 || packed[36] != '.') return false;
+    document = packed.substr(0, 36);
+    envelope = packed.substr(37);
+    return is_uuid(document) && is_uuid(envelope);
+}
+// "doc.%" for a provider whose webhook names only part of the stored id; empty means an exact match. UUIDs hold no % or _.
+inline std::string external_like(const std::string& provider, const std::string& id) {
+    return provider == "clicksign" && is_uuid(id) ? id + ".%" : "";
+}
+
+// Envelope status (docs: draft, running, closed, canceled) -> request state. "closed" is only trusted as signed when a
+// signed file exists: an envelope can also close at its deadline with the signatures collected so far (possibly none).
+// Unknown values stay pending, the safe side.
+inline std::string clicksign_state(const json& envelope, bool signed_file_available) {
+    std::string raw = lower(str_at(envelope, "status"));
+    if (raw == "closed") return signed_file_available ? "signed" : "pending";
+    if (raw == "canceled" || raw == "cancelled") return "refused";
+    return "pending";
+}
+
+// Webhook body {"event": {...}, "document": {"key": "<uuid>", ...}} -> the document id; empty when not usable.
+inline std::string clicksign_webhook_document(const json& payload_body) {
+    json body = payload_body;
+    if (body.is_string()) body = json::parse(body.get<std::string>(), nullptr, false);
+    if (!body.is_object() || !body.contains("document") || !body["document"].is_object()) return "";
+    std::string key = str_at(body["document"], "key");
+    return is_uuid(key) ? key : "";
+}
+
 }  // namespace core::esign_provider

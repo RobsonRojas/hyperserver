@@ -89,10 +89,13 @@ inline EsignReply esign_start(store::Handle main, const crm::SiteKeys& keys, con
         return {"502 Bad Gateway", json{{"error", "the signature provider could not create the document"}, {"code", "esign_provider_failed"}, {"request_id", id}}};
     }
     std::string external = out.value("external_id", ""), url = out.value("sign_url", "");
+    json embed = out.contains("embed") && out["embed"].is_object() ? out["embed"] : json();
     if (external.empty() || !esign::create_request(main, keys, domain, rec.id, rec.form_id, prov.provider, external, signer, id))
         return {"500 Internal Server Error", json{{"error", "could not store the request"}}};
     crm::audit(main, actor, role, "esign_request", domain, id, "ok", ip, "provider=" + prov.provider + " record=" + rec.id);
-    return {"201 Created", json{{"id", id}, {"state", "pending"}, {"provider", prov.provider}, {"sign_url", url}}};
+    json reply = {{"id", id}, {"state", "pending"}, {"provider", prov.provider}, {"sign_url", url}};
+    if (!embed.is_null()) reply["embed"] = embed;  // providers without a signing link are signed in an embedded widget
+    return {"201 Created", reply};
 }
 
 inline bool esign_signer(const json& p, json& signer) {
@@ -246,7 +249,11 @@ inline void handle_esign_public(int sock, const std::string& raw_domain, const s
     if (!crm::read_record(main, keys, domain, record_id, rec, found, false) || !found) { api::error(sock, 500, "could not store the request"); return; }
     EsignReply r = esign_start(main, keys, domain, rec, doc.pdf, doc.name, signer, "visitor", "visitor", client_ip);
     // The visitor gets the link and the state, never ids of internal records.
-    if (r.status.rfind("201", 0) == 0) crm_json(sock, r.status, json{{"sign_url", r.body.value("sign_url", "")}, {"state", "pending"}});
+    if (r.status.rfind("201", 0) == 0) {
+        json reply = {{"sign_url", r.body.value("sign_url", "")}, {"state", "pending"}};
+        if (r.body.contains("embed")) reply["embed"] = r.body["embed"];
+        crm_json(sock, r.status, reply);
+    }
     else crm_json(sock, r.status == "502 Bad Gateway" ? r.status : "503 Service Unavailable", json{{"error", "signing is not available right now, try again later"}, {"code", "esign_unavailable"}});
 }
 
@@ -316,6 +323,8 @@ inline void handle_esign_webhook(int sock, const std::string& raw_domain, const 
     crm_json(sock, "200 OK", json{{"ok", true}});
 }
 
+// Clicksign is not polled: its documentation forbids periodic document queries without the support's permission, so a pending
+// Clicksign request moves only on a webhook; signed ones whose files are still owed are still collected here.
 // Safety net for a lost webhook (openspec: add-e-signature-providers, 2.5): pending requests older than
 // ESIGN_RECONCILE_SECONDS (default 600) are asked about again, and signed ones whose files are still owed are collected.
 // A few rows per tick, so a slow provider cannot stall the loop for long.
@@ -326,7 +335,7 @@ inline void esign_reconcile(store::Handle db) {
     struct Row { std::string domain, id; };
     std::vector<Row> rows;
     {
-        crm::Stmt s(db, "SELECT site_domain, id FROM esign_requests WHERE (state = 'pending' AND external_id <> '' AND updated_epoch < ?)"
+        crm::Stmt s(db, "SELECT site_domain, id FROM esign_requests WHERE (state = 'pending' AND external_id <> '' AND provider <> 'clicksign' AND updated_epoch < ?)"
                         " OR (state = 'signed' AND attach_pending <> 0) ORDER BY updated_epoch LIMIT 5");
         if (!s) return;
         s.i64(1, api::now_epoch() - interval);

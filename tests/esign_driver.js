@@ -54,6 +54,13 @@ function wsUrl() {
         if (msg.params.resourceType === "Document") opened.push(url);  // not the favicon the browser asks for next
         send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "text/html" }],
                                        body: Buffer.from("<html><body id=signer>signer opened</body></html>").toString("base64") });
+      } else if (url.startsWith("https://cdn-public-library.clicksign.com/")) {
+        // The embedded widget's script, replaced by a recorder: the test only needs to see how the page drives it.
+        const script = "window.Clicksign = function (id) { window.__cs = { id: id, events: [] }; window.__csw = this; };" +
+          "Clicksign.prototype.on = function (ev, cb) { window.__cs.events.push(ev); this.cb = cb; };" +
+          "Clicksign.prototype.mount = function (target) { window.__cs.mounted = target; window.__cs.endpoint = this.endpoint; window.__cs.origin = this.origin; };";
+        send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/javascript" }],
+                                       body: Buffer.from(script).toString("base64") });
       } else {
         send("Fetch.continueRequest", { requestId: msg.params.requestId });
       }
@@ -74,7 +81,7 @@ function wsUrl() {
   await send("Runtime.enable");
   await send("Page.enable");
   await send("Network.enable");
-  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }] });
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }, { urlPattern: "https://cdn-public-library.clicksign.com/*" }] });
   await send("Page.navigate", { url: pageUrl });
   await waitFor("document.readyState === 'complete'", "page load");
   const out = { steps: {} };
@@ -97,7 +104,14 @@ function wsUrl() {
   } else {
     await evaluate("document.querySelector('[data-esign-form]').requestSubmit(), true");
   }
-  if (scenario.expect === "open") {
+  if (scenario.expect === "embed") {
+    await waitFor("window.__cs && !!window.__cs.mounted", "the embedded widget");
+    out.steps.widget = await evaluate("({ id: window.__cs.id, endpoint: window.__cs.endpoint, mounted: window.__cs.mounted, origin: window.__cs.origin, events: window.__cs.events })");
+    out.steps.form_hidden = await evaluate("document.querySelector('[data-esign-form]').hidden");
+    out.steps.embed_visible = await evaluate("!document.querySelector('[data-esign-embed]').hidden");
+    await evaluate("window.__csw.cb(), true");
+    out.steps.after_signed = await evaluate("document.querySelector('[data-esign-msg]').textContent");
+  } else if (scenario.expect === "open") {
     await waitFor("document.body && document.body.id === 'signer'", "signer page");
   } else {
     await waitFor("document.querySelector('[data-esign-msg]') && document.querySelector('[data-esign-msg]').textContent.length > 0", "message");

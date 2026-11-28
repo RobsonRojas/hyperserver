@@ -4,6 +4,7 @@
 // needs and an import does not: a method and body, an Authorization header, answers up to 20 MB, and no redirects.
 // Errors never carry the request, the response body or a header, so a credential cannot reach a log through them.
 #include <string>
+#include <strings.h>
 #include <utility>
 #include <vector>
 
@@ -59,7 +60,10 @@ inline Response request(const std::string& method, const std::string& url, const
 
     std::string head = method + " " + t.path + " HTTP/1.1\r\nHost: " + t.host +
                        ((t.scheme == "https" ? t.port != 443 : t.port != 80) ? ":" + std::to_string(t.port) : "") +
-                       "\r\nUser-Agent: SuperServerEsign/1.0\r\nAccept: application/json, */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n";
+                       "\r\nUser-Agent: SuperServerEsign/1.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n";
+    bool has_accept = false;
+    for (const auto& h : headers) has_accept = has_accept || strcasecmp(h.first.c_str(), "Accept") == 0;
+    if (!has_accept) head += "Accept: application/json, */*\r\n";
     for (const auto& h : headers) {
         // Header names and values come from code, never from a visitor; refuse line breaks anyway.
         if (h.first.find_first_of("\r\n") != std::string::npos || h.second.find_first_of("\r\n") != std::string::npos) { close(fd); r.error = "invalid header"; return r; }

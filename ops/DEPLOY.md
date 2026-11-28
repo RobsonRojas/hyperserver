@@ -411,7 +411,7 @@ Pendente em produção: gerar a chave, ligar, enviar um formulário real e confe
 ### Assinatura de documentos (change add-e-signature-providers)
 
 O dono do site escolhe um provedor em **CRM → Assinatura**, informa o token da API (guardado cifrado pela chave do site; o painel
-nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje só o **ZapSign** tem adaptador.
+nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje têm adaptador o **ZapSign** e o **Clicksign**.
 
 - **Migração `038_esign.sql`**: em SQLite o edge aplica ao subir. **Em Postgres rode `ops/pg_migrate.py migrate` antes de reiniciar o edge novo.**
 - **Webhook**: o painel mostra o endereço (`/api/esign/webhook/<domínio>/<segredo>`). O dono o cola no painel do provedor
@@ -420,6 +420,13 @@ nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão 
   reconfigure o provedor com o endereço novo: troque a chave do site (`rotate-key`) não muda o segredo, que vem da chave de índice.
 - **Rede**: o edge chama o provedor diretamente (C++, sem Python); precisa de saída HTTPS para o provedor (`api.zapsign.com.br`; sandbox em `sandbox.api.zapsign.com.br`, a confirmar na conta).
   O ZapSign devolve o PDF assinado por um link que vale 60 minutos; o edge baixa na hora e, se falhar, tenta de novo (`ESIGN_RECONCILE_SECONDS`).
+- **Clicksign**: a API v3 não devolve link de assinatura, então o visitante assina num *widget embutido* na própria página (o script vem de
+  `cdn-public-library.clicksign.com` e o quadro de `app.clicksign.com` / `sandbox.clicksign.com`; a CSP das páginas de site já permite esses hosts).
+  A conta precisa ter a **API de Envelopes liberada** (sem isso a API responde 503; peça ao suporte do Clicksign) e a autenticação `embedded_signature`.
+  O Clicksign **não permite consultar documentos periodicamente**: o edge não faz polling dele, o estado só muda quando o webhook chega.
+  Cadastre o webhook (endereço mostrado no painel) com **todos os eventos**; o estado é sempre relido na API. O IP de origem dos webhooks
+  é 34.204.113.69 (produção) e 3.232.199.65 (sandbox), se quiser liberar só eles no firewall. Token no cabeçalho `Authorization`, sem `Bearer`.
+  O nome do visitante precisa ter ao menos duas palavras. O host de produção da API (`app.clicksign.com`) é hipótese a confirmar no sandbox.
 - **Limites** (`edge.env`; ver `.env.example`): `ESIGN_SITE_HOURLY` (30) pedidos por site por hora, porque cada clique gasta a cota do dono
   no provedor; `ESIGN_TOKEN_SECONDS` (600) vida do token de uso único do botão.
 - **Dados**: o visitante vira um registro do CRM (formulário "esign") com o consentimento; o PDF assinado vira anexo desse registro e entra

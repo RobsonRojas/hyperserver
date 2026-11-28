@@ -49,6 +49,7 @@ def render_button(domain: str, available: bool) -> str:
         '<p><label><input type="checkbox" name="consent" required> Autorizo o uso dos meus dados para assinar o documento.</label></p>'
         '<p><button type="submit" class="esign-btn">Continuar para a assinatura</button></p>'
         '</form>'
+        '<div id="esign-embed" class="esign-embed" data-esign-embed hidden></div>'
         '<p class="esign-note" role="status" aria-live="polite" data-esign-msg></p>'
         '<noscript><p class="esign-note">A assinatura de documentos exige JavaScript.</p></noscript>'
         '</section>'

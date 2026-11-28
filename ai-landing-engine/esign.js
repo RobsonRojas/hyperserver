@@ -13,6 +13,22 @@
         invalid_signer: "Informe seu nome e um e-mail válido."
     };
 
+    // Providers without a signing link are signed in their own embedded widget. The script address and the allowed hosts are
+    // fixed here: nothing the server answers can choose which script this page loads.
+    var CLICKSIGN_SCRIPT = "https://cdn-public-library.clicksign.com/embedded/embedded.min-2.1.0.js";
+    var CLICKSIGN_HOSTS = ["https://app.clicksign.com", "https://sandbox.clicksign.com"];
+    var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    function loadScript(src, ok, bad) {
+        if (window.Clicksign) { ok(); return; }
+        var el = document.createElement("script");
+        el.src = src;
+        el.async = true;
+        el.onload = ok;
+        el.onerror = bad;
+        document.head.appendChild(el);
+    }
+
     function init(root) {
         var domain = root.getAttribute("data-esign-domain");
         var open = root.querySelector("[data-esign-open]");
@@ -60,6 +76,29 @@
                 })
                 .then(function (res) {
                     if (!res) return;
+                    var embed = res.ok && res.d && res.d.embed;
+                    if (embed) {
+                        if (embed.provider !== "clicksign" || !UUID.test(String(embed.signer_id)) || CLICKSIGN_HOSTS.indexOf(embed.endpoint) === -1) { fail(res, res.d); return; }
+                        say("Carregando o assinador…");
+                        loadScript(CLICKSIGN_SCRIPT, function () {
+                            var box = root.querySelector("[data-esign-embed]");
+                            try {
+                                var widget = new window.Clicksign(embed.signer_id);
+                                widget.endpoint = embed.endpoint;
+                                widget.origin = window.location.origin;
+                                widget.on("signed", function () {
+                                    // The browser event is only a convenience: the state the owner sees comes from the provider's webhook.
+                                    say("Assinatura concluída. Obrigado!");
+                                });
+                                form.hidden = true;
+                                open.hidden = true;
+                                box.hidden = false;
+                                widget.mount(box.id);
+                                say("");
+                            } catch (e) { fail(null, null); }
+                        }, function () { fail(null, null); });
+                        return;
+                    }
                     var url = res.ok && res.d && res.d.sign_url;
                     if (!url || url.indexOf("https://") !== 0) { fail(res, res.d); return; }
                     say("Abrindo o assinador…");

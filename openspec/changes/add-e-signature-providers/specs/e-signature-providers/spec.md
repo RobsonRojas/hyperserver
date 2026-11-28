@@ -164,3 +164,22 @@ O painel SHALL permitir ao dono escolher o provedor e o ambiente, informar o tok
 #### Scenario: Solicitações no registro
 - **WHEN** o dono abre um registro com solicitações de assinatura
 - **THEN** o painel lista cada solicitação com o estado e indica quando o documento assinado ainda está sendo baixado
+
+### Requirement: Clicksign
+O sistema SHALL integrar o Clicksign pela API v3 de envelopes: criar o envelope, o documento, o signatário e os dois requisitos (qualificação "agree"/"sign" e autenticação "embedded_signature") e ativar o envelope, devolvendo à página os dados do assinador embutido (id do signatário e endereço do ambiente) em vez de um link. O sistema SHALL NOT consultar o Clicksign periodicamente: o estado de uma solicitação pendente só muda por webhook, e o estado vem sempre da API depois do evento.
+
+#### Scenario: Envelope montado e ativado
+- **WHEN** o visitante pede a assinatura em um site com Clicksign
+- **THEN** o sistema cria envelope, documento, signatário (sem e-mail de solicitação) e os dois requisitos, ativa o envelope e devolve o id do signatário e o endereço do ambiente
+
+#### Scenario: Falha no meio da montagem
+- **WHEN** uma etapa depois da criação do envelope falha
+- **THEN** o envelope em rascunho é removido, a solicitação fica em "error" e o visitante não vê detalhe do provedor
+
+#### Scenario: Envelope fechado sem arquivo assinado
+- **WHEN** o webhook chega e o envelope está "closed" mas não há arquivo assinado
+- **THEN** a solicitação continua pendente (um envelope também fecha no prazo, possivelmente sem assinatura)
+
+#### Scenario: Sem consulta periódica
+- **WHEN** uma solicitação do Clicksign fica pendente além do intervalo de reconciliação
+- **THEN** a reconciliação não consulta o Clicksign; só os anexos devidos de solicitações já assinadas são baixados

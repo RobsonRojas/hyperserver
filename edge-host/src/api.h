@@ -190,16 +190,18 @@ inline std::string security_header_lines() {
     // With TRACKING_ENABLED (the default) the site policy also allows the Tag Manager and Meta Pixel origins, which the
     // consent loader contacts only after the visitor accepts. The policy is per platform, not per site: the
     // headers are written before the site is known. TRACKING_ENABLED=false keeps the strict policy.
+    // The site policy also allows Clicksign's embedded signing widget (script from its CDN, frame from its app hosts): the
+    // e-signature button loads it only on a site whose owner chose Clicksign (openspec: add-e-signature-providers).
     static const std::string strict_csp =
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
     static const std::string csp = env_flag("TRACKING_ENABLED", true)
-        ? std::string("default-src 'self'; script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://connect.facebook.net; "
+        ? std::string("default-src 'self'; script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://connect.facebook.net https://cdn-public-library.clicksign.com; "
                       "style-src 'self' 'unsafe-inline'; img-src 'self' data: https://www.google-analytics.com https://www.googletagmanager.com https://www.facebook.com; "
                       "connect-src 'self' https://www.google-analytics.com https://region1.google-analytics.com https://www.facebook.com https://connect.facebook.net; "
-                      "frame-src https://www.googletagmanager.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'")
-        : std::string("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-                      "img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; "
+                      "frame-src https://www.googletagmanager.com https://app.clicksign.com https://sandbox.clicksign.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'")
+        : std::string("default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn-public-library.clicksign.com; style-src 'self' 'unsafe-inline'; "
+                      "img-src 'self' data:; frame-src https://app.clicksign.com https://sandbox.clicksign.com; object-src 'none'; base-uri 'self'; form-action 'self'; "
                       "frame-ancestors 'self'");
     // Admin panel: Vue (global build, runtime template compilation, hence 'unsafe-eval') and the built Tailwind CSS,
     // both served from its own origin (admin-panel/vendor, see admin-panel/build/build.sh). No third-party host.

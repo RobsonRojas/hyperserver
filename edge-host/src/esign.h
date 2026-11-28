@@ -152,9 +152,12 @@ inline Request get_request(store::Handle db, const crm::SiteKeys& k, const std::
 inline bool find_by_external(store::Handle db, const std::string& provider, const std::string& external_id,
                              std::string& domain, std::string& id) {
     if (external_id.empty()) return false;
-    crm::Stmt s(db, "SELECT site_domain, id FROM esign_requests WHERE provider = ? AND external_id = ?");
+    // Most providers name the stored id exactly; Clicksign names only the document half of it (a prefix match).
+    std::string like = core::esign_provider::external_like(provider, external_id);
+    crm::Stmt s(db, like.empty() ? "SELECT site_domain, id FROM esign_requests WHERE provider = ? AND external_id = ?"
+                                 : "SELECT site_domain, id FROM esign_requests WHERE provider = ? AND external_id LIKE ?");
     if (!s) return false;
-    s.text(1, provider); s.text(2, external_id);
+    s.text(1, provider); s.text(2, like.empty() ? external_id : like);
     if (!s.row()) return false;
     domain = s.col_text(0); id = s.col_text(1);
     return true;
@@ -303,12 +306,118 @@ inline json zapsign_call(const std::string& command, const json& p, std::string&
     return fail(error, "unknown command");
 }
 
+// ---- Clicksign (API v3, envelopes) ----
+// Facts below come from developers.clicksign.com: the token goes raw in `Authorization` (no Bearer); bodies are JSON:API
+// (application/vnd.api+json); an envelope needs a document, a signer and two requirements (qualification "agree"/"sign" and
+// authentication "provide_evidence"/"embedded_signature") before it is activated with PATCH status=running. The API returns NO
+// signing link: the visitor signs in Clicksign's embedded widget, which needs only the signer id. The production API host is not
+// stated in the pages read (assumption: app.clicksign.com, the widget's own host).
+inline std::string clicksign_base(const std::string& env) {
+    const char* over = std::getenv("ESIGN_API_BASE_CLICKSIGN");
+    if (over && *over && import_fetch::loopback_allowed()) return over;  // the test stub only; production ignores it
+    return env == "sandbox" ? "https://sandbox.clicksign.com/api/v3" : "https://app.clicksign.com/api/v3";
+}
+inline std::string clicksign_widget_host(const std::string& env) {
+    return env == "sandbox" ? "https://sandbox.clicksign.com" : "https://app.clicksign.com";
+}
+
+inline json clicksign_call(const std::string& command, const json& p, std::string& error) {
+    namespace ep = core::esign_provider;
+    if (command == "parse-webhook") {
+        std::string doc = ep::clicksign_webhook_document(p.value("body", json()));
+        if (doc.empty()) return fail(error, "webhook without a document");
+        return json{{"external_id", doc}};
+    }
+    json creds = p.value("creds", json::object());
+    std::string token = creds.is_object() && creds.value("api_token", json()).is_string() ? creds["api_token"].get<std::string>() : "";
+    std::string env = p.value("env", "");
+    if (token.empty() || !valid_env(env)) return fail(error, "invalid provider settings");
+    std::string base = clicksign_base(env);
+    esign_http::Headers h = {{"Authorization", token}, {"Accept", "application/vnd.api+json"}, {"Content-Type", "application/vnd.api+json"}};
+    // One JSON:API call. Success is the expected status; the body (when any) must be a JSON object.
+    auto api = [&](const char* method, const std::string& path, const json& body, int want, json& out) {
+        esign_http::Response r = esign_http::request(method, base + path, h, body.is_null() ? "" : body.dump());
+        if (r.status == 0) { error = r.error; return false; }
+        if (r.status != want) { error = "provider answered HTTP " + std::to_string(r.status); return false; }
+        out = r.body.empty() ? json::object() : json::parse(r.body, nullptr, false);
+        if (!out.is_object()) { error = "provider returned invalid JSON"; return false; }
+        return true;
+    };
+    auto id_of = [](const json& r) {
+        return r.contains("data") && r["data"].is_object() ? ep::str_at(r["data"], "id") : std::string();
+    };
+    auto rel = [](const char* type, const std::string& id) { return json{{"data", json{{"type", type}, {"id", id}}}}; };
+
+    if (command == "create") {
+        json signer = p.value("signer", json::object());
+        json r;
+        std::string name = p.value("name", "Documento");
+        if (!api("POST", "/envelopes", json{{"data", json{{"type", "envelopes"}, {"attributes", json{{"name", name.substr(0, 120)}}}}}}, 201, r)) return json::object();
+        std::string envelope = id_of(r);
+        if (!ep::is_uuid(envelope)) return fail(error, "provider did not return an envelope");
+        // Whatever fails after this point leaves a draft envelope behind: remove it (best effort, never an error of its own).
+        auto abandon = [&]() { json ignore; std::string keep = error; api("DELETE", "/envelopes/" + envelope, json(), 204, ignore); error = keep; return json::object(); };
+        std::string dpath = "/envelopes/" + envelope;
+        std::string b64 = p.value("pdf_b64", "");
+        if (!api("POST", dpath + "/documents", json{{"data", json{{"type", "documents"}, {"attributes", json{{"filename", "documento.pdf"}, {"content_base64", "data:application/pdf;base64," + b64}}}}}}, 201, r)) return abandon();
+        std::string document = id_of(r);
+        if (!ep::is_uuid(document)) { error = "provider did not return a document"; return abandon(); }
+        // communicate_events none: the visitor signs in the widget on the page, so no e-mail with a link is sent.
+        json attrs = {{"name", signer.value("name", "")}, {"email", signer.value("email", "")}, {"has_documentation", false},
+                      {"communicate_events", json{{"signature_request", "none"}, {"signature_reminder", "none"}, {"document_signed", "email"}}}};
+        if (!api("POST", dpath + "/signers", json{{"data", json{{"type", "signers"}, {"attributes", attrs}}}}, 201, r)) return abandon();
+        std::string signer_id = id_of(r);
+        if (!ep::is_uuid(signer_id)) { error = "provider did not return a signer"; return abandon(); }
+        for (const json& attributes : {json{{"action", "agree"}, {"role", "sign"}}, json{{"action", "provide_evidence"}, {"auth", "embedded_signature"}}}) {
+            json body = {{"data", json{{"type", "requirements"}, {"attributes", attributes},
+                                       {"relationships", json{{"document", rel("documents", document)}, {"signer", rel("signers", signer_id)}}}}}};
+            if (!api("POST", dpath + "/requirements", body, 201, r)) return abandon();
+        }
+        if (!api("PATCH", dpath, json{{"data", json{{"id", envelope}, {"type", "envelopes"}, {"attributes", json{{"status", "running"}}}}}}, 200, r)) return abandon();
+        return json{{"external_id", ep::clicksign_pack(envelope, document)},
+                    {"embed", json{{"provider", "clicksign"}, {"signer_id", signer_id}, {"endpoint", clicksign_widget_host(env)}}}};
+    }
+
+    std::string envelope, document;
+    if (!ep::clicksign_unpack(p.value("external_id", ""), envelope, document)) return fail(error, "missing field external_id");
+    // The signed file link of a document ("" until it exists). Each link lives 5 minutes.
+    auto signed_link = [&](std::string& url) {
+        json r;
+        if (!api("GET", "/envelopes/" + envelope + "/documents/" + document, json(), 200, r)) return false;
+        const json& d = r.contains("data") && r["data"].is_object() ? r["data"] : r;
+        url.clear();
+        if (d.contains("links") && d["links"].is_object() && d["links"].contains("files") && d["links"]["files"].is_object())
+            url = ep::str_at(d["links"]["files"], "signed");
+        return true;
+    };
+    if (command == "status") {
+        json r;
+        if (!api("GET", "/envelopes/" + envelope, json(), 200, r)) return json::object();
+        const json& e = r.contains("data") && r["data"].is_object() && r["data"].contains("attributes") ? r["data"]["attributes"] : r;
+        bool closed = ep::lower(ep::str_at(e, "status")) == "closed";
+        std::string url;
+        if (closed && !signed_link(url)) return json::object();
+        return json{{"state", ep::clicksign_state(e, !url.empty())}};
+    }
+    if (command == "fetch") {
+        std::string url;
+        if (!signed_link(url)) return json::object();
+        if (url.empty()) return fail(error, "signed file is not available yet");
+        esign_http::Response r = esign_http::request("GET", url, {}, "");  // a pre-signed link: no credentials (https is enforced there)
+        if (r.status == 0) return fail(error, r.error);
+        if (r.status != 200 || r.body.empty()) return fail(error, "signed file is not available yet");
+        return json{{"pdf_b64", core::base64::encode(r.body)}};
+    }
+    return fail(error, "unknown command");
+}
+
 // Runs one adapter command. Same signature the routes already use, so they do not change with the provider.
 inline json call(const std::string& command, const json& payload, std::string& error) {
     error.clear();
     std::string provider = payload.value("provider", "");
     if (!valid_provider(provider)) return fail(error, "unknown provider");
     if (provider == "zapsign") return zapsign_call(command, payload, error);
+    if (provider == "clicksign") return clicksign_call(command, payload, error);
     return fail(error, "provider is not implemented");
 }
 
