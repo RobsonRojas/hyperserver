@@ -50,7 +50,7 @@ function wsUrl() {
     }
     if (msg.method === "Fetch.requestPaused") {
       const url = msg.params.request.url;
-      if (url.startsWith("https://app.zapsign.example/")) {
+      if (url.startsWith("https://app.zapsign.example/") || url.startsWith("https://assina.ae/")) {
         if (msg.params.resourceType === "Document") opened.push(url);  // not the favicon the browser asks for next
         send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "text/html" }],
                                        body: Buffer.from("<html><body id=signer>signer opened</body></html>").toString("base64") });
@@ -86,7 +86,7 @@ function wsUrl() {
   await send("Runtime.enable");
   await send("Page.enable");
   await send("Network.enable");
-  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }, { urlPattern: "https://cdn-public-library.clicksign.com/*" }, { urlPattern: "https://sandbox.d4sign.com.br/*" }] });
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }, { urlPattern: "https://assina.ae/*" }, { urlPattern: "https://cdn-public-library.clicksign.com/*" }, { urlPattern: "https://sandbox.d4sign.com.br/*" }] });
   await send("Page.navigate", { url: pageUrl });
   await waitFor("document.readyState === 'complete'", "page load");
   const out = { steps: {} };

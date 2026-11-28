@@ -411,7 +411,7 @@ Pendente em produção: gerar a chave, ligar, enviar um formulário real e confe
 ### Assinatura de documentos (change add-e-signature-providers)
 
 O dono do site escolhe um provedor em **CRM → Assinatura**, informa o token da API (guardado cifrado pela chave do site; o painel
-nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje têm adaptador o **ZapSign**, o **Clicksign** e o **D4Sign**.
+nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje têm adaptador o **ZapSign**, o **Clicksign**, o **D4Sign** e o **Autentique**.
 
 - **Migração `038_esign.sql`**: em SQLite o edge aplica ao subir. **Em Postgres rode `ops/pg_migrate.py migrate` antes de reiniciar o edge novo.**
 - **Webhook**: o painel mostra o endereço (`/api/esign/webhook/<domínio>/<segredo>`). O dono o cola no painel do provedor
@@ -432,6 +432,10 @@ nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão 
   próprio D4Sign dentro da página (a CSP já permite `secure.d4sign.com.br` e `sandbox.d4sign.com.br`). O webhook chega em form-data: ative o Webhook 2.0 do
   cofre (Opções da conta > Dev API > Webhook) com o endereço mostrado no painel; sem webhook, a reconciliação confere o estado a cada
   `ESIGN_RECONCILE_SECONDS`. O host do quadro no sandbox (`sandbox.d4sign.com.br`) e o uso sem CPF (`foreign: "1"`) são hipóteses a confirmar no sandbox.
+- **Autentique**: informe o token da API (Autentique > Desenvolvedores > Chaves de API). Teste: o sandbox é o argumento `sandbox: true`, no mesmo host e
+  com o mesmo token; documentos de teste não gastam créditos e somem em alguns dias. O visitante abre o link de assinatura (`assina.ae`) e o Autentique
+  também lhe envia o convite por e-mail. Cadastre o webhook no painel do Autentique (Desenvolvedores > Webhooks) com o endereço mostrado aqui e os eventos
+  `document.finished`, `signature.accepted` e `signature.rejected`; sem webhook, a reconciliação confere o estado a cada `ESIGN_RECONCILE_SECONDS`.
 - **Limites** (`edge.env`; ver `.env.example`): `ESIGN_SITE_HOURLY` (30) pedidos por site por hora, porque cada clique gasta a cota do dono
   no provedor; `ESIGN_TOKEN_SECONDS` (600) vida do token de uso único do botão.
 - **Dados**: o visitante vira um registro do CRM (formulário "esign") com o consentimento; o PDF assinado vira anexo desse registro e entra

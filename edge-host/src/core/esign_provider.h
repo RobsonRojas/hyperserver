@@ -177,4 +177,57 @@ inline json webhook_fields(const std::string& body, const std::string& content_t
     return j.is_object() ? j : json();
 }
 
+// ---- Autentique (GraphQL v2) ----
+// An id Autentique hands out is not a UUID; it is inlined into a GraphQL document, so it is restricted to a safe alphabet.
+inline bool autentique_id(const std::string& s) {
+    if (s.empty() || s.size() > 80) return false;
+    for (char c : s)
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') return false;
+    return true;
+}
+
+// The API has no document-level status, only per-signature events. Refused when any signature was rejected; signed when there
+// is at least one signature and every one has been signed (a signature waiting for a biometric check carries `signed_unapproved`,
+// not `signed`, so it stays pending). Accepts the whole {"data": {"document": ...}} answer or the document itself.
+inline std::string autentique_state(const json& answer) {
+    const json* doc = &answer;
+    if (answer.is_object() && answer.contains("data") && answer["data"].is_object() && answer["data"].contains("document")) doc = &answer["data"]["document"];
+    if (!doc->is_object() || !doc->contains("signatures") || !(*doc)["signatures"].is_array() || (*doc)["signatures"].empty()) return "pending";
+    bool all_signed = true;
+    for (const json& sig : (*doc)["signatures"]) {
+        if (!sig.is_object()) { all_signed = false; continue; }
+        auto set = [&](const char* key) { auto it = sig.find(key); return it != sig.end() && !it->is_null(); };
+        if (set("rejected")) return "refused";
+        if (!set("signed")) all_signed = false;
+    }
+    return all_signed ? "signed" : "pending";
+}
+
+// Webhook {"event": {"type": "document.finished", "data": {"object": "document", "id": "..."}}} names the document in
+// data.id; a signature event ("signature.accepted", "signature.rejected", ...) names it in data.document (an id or an object).
+inline std::string autentique_webhook_document(const json& payload_body) {
+    json body = payload_body;
+    if (body.is_string()) body = json::parse(body.get<std::string>(), nullptr, false);
+    if (!body.is_object() || !body.contains("event") || !body["event"].is_object() || !body["event"].contains("data") || !body["event"]["data"].is_object()) return "";
+    const json& data = body["event"]["data"];
+    std::string id;
+    if (str_at(data, "object") == "signature") {
+        if (data.contains("document") && data["document"].is_string()) id = data["document"].get<std::string>();
+        else if (data.contains("document") && data["document"].is_object()) id = str_at(data["document"], "id");
+    } else {
+        id = str_at(data, "id");
+    }
+    return autentique_id(id) ? id : "";
+}
+
+// Host of a link Autentique itself serves: only there is the API token ever sent along with a download.
+inline bool autentique_host(const std::string& url) {
+    size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return false;
+    size_t start = scheme + 3, end = url.find_first_of("/:?#", start);
+    std::string host = lower(url.substr(start, end == std::string::npos ? std::string::npos : end - start));
+    const std::string suffix = ".autentique.com.br";
+    return url.rfind("https://", 0) == 0 && host.size() > suffix.size() && host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 }  // namespace core::esign_provider

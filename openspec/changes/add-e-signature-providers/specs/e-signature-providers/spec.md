@@ -207,3 +207,30 @@ O sistema SHALL integrar o D4Sign pela API v1: enviar o PDF ao cofre informado p
 - **WHEN** qualquer chamada ao D4Sign falha
 - **THEN** o token e a chave de criptografia não aparecem no log do edge nem na resposta
 
+### Requirement: Autentique
+O sistema SHALL integrar o Autentique pela API GraphQL v2: enviar o PDF em uma chamada multipart (com `sandbox: true` no ambiente de teste), cadastrar o signatário por e-mail e devolver à página o link de assinatura (o do próprio retorno do documento ou o de `createLinkToSignature`). O estado SHALL ser lido das assinaturas do documento (assinado quando todas assinaram, recusado quando alguma foi rejeitada), pois a API não tem estado do documento. Uma resposta HTTP 200 com `errors` SHALL ser tratada como falha, sem repetir o texto do provedor.
+
+#### Scenario: Documento criado e link devolvido
+- **WHEN** o visitante pede a assinatura em um site com Autentique
+- **THEN** o sistema envia o PDF por multipart GraphQL, obtém o link de assinatura e o devolve à página
+
+#### Scenario: Ambiente de teste
+- **WHEN** o provedor está no ambiente sandbox
+- **THEN** o documento é criado com `sandbox: true`, e no ambiente de produção o argumento não é enviado
+
+#### Scenario: Erro dentro de uma resposta 200
+- **WHEN** o Autentique responde 200 com `errors`
+- **THEN** a solicitação fica em "error", o visitante não vê detalhe do provedor e o token não aparece em log
+
+#### Scenario: Sem link de assinatura
+- **WHEN** o documento foi criado mas nenhum link pode ser obtido
+- **THEN** o documento é removido e a solicitação fica em "error"
+
+#### Scenario: Estado pelas assinaturas
+- **WHEN** chega o evento `document.finished`, `signature.accepted` ou `signature.rejected`
+- **THEN** o sistema consulta as assinaturas na API; todas assinadas resultam em "signed", qualquer rejeição em "refused" e o restante continua pendente
+
+#### Scenario: Identificador seguro
+- **WHEN** o webhook traz um identificador de documento com caracteres fora do alfabeto seguro
+- **THEN** o sistema o ignora e nenhuma consulta é montada com ele
+

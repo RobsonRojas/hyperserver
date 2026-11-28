@@ -486,6 +486,115 @@ inline json d4sign_call(const std::string& command, const json& p, std::string& 
     return fail(error, "unknown command");
 }
 
+// ---- Autentique (GraphQL v2) ----
+// Facts from docs.autentique.com.br: one endpoint (POST /v2/graphql), `Authorization: Bearer <token>`; the PDF goes in a GraphQL
+// multipart request (operations / map / file); the sandbox is the argument `sandbox: true` of createDocument (same host and token);
+// the signing link comes from `createLinkToSignature(public_id)` (a short assina.ae link) or from `link { short_link }` when the
+// document answer has it. There is NO document-level status: the state is read from the signatures' `signed` / `rejected` events.
+// Autentique also e-mails the signer. Ids are inlined into GraphQL text only after a strict alphabet check.
+inline std::string autentique_endpoint() {
+    const char* over = std::getenv("ESIGN_API_BASE_AUTENTIQUE");
+    if (over && *over && import_fetch::loopback_allowed()) return over;  // the test stub only; production ignores it
+    return "https://api.autentique.com.br/v2/graphql";
+}
+
+inline json autentique_call(const std::string& command, const json& p, std::string& error) {
+    namespace ep = core::esign_provider;
+    if (command == "parse-webhook") {
+        std::string doc = ep::autentique_webhook_document(p.value("body", json()));
+        if (doc.empty()) return fail(error, "webhook without a document");
+        return json{{"external_id", doc}};
+    }
+    json creds = p.value("creds", json::object());
+    std::string token = creds.is_object() && creds.value("api_token", json()).is_string() ? creds["api_token"].get<std::string>() : "";
+    std::string env = p.value("env", "");
+    if (token.empty() || !valid_env(env)) return fail(error, "invalid provider settings");
+    std::string url = autentique_endpoint();
+    esign_http::Headers auth = {{"Authorization", "Bearer " + token}};
+    // One GraphQL call (JSON). An HTTP 200 can still carry `errors`: that is a failure, and its text is never repeated.
+    auto graphql = [&](const std::string& query, json& data) {
+        esign_http::Headers h = auth;
+        h.push_back({"Content-Type", "application/json"});
+        esign_http::Response r = esign_http::request("POST", url, h, json{{"query", query}}.dump());
+        if (r.status == 0) { error = r.error; return false; }
+        if (r.status != 200) { error = "provider answered HTTP " + std::to_string(r.status); return false; }
+        json out = json::parse(r.body, nullptr, false);
+        if (!out.is_object() || !out.contains("data") || !out["data"].is_object()) { error = "provider returned an invalid answer"; return false; }
+        if (out.contains("errors") && out["errors"].is_array() && !out["errors"].empty()) { error = "provider rejected the request"; return false; }
+        data = out["data"];
+        return true;
+    };
+
+    if (command == "create") {
+        json signer = p.value("signer", json::object());
+        std::string name = p.value("name", "Documento");
+        std::string pdf;
+        if (!core::base64::decode(p.value("pdf_b64", ""), pdf) || pdf.empty()) return fail(error, "invalid document");
+        std::string query = std::string("mutation CreateDocumentMutation($document: DocumentInput!, $signers: [SignerInput!]!, $file: Upload!) { createDocument(") +
+                            (env == "sandbox" ? "sandbox: true, " : "") +
+                            "document: $document, signers: $signers, file: $file) { id signatures { public_id link { short_link } } } }";
+        json operations = {{"query", query},
+                           {"variables", json{{"document", json{{"name", name.substr(0, 120)}}},
+                                              {"signers", json::array({json{{"email", signer.value("email", "")}, {"action", "SIGN"}}})},
+                                              {"file", nullptr}}}};
+        std::string boundary = "----SuperServerEsign" + std::to_string(api::now_epoch()) + std::to_string(reinterpret_cast<uintptr_t>(&pdf) & 0xffffff);
+        auto part = [&](const std::string& head, const std::string& data) { return "--" + boundary + "\r\n" + head + "\r\n\r\n" + data + "\r\n"; };
+        std::string body = part("Content-Disposition: form-data; name=\"operations\"", operations.dump()) +
+                           part("Content-Disposition: form-data; name=\"map\"", R"({"file":["variables.file"]})") +
+                           part("Content-Disposition: form-data; name=\"file\"; filename=\"documento.pdf\"\r\nContent-Type: application/pdf", pdf) +
+                           "--" + boundary + "--\r\n";
+        esign_http::Headers h = auth;
+        h.push_back({"Content-Type", "multipart/form-data; boundary=" + boundary});
+        esign_http::Response r = esign_http::request("POST", url, h, body);
+        if (r.status == 0) return fail(error, r.error);
+        if (r.status != 200) return fail(error, "provider answered HTTP " + std::to_string(r.status));
+        json out = json::parse(r.body, nullptr, false);
+        if (!out.is_object() || !out.contains("data") || !out["data"].is_object() || (out.contains("errors") && out["errors"].is_array() && !out["errors"].empty()))
+            return fail(error, "provider rejected the request");
+        const json& created = out["data"].contains("createDocument") ? out["data"]["createDocument"] : json();
+        std::string id = created.is_object() ? ep::str_at(created, "id") : "";
+        if (!ep::autentique_id(id)) return fail(error, "provider did not return a document");
+        // Whatever fails after this point leaves a document behind: remove it (best effort, never an error of its own).
+        auto abandon = [&]() { json ignore; std::string keep = error; graphql("mutation { deleteDocument(id: \"" + id + "\") }", ignore); error = keep; return json::object(); };
+        std::string public_id, link;
+        if (created.contains("signatures") && created["signatures"].is_array() && !created["signatures"].empty() && created["signatures"][0].is_object()) {
+            const json& sig = created["signatures"][0];
+            public_id = ep::str_at(sig, "public_id");
+            if (sig.contains("link") && sig["link"].is_object()) link = ep::str_at(sig["link"], "short_link");
+        }
+        if (link.empty()) {
+            if (!ep::autentique_id(public_id)) { error = "provider did not return a signature"; return abandon(); }
+            json data;
+            if (!graphql("mutation { createLinkToSignature(public_id: \"" + public_id + "\") { short_link } }", data)) return abandon();
+            link = data.contains("createLinkToSignature") && data["createLinkToSignature"].is_object() ? ep::str_at(data["createLinkToSignature"], "short_link") : "";
+        }
+        if (link.rfind("https://", 0) != 0) { error = "provider did not return a signing link"; return abandon(); }
+        return json{{"external_id", id}, {"sign_url", link}};
+    }
+
+    std::string id = p.value("external_id", "");
+    if (!ep::autentique_id(id)) return fail(error, "missing field external_id");
+    json data;
+    if (command == "status") {
+        if (!graphql("query { document(id: \"" + id + "\") { id signatures { public_id signed { created_at } rejected { created_at } } } }", data)) return json::object();
+        return json{{"state", ep::autentique_state(json{{"data", data}})}};
+    }
+    if (command == "fetch") {
+        if (!graphql("query { document(id: \"" + id + "\") { files { signed } } }", data)) return json::object();
+        std::string link;
+        if (data.contains("document") && data["document"].is_object() && data["document"].contains("files") && data["document"]["files"].is_object())
+            link = ep::str_at(data["document"]["files"], "signed");
+        if (link.empty()) return fail(error, "signed file is not available yet");
+        // Try without credentials first. Only a link on Autentique's own hosts may get the token, and only when it asks for one.
+        esign_http::Response f = esign_http::request("GET", link, {}, "");
+        if ((f.status == 401 || f.status == 403) && ep::autentique_host(link)) f = esign_http::request("GET", link, auth, "");
+        if (f.status == 0) return fail(error, f.error);
+        if (f.status != 200 || f.body.empty()) return fail(error, "signed file is not available yet");
+        return json{{"pdf_b64", core::base64::encode(f.body)}};
+    }
+    return fail(error, "unknown command");
+}
+
 // Runs one adapter command. Same signature the routes already use, so they do not change with the provider.
 inline json call(const std::string& command, const json& payload, std::string& error) {
     error.clear();
@@ -494,6 +603,7 @@ inline json call(const std::string& command, const json& payload, std::string& e
     if (provider == "zapsign") return zapsign_call(command, payload, error);
     if (provider == "clicksign") return clicksign_call(command, payload, error);
     if (provider == "d4sign") return d4sign_call(command, payload, error);
+    if (provider == "autentique") return autentique_call(command, payload, error);
     return fail(error, "provider is not implemented");
 }
 

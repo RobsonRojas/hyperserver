@@ -85,6 +85,28 @@ int main() {
     EXPECT_TRUE(webhook_fields("garbage", "multipart/form-data; boundary=XX").is_null());
     EXPECT_TRUE(webhook_fields("uuid=" + D, "application/x-www-form-urlencoded").is_object());
     EXPECT_TRUE(d4sign_webhook_document(webhook_fields("uuid=" + D + "&type_post=1", "application/x-www-form-urlencoded")) == D);
+    // Autentique
+    EXPECT_TRUE(autentique_id("asc7d2ab-1_X") && !autentique_id("") && !autentique_id("a b") && !autentique_id("a\"b") && !autentique_id("a{b}") && !autentique_id(std::string(81, 'a')));
+    auto sig = [](bool signed_, bool rejected) { json j = json::object(); j["signed"] = signed_ ? json{{"created_at", "x"}} : json(); j["rejected"] = rejected ? json{{"created_at", "x"}} : json(); return j; };
+    EXPECT_TRUE(autentique_state(json{{"signatures", json::array({sig(true, false)})}}) == "signed");
+    EXPECT_TRUE(autentique_state(json{{"signatures", json::array({sig(false, false)})}}) == "pending");
+    EXPECT_TRUE(autentique_state(json{{"signatures", json::array({sig(false, true)})}}) == "refused");
+    EXPECT_TRUE(autentique_state(json{{"signatures", json::array({sig(true, false), sig(false, false)})}}) == "pending");   // all must sign
+    EXPECT_TRUE(autentique_state(json{{"signatures", json::array({sig(true, false), sig(false, true)})}}) == "refused");
+    EXPECT_TRUE(autentique_state(json{{"signatures", json::array()}}) == "pending");                                     // none: never signed
+    EXPECT_TRUE(autentique_state(json{{"signatures", json::array({json{{"signed_unapproved", json{{"created_at", "x"}}}}})}}) == "pending");
+    EXPECT_TRUE(autentique_state(json{{"data", json{{"document", json{{"signatures", json::array({sig(true, false)})}}}}}}) == "signed");
+    EXPECT_TRUE(autentique_state(json::object()) == "pending" && autentique_state(json("x")) == "pending" && autentique_state(json{{"signatures", 3}}) == "pending");
+    EXPECT_TRUE(autentique_state(json{{"signatures", json::array({3})}}) == "pending");
+    json whDoc = {{"event", json{{"type", "document.finished"}, {"data", json{{"object", "document"}, {"id", "abc123"}}}}}};
+    json whSig = {{"event", json{{"type", "signature.accepted"}, {"data", json{{"object", "signature"}, {"public_id", "s1"}, {"document", "abc123"}}}}}};
+    json whSigObj = {{"event", json{{"type", "signature.rejected"}, {"data", json{{"object", "signature"}, {"document", json{{"id", "abc123"}}}}}}}};
+    EXPECT_TRUE(autentique_webhook_document(whDoc) == "abc123" && autentique_webhook_document(whSig) == "abc123" && autentique_webhook_document(whSigObj) == "abc123");
+    EXPECT_TRUE(autentique_webhook_document(json(whDoc.dump())) == "abc123");
+    EXPECT_TRUE(autentique_webhook_document(json{{"event", json{{"data", json{{"object", "document"}, {"id", "a\"b"}}}}}}).empty());
+    EXPECT_TRUE(autentique_webhook_document(json::object()).empty() && autentique_webhook_document(json("nope")).empty() && autentique_webhook_document(json{{"event", 1}}).empty());
+    EXPECT_TRUE(autentique_host("https://api.autentique.com.br/x") && autentique_host("https://files.autentique.com.br:443/x?y=1"));
+    EXPECT_TRUE(!autentique_host("http://api.autentique.com.br/x") && !autentique_host("https://evilautentique.com.br/x") && !autentique_host("https://autentique.com.br.evil.com/x") && !autentique_host("https://s3.amazonaws.com/x") && !autentique_host("nope"));
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::puts("ok");
     return 0;

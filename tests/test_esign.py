@@ -218,6 +218,83 @@ class D4Stub(BaseHTTPRequestHandler):
     do_GET = do_POST = _route
 
 
+AU_TOKEN = "au-LIVE-TOKEN-" + "z9x8c7"
+AU_STUB_PORT = int(os.environ.get("TEST_ESIGN_AU_STUB_PORT", "18574"))
+
+
+class AuStub(BaseHTTPRequestHandler):
+    """Minimal Autentique GraphQL v2: createDocument (multipart upload), createLinkToSignature, document, deleteDocument."""
+    requests: list = []        # {"query", "variables", "file", "auth"} per call
+    docs: dict = {}            # id -> {"signed", "rejected", "public_id"}
+    graphql_errors = False
+    link_in_create = False     # True: createDocument answers the signing link itself
+    link_fails = False
+    counter = 0
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj=None, raw=None):
+        body = raw if raw is not None else json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.startswith("/files/"):
+            return self._send(200, raw=SIGNED)
+        self._send(404, {})
+
+    def do_POST(self):
+        import email
+        n = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(n)
+        ctype = self.headers.get("Content-Type", "")
+        file_bytes = None
+        if ctype.startswith("multipart/form-data"):
+            msg = email.message_from_bytes(("Content-Type: " + ctype + "\r\n\r\n").encode() + raw)
+            parts = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True) for p in msg.get_payload()}
+            operations = json.loads(parts["operations"])
+            file_bytes = parts.get("file")
+            mapping = json.loads(parts["map"])
+        else:
+            operations, mapping = json.loads(raw), None
+        AuStub.requests.append({"query": operations["query"], "variables": operations.get("variables"), "file": file_bytes, "map": mapping,
+                                "auth": self.headers.get("Authorization"), "ctype": ctype})
+        if self.headers.get("Authorization") != "Bearer " + AU_TOKEN:
+            return self._send(401, {"errors": [{"message": "bad token " + AU_TOKEN}]})
+        if AuStub.graphql_errors:
+            return self._send(200, {"errors": [{"message": "Something " + AU_TOKEN}], "data": None})
+        q = operations["query"]
+        if "createDocument" in q:
+            AuStub.counter += 1
+            did, sid = f"audoc{AuStub.counter}", f"ausig{AuStub.counter}"
+            AuStub.docs[did] = {"signed": False, "rejected": False, "public_id": sid}
+            link = {"short_link": f"https://assina.ae/{sid}"} if AuStub.link_in_create else None
+            return self._send(200, {"data": {"createDocument": {"id": did, "signatures": [{"public_id": sid, "link": link}]}}})
+        if "createLinkToSignature" in q:
+            if AuStub.link_fails:
+                return self._send(200, {"errors": [{"message": "no"}], "data": {"createLinkToSignature": None}})
+            sid = q.split('public_id: "')[1].split('"')[0]
+            return self._send(200, {"data": {"createLinkToSignature": {"short_link": f"https://assina.ae/{sid}"}}})
+        if "deleteDocument" in q:
+            did = q.split('id: "')[1].split('"')[0]
+            AuStub.docs.pop(did, None)
+            return self._send(200, {"data": {"deleteDocument": True}})
+        if "document(id:" in q:
+            did = q.split('document(id: "')[1].split('"')[0]
+            doc = AuStub.docs.get(did)
+            if doc is None:
+                return self._send(200, {"data": {"document": None}})
+            if "files" in q:
+                return self._send(200, {"data": {"document": {"files": {"signed": f"http://127.0.0.1:{AU_STUB_PORT}/files/{did}.pdf" if doc["signed"] else None}}}})
+            ev = {"created_at": "2026-01-01T00:00:00Z"}
+            sig = {"public_id": doc["public_id"], "signed": ev if doc["signed"] else None, "rejected": ev if doc["rejected"] else None}
+            return self._send(200, {"data": {"document": {"id": did, "signatures": [sig]}}})
+        self._send(200, {"errors": [{"message": "unknown operation"}], "data": None})
+
+
 CHROME = os.environ.get("CHROME_BINARY") or _shutil.which("google-chrome") or _shutil.which("chromium") or _shutil.which("chromium-browser")
 NODE = _shutil.which("node")
 DRIVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "esign_driver.js")
@@ -238,9 +315,11 @@ class EsignTests(CrmBase):
         threading.Thread(target=cls.click_stub.serve_forever, daemon=True).start()
         cls.d4_stub = HTTPServer(("127.0.0.1", D4_STUB_PORT), D4Stub)
         threading.Thread(target=cls.d4_stub.serve_forever, daemon=True).start()
+        cls.au_stub = HTTPServer(("127.0.0.1", AU_STUB_PORT), AuStub)
+        threading.Thread(target=cls.au_stub.serve_forever, daemon=True).start()
         cls.workdir = tempfile.mkdtemp(prefix="esign-")
         cls.log = os.path.join(cls.workdir, "edge.log")
-        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_RECONCILE_SECONDS": "3", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
+        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_RECONCILE_SECONDS": "3", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
         cls.addClassCleanup(stop_edge, cls.proc)
         _, login = call("POST", "/api/login", {"username": ADMIN[0], "password": ADMIN[1]}, port=PORT)
         cls.admin = login["token"]
@@ -250,6 +329,7 @@ class EsignTests(CrmBase):
         cls.stub.shutdown()
         cls.click_stub.shutdown()
         cls.d4_stub.shutdown()
+        cls.au_stub.shutdown()
         stop_edge(cls.proc)
         for domain in cls.domains:
             shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
@@ -261,6 +341,8 @@ class EsignTests(CrmBase):
         ClickStub.calls.clear(); ClickStub.bodies.clear(); ClickStub.headers_seen.clear()
         D4Stub.fail_on = ""
         D4Stub.calls.clear(); D4Stub.queries.clear(); D4Stub.bodies.clear()
+        AuStub.requests.clear()
+        AuStub.graphql_errors = AuStub.link_in_create = AuStub.link_fails = False
 
     def site_with_record(self, provider=True):
         token, domain = self.owner_site()
@@ -901,6 +983,136 @@ class EsignTests(CrmBase):
         self.assertIn("https://secure.d4sign.com.br", frames)
         self.assertIn("https://sandbox.d4sign.com.br", frames)
         self.assertNotIn("d4sign", policy.split("script-src")[1].split(";")[0])
+
+    # ---- Autentique (GraphQL; signing link; state from the signatures; panel webhook) ----
+
+    def au_site(self, env="sandbox"):
+        token, domain, record = self.mk(provider=False)
+        self.configure(token, domain, provider="autentique", env=env, credentials={"api_token": AU_TOKEN}, pages=["index.html"])
+        self.set_document(token, domain)
+        return token, domain, record
+
+    @staticmethod
+    def au_mutations():
+        """What the edge sent to create the document; the reconciliation's status queries of older requests are not counted."""
+        return [r for r in AuStub.requests if r["query"].lstrip().startswith("mutation")]
+
+    def au_doc(self, domain):
+        return self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
+
+    def au_hook(self, domain, doc_id, kind="document.finished"):
+        data = {"object": "document", "id": doc_id} if kind.startswith("document.") else {"object": "signature", "public_id": "s", "document": doc_id}
+        body = json.dumps({"id": "wh", "object": "webhook", "event": {"id": "e", "type": kind, "data": data}})
+        return raw_call("POST", f"/api/esign/webhook/{domain}/{self.webhook_token(domain)}", raw=body, headers={"Content-Type": "application/json"}, port=PORT)
+
+    def test_60_autentique_uploads_the_pdf_in_a_multipart_graphql_call_and_returns_the_link(self):
+        token, domain, record = self.au_site()
+        status, data = self.request(token, domain, record, signer={"name": "Maria Souza", "email": "maria@example.com"})
+        self.assertEqual(status, 201, data)
+        doc = self.au_doc(domain)
+        self.assertRegex(data["sign_url"], r"^https://assina\.ae/ausig\d+$")
+        self.assertNotIn("embed", data)
+        first = self.au_mutations()[0]
+        self.assertEqual(first["auth"], "Bearer " + AU_TOKEN)
+        self.assertTrue(first["ctype"].startswith("multipart/form-data; boundary="))
+        self.assertEqual(first["file"], PDF)                                  # the exact bytes the owner uploaded
+        self.assertEqual(first["map"], {"file": ["variables.file"]})
+        self.assertIn("sandbox: true", first["query"])                         # the sandbox environment
+        self.assertEqual(first["variables"]["signers"], [{"email": "maria@example.com", "action": "SIGN"}])
+        self.assertIsNone(first["variables"]["file"])
+        # the answer carried no link, so the signature link was asked for
+        self.assertEqual(len(self.au_mutations()), 2)
+        self.assertIn("createLinkToSignature", self.au_mutations()[1]["query"])
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "pending")
+
+    def test_61_autentique_production_does_not_use_the_sandbox_argument(self):
+        token, domain, record = self.au_site(env="production")
+        self.assertEqual(self.request(token, domain, record)[0], 201)
+        self.assertNotIn("sandbox", self.au_mutations()[0]["query"])
+
+    def test_62_autentique_uses_the_link_of_the_create_answer_when_it_has_one(self):
+        token, domain, record = self.au_site()
+        AuStub.link_in_create = True
+        AuStub.link_fails = True            # asking for a link would fail: it must not be asked
+        status, data = self.request(token, domain, record)
+        self.assertEqual(status, 201, data)
+        self.assertRegex(data["sign_url"], r"^https://assina\.ae/ausig\d+$")
+        self.assertEqual(len(self.au_mutations()), 1)
+
+    def test_63_autentique_graphql_errors_in_a_200_are_a_failure_that_hides_details(self):
+        token, domain, record = self.au_site()
+        AuStub.graphql_errors = True
+        status, data = self.request(token, domain, record)
+        self.assertEqual(status, 502)
+        self.assertNotIn(AU_TOKEN, json.dumps(data))
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "error")
+
+    def test_64_autentique_without_any_link_removes_the_document(self):
+        token, domain, record = self.au_site()
+        AuStub.link_fails = True
+        status, data = self.request(token, domain, record)
+        self.assertEqual(status, 502)
+        self.assertTrue([r for r in AuStub.requests if "deleteDocument" in r["query"]], "the document must be removed")
+        self.assertEqual(AuStub.docs.keys() & {r["query"].split('id: "')[1].split('"')[0] for r in AuStub.requests if "deleteDocument" in r["query"]}, set())
+
+    def test_65_autentique_finished_webhook_stores_the_pdf_once(self):
+        token, domain, record = self.au_site()
+        self.request(token, domain, record)
+        doc = self.au_doc(domain)
+        AuStub.docs[doc]["signed"] = True
+        self.assertEqual(self.au_hook(domain, doc)[0], 200)
+        self.assertEqual(self.au_hook(domain, doc)[0], 200)
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
+        self.assertEqual([r[0] for r in self.rows("SELECT kind FROM crm_attachments WHERE site_domain = ?", (domain,))], ["signed"])
+
+    def test_66_autentique_signature_events_name_the_document_in_data_document(self):
+        token, domain, record = self.au_site()
+        self.request(token, domain, record)
+        doc = self.au_doc(domain)
+        AuStub.docs[doc]["rejected"] = True
+        self.assertEqual(self.au_hook(domain, doc, kind="signature.rejected")[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "refused")
+
+    def test_67_autentique_an_unsigned_document_stays_pending_on_any_event(self):
+        token, domain, record = self.au_site()
+        self.request(token, domain, record)
+        doc = self.au_doc(domain)
+        self.assertEqual(self.au_hook(domain, doc, kind="signature.viewed")[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "pending")
+
+    def test_68_autentique_webhook_needs_the_secret_and_a_safe_known_document(self):
+        token, domain, record = self.au_site()
+        self.request(token, domain, record)
+        body = json.dumps({"event": {"type": "document.finished", "data": {"object": "document", "id": self.au_doc(domain)}}})
+        self.assertEqual(raw_call("POST", f"/api/esign/webhook/{domain}/{'0' * 64}", raw=body, headers={"Content-Type": "application/json"}, port=PORT)[0], 401)
+        self.assertEqual(self.au_hook(domain, "nodoc")[0], 404)
+        self.assertEqual(self.au_hook(domain, 'a"b){x}')[0], 404)        # never reaches a GraphQL text
+        self.assertFalse([r for r in AuStub.requests if 'a"b' in r["query"]])
+
+    def test_69_autentique_pending_requests_are_reconciled_without_a_webhook(self):
+        token, domain, record = self.au_site()
+        self.request(token, domain, record)
+        AuStub.docs[self.au_doc(domain)]["signed"] = True
+        deadline = time.time() + 25
+        while time.time() < deadline and self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)) != [("signed", 0)]:
+            time.sleep(0.5)
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
+
+    def test_70_autentique_the_token_never_reaches_the_edge_log(self):
+        token, domain, record = self.au_site()
+        self.request(token, domain, record)
+        AuStub.graphql_errors = True
+        self.request(token, domain, record)
+        time.sleep(0.5)
+        with open(self.log, "rb") as fh:
+            self.assertNotIn(AU_TOKEN.encode(), fh.read())
+
+    def test_71_browser_autentique_opens_the_signing_link(self):
+        token, domain, record = self.au_site()
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open"})
+        self.assertEqual(out["api"], ["GET /token", "POST /request"])
+        self.assertEqual(len(out["opened"]), 1)
+        self.assertRegex(out["opened"][0], r"^https://assina\.ae/ausig\d+$")
 
     # ---- keys and deletion (1.2, 2.6) ----
 

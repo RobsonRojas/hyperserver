@@ -19,7 +19,7 @@
 - [x] 3.1 Adaptador ZapSign (conferido com a documentação oficial e testado contra stub local; falta o sandbox real, na 6.5, e confirmar o host do sandbox, que a documentação não cita)
 - [x] 3.2 Adaptador Clicksign (assinador embutido e só webhook; conferido com a documentação e testado contra stub local; falta o sandbox real, na 6.5)
 - [x] 3.3 Adaptador D4Sign (quadro embutido; conferido com a documentação e testado contra stub local; falta o sandbox real, na 6.5)
-- [ ] 3.4 Adaptador Autentique
+- [x] 3.4 Adaptador Autentique (GraphQL multipart, link de assinatura; conferido com a documentação e testado contra stub local; falta o sandbox real, na 6.5)
 - [ ] 3.5 Adaptador DocuSign (resolver a pergunta aberta do design)
 - [ ] 3.6 Adaptador gov.br manual com upload e checagem de assinatura digital
 
