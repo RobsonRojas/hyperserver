@@ -83,8 +83,12 @@ function wsUrl() {
 
   if (scenario.fileField) {
     await go("/crm/" + scenario.fileField.domain, "!!document.querySelector('[data-testid=crm-screen]')", "crm screen");
-    await click('[data-tab="forms"]');
-    await waitFor("document.querySelectorAll('[data-form]').length > 0", "a form");
+    // The screen finishes loading after it first shows: a click on the tab made before that can be undone by the reload. Click again until it holds.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await click('[data-tab="forms"]');
+      try { await waitFor("document.querySelectorAll('[data-form]').length > 0", "a form", 3000); break; } catch (e) { if (attempt === 4) throw e; }
+    }
+    await sleep(1200);  // the tab reloads its forms right after it shows them, and a reload drops a field added meanwhile
     await click('[data-action="add-field"]');
     out.steps.options_before = await evaluate("!!document.querySelector('[data-testid=crm-file-options]')");
     await evaluate(`(() => { const sel = [...document.querySelectorAll('select[aria-label="Tipo"]')].pop(); sel.value = 'file'; sel.dispatchEvent(new Event('change')); return true; })()`);

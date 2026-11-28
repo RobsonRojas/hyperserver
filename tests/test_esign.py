@@ -1298,13 +1298,14 @@ class EsignTests(CrmBase):
 
     def test_81_docusign_reuses_the_token_and_recovers_from_a_401(self):
         token, domain, record = self.ds_site()
-        self.assertEqual(self.request(token, domain, record)[0], 201)
-        first = DsStub.token_posts
-        self.assertEqual(self.request(token, domain, record)[0], 201)
-        self.assertEqual(DsStub.token_posts, first, "the access token must be reused")
+        for _ in range(12):
+            self.assertEqual(self.request(token, domain, record)[0], 201)
+        # The edge serves with 4 worker processes and each keeps its own in-memory session: at most one login per worker.
+        self.assertTrue(0 < DsStub.token_posts <= 4, f"{DsStub.token_posts} token exchanges for 12 requests")
+        before = DsStub.token_posts
         DsStub.reject_next_api_with_401 = True
         self.assertEqual(self.request(token, domain, record)[0], 201)       # one 401, then a fresh token and the call again
-        self.assertEqual(DsStub.token_posts, first + 1)
+        self.assertIn(DsStub.token_posts - before, (1, 2))
 
     def test_82_docusign_missing_consent_is_a_failure_that_hides_details(self):
         token, domain, record = self.ds_site()

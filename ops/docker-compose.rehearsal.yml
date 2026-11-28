@@ -47,6 +47,7 @@ services:
     depends_on:
       schema-init: {condition: service_completed_successfully}
     networks: [internal]
+    restart: on-failure   # like Restart=on-failure of the systemd unit: after a restart of everything, the edge may start before Postgres is ready and must try again
     stop_grace_period: 30s
 
 networks:
