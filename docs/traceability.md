@@ -102,6 +102,7 @@ faltar entrada.
 | D4Sign | add-e-signature-providers | `edge-host/src/esign_routes.h`, `edge-host/src/esign.h` (`d4sign_call`), `edge-host/src/esign_http.h` | `tests/test_esign.py`, `edge-host/tests/test_esign_provider.cpp` |
 | Autentique | add-e-signature-providers | `edge-host/src/esign_routes.h`, `edge-host/src/esign.h` (`autentique_call`), `edge-host/src/esign_http.h` | `tests/test_esign.py`, `edge-host/tests/test_esign_provider.cpp` |
 | DocuSign | add-e-signature-providers | `edge-host/src/esign_routes.h`, `edge-host/src/esign.h` (`docusign_call`), `edge-host/src/esign_http.h` | `tests/test_esign.py`, `edge-host/tests/test_esign_provider.cpp` |
+| gov.br em modo manual | add-e-signature-providers | `edge-host/src/esign_routes.h` (`esign_govbr_step`), `edge-host/src/esign.h` (`govbr_call`), `edge-host/src/core/esign_provider.h` (`pdf_has_digital_signature`) | `tests/test_esign.py`, `edge-host/tests/test_esign_provider.cpp` |
 | Estados da solicitação | add-e-signature-providers | `edge-host/src/core/esign_state.h`, `edge-host/src/esign.h` (`set_state`) | `edge-host/tests/test_esign_state.cpp`, `tests/test_esign.py` |
 | Webhook autêntico e idempotente | add-e-signature-providers | `edge-host/src/esign_routes.h` (`handle_esign_webhook`, `esign_reconcile`) | `tests/test_esign.py` |
 | Documento assinado no CRM | add-e-signature-providers | `edge-host/src/esign_routes.h` (`esign_collect`) | `tests/test_esign.py` |

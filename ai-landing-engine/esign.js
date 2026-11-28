@@ -23,6 +23,19 @@
     // and what the visitor typed (the e-mail and name are not sent to us again).
     var D4SIGN_HOSTS = ["https://secure.d4sign.com.br", "https://sandbox.d4sign.com.br"];
 
+    // gov.br has no signing API: the visitor downloads the document, signs it in the Assinador gov.br and sends the PDF back.
+    // The address of the Assinador is fixed here; the server only provides the upload key (64 hex characters).
+    var GOVBR_ASSINADOR = "https://assinador.iti.br/";
+    var GOVBR_KEY = /^[0-9a-f]{64}$/i;
+    var GOVBR_MESSAGES = {
+        esign_signature_missing: "O arquivo não tem assinatura digital. Assine no Assinador gov.br e envie o arquivo que ele gera.",
+        esign_not_pdf: "Envie o arquivo em PDF.",
+        esign_file_invalid: "O arquivo não é válido ou é grande demais.",
+        esign_storage_full: "Não foi possível guardar o arquivo agora. Fale com o responsável pelo site.",
+        esign_key_expired: "O prazo deste pedido acabou. Recarregue a página e comece de novo.",
+        esign_already_done: "Este documento já foi enviado."
+    };
+
     function loadScript(src, ok, bad) {
         if (window.Clicksign) { ok(); return; }
         var el = document.createElement("script");
@@ -81,6 +94,72 @@
                 .then(function (res) {
                     if (!res) return;
                     var embed = res.ok && res.d && res.d.embed;
+                    if (embed && embed.provider === "govbr") {
+                        if (!GOVBR_KEY.test(String(embed.key))) { fail(res, res.d); return; }
+                        var steps = root.querySelector("[data-esign-embed]");
+                        steps.textContent = "";
+                        var list = document.createElement("ol");
+                        var li1 = document.createElement("li");
+                        var down = document.createElement("a");
+                        down.href = base() + "/document." + embed.key;
+                        down.textContent = "Baixe o documento";
+                        down.setAttribute("download", "");
+                        li1.appendChild(down);
+                        var li2 = document.createElement("li");
+                        var gov = document.createElement("a");
+                        gov.href = GOVBR_ASSINADOR;
+                        gov.target = "_blank";
+                        gov.rel = "noopener noreferrer";
+                        gov.textContent = "Assine no Assinador gov.br";
+                        li2.appendChild(gov);
+                        li2.appendChild(document.createTextNode(" (é preciso ter conta gov.br nível prata ou ouro). Baixe o arquivo assinado pelo ícone de download, sem usar a opção de imprimir."));
+                        var li3 = document.createElement("li");
+                        var pick = document.createElement("input");
+                        pick.type = "file";
+                        pick.accept = "application/pdf,.pdf";
+                        pick.setAttribute("aria-label", "PDF assinado");
+                        var send = document.createElement("button");
+                        send.type = "button";
+                        send.className = "esign-btn";
+                        send.textContent = "Enviar o documento assinado";
+                        li3.appendChild(pick);
+                        li3.appendChild(send);
+                        list.appendChild(li1); list.appendChild(li2); list.appendChild(li3);
+                        steps.appendChild(list);
+                        form.hidden = true;
+                        open.hidden = true;
+                        steps.hidden = false;
+                        say("");
+                        var sending = false;
+                        send.addEventListener("click", function () {
+                            if (sending) return;
+                            var file = pick.files && pick.files[0];
+                            if (!file) { say("Escolha o arquivo PDF assinado."); return; }
+                            sending = true;
+                            send.disabled = true;
+                            say("Enviando…");
+                            var reader = new FileReader();
+                            reader.onerror = function () { sending = false; send.disabled = false; say(GOVBR_MESSAGES.esign_file_invalid); };
+                            reader.onload = function () {
+                                var data = String(reader.result || "");
+                                var comma = data.indexOf(",");
+                                fetch(base() + "/upload." + embed.key, {
+                                    method: "POST",
+                                    credentials: "same-origin",
+                                    headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({ pdf_b64: comma < 0 ? "" : data.slice(comma + 1) })
+                                }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+                                  .then(function (r) {
+                                      if (r.ok) { say("Documento assinado recebido. Obrigado!"); pick.disabled = true; return; }
+                                      sending = false; send.disabled = false;
+                                      say(GOVBR_MESSAGES[r.d && r.d.code] || "Não foi possível enviar o arquivo. Tente de novo.");
+                                  })
+                                  .catch(function () { sending = false; send.disabled = false; say("Não foi possível enviar o arquivo. Tente de novo."); });
+                            };
+                            reader.readAsDataURL(file);
+                        });
+                        return;
+                    }
                     if (embed && embed.provider === "d4sign") {
                         if (D4SIGN_HOSTS.indexOf(embed.host) === -1 || !UUID.test(String(embed.document))) { fail(res, res.d); return; }
                         var holder = root.querySelector("[data-esign-embed]");

@@ -279,4 +279,61 @@ inline bool docusign_base_ok(const std::string& url) {
     return host.find("..") == std::string::npos;
 }
 
+// ---- gov.br (manual mode) ----
+// Structural check that a PDF carries a digital signature: some /ByteRange [0 a c d] whose numbers fit the file and whose gap
+// (a .. c) is a hex string "<...>" holding more than zeros. A placeholder left by a tool that did not sign has only zeros, and
+// the signature dictionary cannot live in a compressed object stream, so a plain scan of the bytes is enough. This is NOT
+// a cryptographic verification (it does not check the certificate chain or the digest): the owner is told so, and the
+// official validator is https://validar.iti.gov.br.
+inline bool pdf_has_digital_signature(const std::string& pdf) {
+    if (pdf.compare(0, 5, "%PDF-") != 0) return false;
+    size_t at = 0;
+    int seen = 0;
+    while (seen++ < 64 && (at = pdf.find("/ByteRange", at)) != std::string::npos) {
+        size_t i = at + 10;
+        at = i;
+        auto skip = [&]() { while (i < pdf.size() && std::isspace(static_cast<unsigned char>(pdf[i]))) ++i; };
+        skip();
+        if (i >= pdf.size() || pdf[i] != '[') continue;
+        ++i;
+        long long n[4];
+        bool ok = true;
+        for (int k = 0; k < 4 && ok; ++k) {
+            skip();
+            size_t start = i;
+            while (i < pdf.size() && std::isdigit(static_cast<unsigned char>(pdf[i])) && i - start < 12) ++i;
+            if (i == start) { ok = false; break; }
+            n[k] = std::stoll(pdf.substr(start, i - start));
+        }
+        if (!ok) continue;
+        skip();
+        if (i >= pdf.size() || pdf[i] != ']') continue;
+        long long size = static_cast<long long>(pdf.size());
+        if (n[0] != 0 || n[1] <= 0 || n[2] <= n[1] + 2 || n[3] < 0 || n[2] + n[3] > size) continue;
+        size_t gap_start = static_cast<size_t>(n[1]), gap_end = static_cast<size_t>(n[2]);
+        if (pdf[gap_start] != '<' || pdf[gap_end - 1] != '>') continue;
+        bool hex = true, nonzero = false;
+        for (size_t k = gap_start + 1; k + 1 < gap_end; ++k) {
+            char c = pdf[k];
+            if (!std::isxdigit(static_cast<unsigned char>(c)) && !std::isspace(static_cast<unsigned char>(c))) { hex = false; break; }
+            if (c != '0' && !std::isspace(static_cast<unsigned char>(c))) nonzero = true;
+        }
+        if (hex && nonzero) return true;
+    }
+    return false;
+}
+
+// True when `signed_pdf` starts with every byte of `original`: a signature added as an incremental update keeps the file it signs.
+// Reported to the owner, never used to refuse (a tool may rewrite the file).
+inline bool pdf_extends(const std::string& signed_pdf, const std::string& original) {
+    return !original.empty() && signed_pdf.size() > original.size() && signed_pdf.compare(0, original.size(), original) == 0;
+}
+
+// The upload key of a gov.br request is stored hashed; the visitor holds the raw key.
+inline bool govbr_key_ok(const std::string& key) {
+    if (key.size() != 64) return false;
+    for (char c : key) if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+    return true;
+}
+
 }  // namespace core::esign_provider

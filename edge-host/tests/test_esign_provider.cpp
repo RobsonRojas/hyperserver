@@ -122,6 +122,39 @@ int main() {
     EXPECT_TRUE(!docusign_base_ok("http://demo.docusign.net") && !docusign_base_ok("https://docusign.net") && !docusign_base_ok("https://evil.com") &&
                 !docusign_base_ok("https://demo.docusign.net.evil.com") && !docusign_base_ok("https://evildocusign.net") && !docusign_base_ok("https://demo.docusign.net:8443") &&
                 !docusign_base_ok("https://demo.docusign.net@evil.com") && !docusign_base_ok("https://a b.docusign.net") && !docusign_base_ok(""));
+    // gov.br manual: structural signature check
+    auto signed_pdf = [](const std::string& contents_hex) {
+        // %PDF-1.7 + body, then a signature dictionary whose /Contents gap is "<hex>"
+        std::string pre = "%PDF-1.7\n1 0 obj<<>>endobj\n7 0 obj<</Type/Sig/Filter/Adobe.PPKLite/SubFilter/ETSI.CAdES.detached/ByteRange ";
+        std::string gap = "<" + contents_hex + ">";
+        // fixed-width numbers, so the length of the ByteRange text does not depend on them
+        char range[64];
+        std::snprintf(range, sizeof range, "[0 %010d %010d %010d]", 0, 0, 0);
+        std::string mid = std::string(range) + "/Contents ";
+        size_t a = pre.size() + mid.size();           // the gap starts here
+        size_t c = a + gap.size();
+        std::string tail = ">>endobj\ntrailer<<>>\n%%EOF\n";
+        size_t total = c + tail.size();
+        std::snprintf(range, sizeof range, "[0 %010d %010d %010d]", static_cast<int>(a), static_cast<int>(c), static_cast<int>(total - c));
+        return pre + range + "/Contents " + gap + tail;
+    };
+    std::string good = signed_pdf("30820abc12345def");
+    EXPECT_TRUE(pdf_has_digital_signature(good));
+    EXPECT_TRUE(!pdf_has_digital_signature(signed_pdf("0000000000000000")));          // an empty placeholder
+    EXPECT_TRUE(!pdf_has_digital_signature(signed_pdf("zz20abc12345defg")));          // not hex
+    EXPECT_TRUE(!pdf_has_digital_signature("%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n"));  // no signature at all
+    EXPECT_TRUE(!pdf_has_digital_signature("MZ" + good.substr(2)));                    // not a PDF
+    EXPECT_TRUE(!pdf_has_digital_signature(good.substr(0, good.size() - 30)));        // truncated: the ranges do not fit
+    std::string moved = good;
+    moved.replace(moved.find("/Contents <") + 10, 1, "[");                             // the gap no longer starts with '<'
+    EXPECT_TRUE(!pdf_has_digital_signature(moved));
+    EXPECT_TRUE(!pdf_has_digital_signature("%PDF-1.7\n/ByteRange [0 5 6 7]\n"));        // numbers out of the file
+    EXPECT_TRUE(!pdf_has_digital_signature("%PDF-1.7\n/ByteRange [1 5 60 7]\n"));       // does not start at 0
+    EXPECT_TRUE(!pdf_has_digital_signature("%PDF-1.7\n/ByteRange [0 5 x 7]\n/ByteRange\n/ByteRange [0"));
+    EXPECT_TRUE(!pdf_has_digital_signature("") && !pdf_has_digital_signature("%PDF-"));
+    std::string original = "%PDF-1.7\n1 0 obj<<>>endobj\n";
+    EXPECT_TRUE(pdf_extends(original + "more", original) && !pdf_extends(original, original) && !pdf_extends("other" + original, original) && !pdf_extends("x", ""));
+    EXPECT_TRUE(govbr_key_ok(std::string(64, 'a')) && govbr_key_ok(std::string(32, 'a') + std::string(32, '0')) && !govbr_key_ok(std::string(63, 'a')) && !govbr_key_ok(std::string(64, 'g')) && !govbr_key_ok(""));
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::puts("ok");
     return 0;

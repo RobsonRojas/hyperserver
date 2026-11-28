@@ -783,6 +783,23 @@ inline json docusign_call(const std::string& command, const json& p, std::string
     return fail(error, "unknown command");
 }
 
+// ---- gov.br (manual mode) ----
+// There is no signature API for companies (it is restricted by agreement): the visitor downloads the site's document, signs it
+// in the Assinador gov.br (https://assinador.iti.br) and sends the signed PDF back. `create` therefore calls nobody: it hands
+// out a random upload key (64 hex; only its hash is stored, as the external id) and the page builds the three steps from it.
+// There is no webhook and nothing to poll: the request moves only when the PDF comes back.
+inline std::string govbr_key_hash(const std::string& key) { return crm::sha256_hex("govbr|" + key); }
+
+inline json govbr_call(const std::string& command, const json&, std::string& error) {
+    if (command == "create") {
+        std::string key = crm::random_id() + crm::random_id();
+        if (key.size() != 64) return fail(error, "could not create the upload key");
+        return json{{"external_id", govbr_key_hash(key)}, {"embed", json{{"provider", "govbr"}, {"key", key}}}};
+    }
+    if (command == "status") return json{{"state", "pending"}};
+    return fail(error, "this provider has no such operation");
+}
+
 // Runs one adapter command. Same signature the routes already use, so they do not change with the provider.
 inline json call(const std::string& command, const json& payload, std::string& error) {
     error.clear();
@@ -793,6 +810,7 @@ inline json call(const std::string& command, const json& payload, std::string& e
     if (provider == "d4sign") return d4sign_call(command, payload, error);
     if (provider == "autentique") return autentique_call(command, payload, error);
     if (provider == "docusign") return docusign_call(command, payload, error);
+    if (provider == "govbr") return govbr_call(command, payload, error);
     return fail(error, "provider is not implemented");
 }
 

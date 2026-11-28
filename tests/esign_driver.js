@@ -109,7 +109,21 @@ function wsUrl() {
   } else {
     await evaluate("document.querySelector('[data-esign-form]').requestSubmit(), true");
   }
-  if (scenario.expect === "d4") {
+  if (scenario.expect === "govbr") {
+    await waitFor("!!document.querySelector('[data-esign-embed] input[type=file]')", "the three steps");
+    out.steps.download_href = await evaluate("document.querySelector('[data-esign-embed] a[download]').getAttribute('href')");
+    out.steps.assinador_href = await evaluate("document.querySelector('[data-esign-embed] a[target=_blank]').href");
+    out.steps.assinador_target = await evaluate("document.querySelector('[data-esign-embed] a[target=_blank]').target");
+    out.steps.assinador_rel = await evaluate("document.querySelector('[data-esign-embed] a[target=_blank]').rel");
+    out.steps.form_hidden = await evaluate("document.querySelector('[data-esign-form]').hidden");
+    out.steps.embed_visible = await evaluate("!document.querySelector('[data-esign-embed]').hidden");
+    const root = await send("DOM.getDocument", {});
+    const node = await send("DOM.querySelector", { nodeId: root.result.root.nodeId, selector: "[data-esign-embed] input[type=file]" });
+    await send("DOM.setFileInputFiles", { nodeId: node.result.nodeId, files: [scenario.pdf_path] });
+    await evaluate("document.querySelector('[data-esign-embed] button').click(), true");
+    await waitFor("document.querySelector('[data-esign-msg]').textContent.indexOf('Documento assinado recebido') === 0", "the received message");
+    out.steps.message = await evaluate("document.querySelector('[data-esign-msg]').textContent");
+  } else if (scenario.expect === "d4") {
     await waitFor("!!document.querySelector('[data-esign-embed] iframe')", "the signing frame");
     out.steps.iframe_src = await evaluate("document.querySelector('[data-esign-embed] iframe').src");
     out.steps.form_hidden = await evaluate("document.querySelector('[data-esign-form]').hidden");

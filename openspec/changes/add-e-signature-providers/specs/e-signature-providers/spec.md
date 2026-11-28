@@ -109,6 +109,22 @@ O sistema SHALL oferecer o gov.br como provedor sem integração por API: o bot�
 - **WHEN** o arquivo enviado não contém assinatura digital
 - **THEN** o sistema responde 422 e a solicitação continua "pendente"
 
+#### Scenario: Chave de envio
+- **WHEN** o visitante pede a assinatura em um site com gov.br
+- **THEN** o sistema devolve uma chave aleatória de 64 caracteres hexadecimais, guarda só o hash dela e a solicitação fica pendente; o documento só é entregue a quem tem a chave, e a chave só vale para o site que a emitiu e por 72 horas
+
+#### Scenario: Envio simultâneo
+- **WHEN** dois envios do mesmo pedido chegam ao mesmo tempo
+- **THEN** o PDF assinado e a mudança de estado são gravados juntos, um único arquivo fica anexado e o outro envio recebe 409
+
+#### Scenario: Conferência básica explícita
+- **WHEN** o PDF assinado é aceito
+- **THEN** o sistema registra na auditoria que a conferência foi só estrutural (`structure-only`) e se o arquivo contém o documento oferecido (`same_document`), e o painel avisa o dono de que a assinatura não foi verificada criptograficamente e indica `https://validar.iti.gov.br`
+
+#### Scenario: Sem API nem consulta
+- **WHEN** um pedido do gov.br está pendente
+- **THEN** não há webhook nem consulta periódica, e o dono não cria pedidos gov.br pela rota do painel
+
 ### Requirement: Retenção e exclusão
 O sistema SHALL apagar solicitações e anexos de assinatura junto com o registro do CRM (retenção, exclusão em lote e apagar o site).
 

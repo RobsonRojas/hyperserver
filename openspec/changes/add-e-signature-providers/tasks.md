@@ -21,7 +21,7 @@
 - [x] 3.3 Adaptador D4Sign (quadro embutido; conferido com a documentação e testado contra stub local; falta o sandbox real, na 6.5)
 - [x] 3.4 Adaptador Autentique (GraphQL multipart, link de assinatura; conferido com a documentação e testado contra stub local; falta o sandbox real, na 6.5)
 - [x] 3.5 Adaptador DocuSign (JWT por dono, assinatura embutida; pergunta aberta resolvida na decisão 15; testado contra stub local; falta o sandbox real, na 6.5)
-- [ ] 3.6 Adaptador gov.br manual com upload e checagem de assinatura digital
+- [x] 3.6 Adaptador gov.br manual com upload e checagem de assinatura digital (conferência estrutural, decisão 16; testado ponta a ponta no navegador)
 
 ## 4. Botão
 

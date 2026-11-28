@@ -135,7 +135,9 @@ inline void esign_create_request(int sock, store::Handle main, const CrmActor& w
     crm::Rec rec;
     bool found = false;
     if (!crm::read_record(main, keys, domain, record_id, rec, found, false) || !found) { crm_not_found(sock); return; }
-    if (!esign::get_provider(main, domain).configured) { crm_json(sock, "409 Conflict", json{{"error", "no signature provider is configured for this site"}, {"code", "esign_provider_missing"}}); return; }
+    esign::Provider owner_prov = esign::get_provider(main, domain);
+    if (!owner_prov.configured) { crm_json(sock, "409 Conflict", json{{"error", "no signature provider is configured for this site"}, {"code", "esign_provider_missing"}}); return; }
+    if (owner_prov.provider == "govbr") { crm_json(sock, "409 Conflict", json{{"error", "gov.br signs through the site's button only"}, {"code", "esign_govbr_button_only"}}); return; }
     auto bad = [&](const std::string& msg) { crm_json(sock, "422 Unprocessable Entity", json{{"error", msg}, {"code", "invalid_document"}}); };
     if (!p.is_object() || !p.value("pdf_b64", json()).is_string()) { bad("pdf_b64 is required"); return; }
     const std::string& b64 = p["pdf_b64"].get_ref<const std::string&>();
@@ -200,6 +202,62 @@ inline long long esign_env_int(const char* name, long long fallback) {
     return n >= 1 ? n : fallback;
 }
 
+// gov.br manual mode, public steps keyed by the request's upload key: GET document.<key> serves the document to sign, POST
+// upload.<key> {pdf_b64} receives the signed PDF. The key is checked, the request must be gov.br, pending and recent; the file
+// must be a PDF with a digital signature (a structural check, not a cryptographic one). The signed PDF and the state change
+// commit together, so two uploads at once store one file.
+inline void esign_govbr_step(int sock, store::Handle main, const crm::SiteKeys& keys, const std::string& domain, bool download,
+                             const std::string& key, const json& p, const std::string& client_ip) {
+    auto fail = [&](const std::string& status, const std::string& code, const std::string& msg) { crm_json(sock, status, json{{"error", msg}, {"code", code}}); };
+    esign::Provider prov = esign::get_provider(main, domain);
+    std::string site, id;
+    if (!prov.configured || prov.provider != "govbr" || !core::esign_provider::govbr_key_ok(key) ||
+        !esign::find_by_external(main, "govbr", esign::govbr_key_hash(key), site, id) || site != domain) { crm_not_found(sock); return; }
+    esign::Request req = esign::get_request(main, keys, domain, id);
+    if (!req.found || req.provider != "govbr") { crm_not_found(sock); return; }
+    if (req.state != "pending") { fail("409 Conflict", "esign_already_done", "this document was already sent"); return; }
+    if (api::now_epoch() - req.created > esign_env_int("ESIGN_GOVBR_HOURS", 72) * 3600) { fail("410 Gone", "esign_key_expired", "this request expired, start again"); return; }
+    esign::Document doc = esign::load_document(main, keys, domain, true);
+    if (!doc.found) { fail("409 Conflict", "esign_document_missing", "signing is not available on this site"); return; }
+    if (download) {
+        std::string ascii;
+        for (unsigned char c : doc.name) ascii += (std::isalnum(c) || c == '-' || c == '_' || c == '.') ? static_cast<char>(c) : '_';
+        if (ascii.empty()) ascii = "documento";
+        crm_reply(sock, "200 OK", "application/pdf", doc.pdf,
+                  "Content-Disposition: attachment; filename=\"" + ascii + ".pdf\"\r\n"   // nosniff comes with the edge's security headers
+                  "Content-Security-Policy: sandbox; default-src 'none'\r\nCache-Control: no-store\r\n");
+        return;
+    }
+    std::string b64 = p.is_object() && p.value("pdf_b64", json()).is_string() ? p["pdf_b64"].get<std::string>() : "";
+    std::string pdf;
+    if (b64.empty() || b64.size() > crm::max_upload_bytes() * 4 / 3 + 8 || !core::base64::decode(b64, pdf) || pdf.empty() || pdf.size() > crm::max_upload_bytes()) {
+        fail("422 Unprocessable Entity", "esign_file_invalid", "the file is not valid or is too large");
+        return;
+    }
+    if (pdf.compare(0, 5, "%PDF-") != 0) { fail("422 Unprocessable Entity", "esign_not_pdf", "the file must be a PDF"); return; }
+    if (!core::esign_provider::pdf_has_digital_signature(pdf)) {
+        crm::audit(main, "visitor", "visitor", "esign_signed", domain, id, "denied", client_ip, "govbr no digital signature");
+        fail("422 Unprocessable Entity", "esign_signature_missing", "the file has no digital signature");
+        return;
+    }
+    if (crm::attachment_bytes(main, domain) + static_cast<long long>(pdf.size()) > crm::site_storage_limit()) {
+        fail("413 Payload Too Large", "esign_storage_full", "this site cannot store more files");
+        return;
+    }
+    bool same = core::esign_provider::pdf_extends(pdf, doc.pdf);
+    int rc = 0;
+    crm::Tx tx(main);
+    bool ok = tx.ok && crm::insert_attachment(main, keys, domain, req.form_id, req.record_id, "esign", "signed", "documento-assinado.pdf", pdf, rc);
+    esign::Move m = ok ? esign::set_state(main, domain, id, "signed") : esign::Move::Error;
+    if (m == esign::Move::Same || m == esign::Move::Refused) { fail("409 Conflict", "esign_already_done", "this document was already sent"); return; }  // the Tx rolls back
+    if (!ok || m != esign::Move::Changed) { api::error(sock, 503, "storage is busy, try again"); return; }
+    esign::set_attach_pending(main, domain, id, false);
+    if (!tx.commit()) { api::error(sock, 503, "storage is busy, try again"); return; }
+    crm::audit(main, "visitor", "visitor", "esign_signed", domain, id, "ok", client_ip,
+               "govbr structure-only same_document=" + std::string(same ? "yes" : "no") + " sha256=" + crm::sha256_hex(pdf));
+    crm_json(sock, "200 OK", json{{"state", "signed"}});
+}
+
 inline void handle_esign_public(int sock, const std::string& raw_domain, const std::string& action, const std::string& method, const json& p,
                                 const std::string& client_ip, const std::string& origin, const std::string& referer, const std::string& user_agent) {
     std::string domain = lowercase(raw_domain);
@@ -207,12 +265,18 @@ inline void handle_esign_public(int sock, const std::string& raw_domain, const s
     if (!queue || !crm::active() || !api::valid_domain(domain)) { crm_not_found(sock); return; }
     store::Handle main = queue.db;
     crm::SiteKeys keys;
-    if (!crm::load_site_keys(main, domain, keys) || !keys.enabled || !crm_origin_ok(main, domain, origin, referer)) { crm_not_found(sock); return; }
+    // The document download of a gov.br request is a plain link: the unguessable key is its guard, not the Origin header.
+    bool download = method == "GET" && action.rfind("document.", 0) == 0;
+    if (!crm::load_site_keys(main, domain, keys) || !keys.enabled || (!download && !crm_origin_ok(main, domain, origin, referer))) { crm_not_found(sock); return; }
     auto unavailable = [&](const std::string& code) {
         crm_json(sock, "409 Conflict", json{{"error", "signing is not available on this site"}, {"code", code}});
     };
     if (!esign::get_provider(main, domain).configured) { unavailable("esign_provider_missing"); return; }
     if (!esign::load_document(main, keys, domain, false).found) { unavailable("esign_document_missing"); return; }
+    if (download || (method == "POST" && action.rfind("upload.", 0) == 0)) {
+        esign_govbr_step(sock, main, keys, domain, download, action.substr(download ? 9 : 7), p, client_ip);
+        return;
+    }
     if (action == "token" && method == "GET") {
         std::string ts = std::to_string(api::now_epoch()), nonce = crm::random_id().substr(0, 16), mac = esign_token_mac(domain, ts, nonce);
         if (mac.empty() || nonce.empty()) { api::error(sock, 503, "signing is not available"); return; }
@@ -357,7 +421,7 @@ inline void esign_reconcile(store::Handle db) {
     struct Row { std::string domain, id; };
     std::vector<Row> rows;
     {
-        crm::Stmt s(db, "SELECT site_domain, id FROM esign_requests WHERE (state = 'pending' AND external_id <> '' AND provider <> 'clicksign' AND updated_epoch < ?)"
+        crm::Stmt s(db, "SELECT site_domain, id FROM esign_requests WHERE (state = 'pending' AND external_id <> '' AND provider NOT IN ('clicksign', 'govbr') AND updated_epoch < ?)"
                         " OR (state = 'signed' AND attach_pending <> 0) ORDER BY updated_epoch LIMIT 5");
         if (!s) return;
         s.i64(1, api::now_epoch() - interval);

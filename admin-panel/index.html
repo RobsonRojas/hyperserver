@@ -867,7 +867,7 @@
                             <h4 class="font-semibold text-sm mb-1">Assinaturas</h4>
                             <ul class="text-sm space-y-1">
                                 <li v-for="q in crm.detail.esign" :key="q.id" class="border rounded px-2 py-1" :data-esign-request="q.id">
-                                    {{ esignStates[q.state] || q.state }} · {{ q.created_epoch ? new Date(q.created_epoch * 1000).toLocaleString() : '' }}<span v-if="q.attachments_pending"> · documento assinado ainda sendo baixado</span>
+                                    {{ esignStates[q.state] || q.state }} · {{ q.created_epoch ? new Date(q.created_epoch * 1000).toLocaleString() : '' }}<span v-if="q.attachments_pending"> · documento assinado ainda sendo baixado</span><span v-if="q.provider === 'govbr' && q.state === 'signed'" data-testid="esign-govbr-basic" class="text-xs text-gray-500"> · conferência básica: há uma assinatura digital no arquivo, mas ela não foi verificada (valide em validar.iti.gov.br)</span>
                                 </li>
                             </ul>
                         </div>
@@ -974,14 +974,14 @@
                                 <p class="text-xs text-gray-500 mb-2">D4Sign: o token e a chave ficam em Conta &gt; Dev API no D4Sign. A assinatura acontece dentro da página do site. Para o estado chegar na hora, ative o Webhook 2.0 do cofre no D4Sign (Opções da conta &gt; Dev API &gt; Webhook) com o endereço abaixo; sem webhook, o sistema confere o estado a cada 10 minutos.</p>
                             </div>
                             <label class="text-sm block mb-2">Páginas com o botão (separadas por vírgula) <input v-model="esign.form.pages" class="border rounded px-2 py-1 w-full" data-field="pages"></label>
-                            <p v-if="esign.form.provider === 'govbr'" class="text-xs text-gray-500 mb-2">O gov.br funciona em modo manual: sem API de assinatura para empresas, o assinador é aberto pelo link e o PDF assinado volta por envio de arquivo.</p>
+                            <p v-if="esign.form.provider === 'govbr'" class="text-xs text-gray-500 mb-2" data-testid="esign-govbr-note">gov.br (modo manual): não existe API de assinatura do gov.br para empresas. O visitante baixa o documento, assina no Assinador gov.br (precisa de conta gov.br nível prata ou ouro) e envia de volta o PDF assinado, que fica anexado ao registro. O sistema confere que o PDF tem uma assinatura digital, mas <strong>não verifica a assinatura criptograficamente</strong>: para validar, use <code>https://validar.iti.gov.br</code>. Não há webhook nem consulta periódica. O pedido vale por 72 horas.</p>
                             <p v-if="esign.form.provider === 'autentique'" class="text-xs text-gray-500 mb-2" data-testid="esign-autentique-note">Autentique: o visitante abre o link de assinatura do Autentique. No painel do Autentique (Desenvolvedores &gt; Webhooks), cadastre o endereço abaixo com os eventos document.finished, signature.accepted e signature.rejected; sem webhook, o sistema confere o estado a cada 10 minutos. No ambiente de teste os documentos não gastam créditos.</p>
                             <p v-if="esign.form.provider === 'clicksign'" class="text-xs text-gray-500 mb-2" data-testid="esign-clicksign-note">Clicksign: a assinatura acontece dentro da página do site (widget do Clicksign). A conta precisa ter a API de Envelopes liberada. No painel do Clicksign, cadastre o webhook abaixo com todos os eventos: o Clicksign não permite consultas periódicas, então o estado só muda quando o webhook chega. O nome do visitante deve ter pelo menos duas palavras.</p>
                             <div class="flex gap-3 items-center">
                                 <button @click="esignSave" class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded min-h-[44px]" data-action="esign-save">Salvar provedor</button>
                                 <button v-if="esign.cfg.configured" @click="esignRemove" class="text-red-700 hover:underline text-sm" data-action="esign-remove">Remover provedor</button>
                             </div>
-                            <p v-if="esign.cfg.configured" class="text-xs text-gray-500 mt-2">Endereço do webhook (cole no painel do provedor): <code data-testid="esign-webhook">{{ esignOrigin() + esign.cfg.webhook_path }}</code></p>
+                            <p v-if="esign.cfg.configured && esign.cfg.provider !== 'govbr'" class="text-xs text-gray-500 mt-2">Endereço do webhook (cole no painel do provedor): <code data-testid="esign-webhook">{{ esignOrigin() + esign.cfg.webhook_path }}</code></p>
                         </div>
                         <div class="border rounded p-3 mb-3">
                             <h3 class="font-semibold mb-2">Documento a assinar</h3>

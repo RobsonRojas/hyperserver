@@ -414,6 +414,20 @@ class DsStub(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = _route
 
 
+
+def make_signed_pdf(original, contents_hex="30820abc12345def"):
+    """`original` plus an incremental update that carries a signature dictionary (structure only; not a real signature)."""
+    pre = original + b"7 0 obj<</Type/Sig/Filter/Adobe.PPKLite/SubFilter/ETSI.CAdES.detached/ByteRange "
+    gap = ("<" + contents_hex + ">").encode()
+    mid_len = len(b"[0 0000000000 0000000000 0000000000]/Contents ")
+    a = len(pre) + mid_len
+    c = a + len(gap)
+    tail = b">>endobj\ntrailer<<>>\n%%EOF\n"
+    total = c + len(tail)
+    rng = b"[0 %010d %010d %010d]" % (a, c, total - c)
+    return pre + rng + b"/Contents " + gap + tail
+
+
 CHROME = os.environ.get("CHROME_BINARY") or _shutil.which("google-chrome") or _shutil.which("chromium") or _shutil.which("chromium-browser")
 NODE = _shutil.which("node")
 DRIVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "esign_driver.js")
@@ -1401,6 +1415,149 @@ class EsignTests(CrmBase):
         out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open"})
         self.assertEqual(len(out["opened"]), 1)
         self.assertTrue(out["opened"][0].startswith("https://demo.docusign.net/Signing/MTRedeem/v1/"))
+
+    # ---- gov.br manual (download the document, sign in the Assinador gov.br, upload the signed PDF) ----
+
+    def gb_site(self):
+        token, domain, record = self.mk(provider=False)
+        self.assertEqual(self.configure(token, domain, provider="govbr", credentials={}, pages=["index.html"])[0], 200)
+        self.set_document(token, domain)
+        return token, domain, record
+
+    def gb_request(self, domain):
+        status, data = self.visitor(domain, "GET", "token")
+        self.assertEqual(status, 200, data)
+        status, data = self.visitor(domain, "POST", "request", {"t": data["t"], "signer": {"name": "Maria Souza", "email": "maria@example.com"}, "consent": True})
+        self.assertEqual(status, 201, data)
+        return data
+
+    def gb_key(self, domain):
+        return self.gb_request(domain)["embed"]["key"]
+
+    def gb_upload(self, domain, key, pdf):
+        return self.visitor(domain, "POST", f"upload.{key}", {"pdf_b64": base64.b64encode(pdf).decode()})
+
+    def gb_download(self, domain, key):
+        import http.client as hc
+        conn = hc.HTTPConnection("127.0.0.1", PORT)
+        conn.request("GET", f"/api/esign/{domain}/document.{key}")      # a link click: no Origin, no body
+        r = conn.getresponse()
+        return r.status, r.getheader("Content-Type"), r.getheader("X-Content-Type-Options"), r.read()
+
+    def test_100_govbr_needs_no_credentials_and_hands_out_an_upload_key(self):
+        token, domain, record = self.gb_site()
+        cfg = call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]
+        self.assertEqual((cfg["provider"], cfg["configured"]), ("govbr", True))
+        data = self.gb_request(domain)
+        self.assertEqual(data["sign_url"], "")
+        self.assertEqual(data["embed"]["provider"], "govbr")
+        key = data["embed"]["key"]
+        self.assertRegex(key, r"^[0-9a-f]{64}$")
+        stored = self.rows("SELECT external_id, state FROM esign_requests WHERE site_domain = ?", (domain,))
+        self.assertEqual(stored[0][1], "pending")
+        self.assertNotIn(key, stored[0][0])                       # only a hash of the key is stored
+        self.assertEqual(len(stored[0][0]), 64)
+
+    def test_101_govbr_serves_the_document_to_the_holder_of_the_key_only(self):
+        token, domain, record = self.gb_site()
+        key = self.gb_key(domain)
+        status, ctype, nosniff, body = self.gb_download(domain, key)
+        self.assertEqual((status, ctype, nosniff, body), (200, "application/pdf", "nosniff", PDF))
+        self.assertEqual(self.gb_download(domain, "0" * 64)[0], 404)
+        self.assertEqual(self.gb_download(domain, "zz")[0], 404)
+        other_token, other_domain, _ = self.gb_site()
+        self.assertEqual(self.gb_download(other_domain, key)[0], 404)       # a key is good for its own site only
+
+    def test_102_govbr_signed_pdf_becomes_the_attachment_and_ends_the_request(self):
+        token, domain, record = self.gb_site()
+        key = self.gb_key(domain)
+        signed = make_signed_pdf(PDF)
+        self.assertEqual(self.gb_upload(domain, key, signed), (200, {"state": "signed"}))
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
+        self.assertEqual([r[0] for r in self.rows("SELECT kind FROM crm_attachments WHERE site_domain = ?", (domain,))], ["signed"])
+        detail = self.rows("SELECT detail FROM crm_audit WHERE site = ? AND action = 'esign_signed'", (domain,))[-1][0]
+        self.assertIn("same_document=yes", detail)
+        self.assertIn("structure-only", detail)
+        again = self.gb_upload(domain, key, signed)
+        self.assertEqual((again[0], again[1]["code"]), (409, "esign_already_done"))
+        self.assertEqual(len(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ?", (domain,))), 1)
+        self.assertEqual(self.gb_download(domain, key)[0], 409)             # nothing left to sign
+
+    def test_103_govbr_files_without_a_digital_signature_are_refused_and_the_request_stays_pending(self):
+        token, domain, record = self.gb_site()
+        key = self.gb_key(domain)
+        cases = [(PDF, "esign_signature_missing"),                                   # the unsigned document itself
+                 (make_signed_pdf(PDF, "0" * 16), "esign_signature_missing"),         # an empty signature placeholder
+                 (make_signed_pdf(PDF, "zz" * 8), "esign_signature_missing"),         # not hexadecimal
+                 (b"MZ" + make_signed_pdf(PDF)[2:], "esign_not_pdf")]
+        for pdf, code in cases:
+            status, data = self.gb_upload(domain, key, pdf)
+            self.assertEqual((status, data["code"]), (422, code))
+        status, data = self.visitor(domain, "POST", f"upload.{key}", {"pdf_b64": "!!!"})
+        self.assertEqual((status, data["code"]), (422, "esign_file_invalid"))
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "pending")
+        self.assertEqual(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ?", (domain,)), [])
+
+    def test_104_govbr_a_signed_file_that_is_not_the_offered_document_is_flagged_not_refused(self):
+        token, domain, record = self.gb_site()
+        key = self.gb_key(domain)
+        other = make_signed_pdf(b"%PDF-1.4\n1 0 obj<<>>endobj\nSOMETHING ELSE\n")
+        self.assertEqual(self.gb_upload(domain, key, other)[0], 200)
+        detail = self.rows("SELECT detail FROM crm_audit WHERE site = ? AND action = 'esign_signed'", (domain,))[-1][0]
+        self.assertIn("same_document=no", detail)
+
+    def test_105_govbr_an_old_request_expires(self):
+        token, domain, record = self.gb_site()
+        key = self.gb_key(domain)
+        conn = self.db()
+        try:
+            conn.execute("UPDATE esign_requests SET created_epoch = ? WHERE site_domain = ?", (int(time.time()) - 73 * 3600, domain))
+            conn.commit()
+        finally:
+            conn.close()
+        status, data = self.gb_upload(domain, key, make_signed_pdf(PDF))
+        self.assertEqual((status, data["code"]), (410, "esign_key_expired"))
+        self.assertEqual(self.gb_download(domain, key)[0], 410)
+
+    def test_106_govbr_two_uploads_at_once_store_one_file(self):
+        token, domain, record = self.gb_site()
+        key = self.gb_key(domain)
+        signed = make_signed_pdf(PDF)
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(self.gb_upload(domain, key, signed)[0])) for _ in range(6)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(results.count(200), 1, results)
+        self.assertTrue(all(r in (200, 409, 503) for r in results), results)
+        self.assertEqual(len(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ?", (domain,))), 1)
+
+    def test_107_govbr_the_owner_route_and_the_webhook_do_not_apply(self):
+        token, domain, record = self.gb_site()
+        status, data = self.request(token, domain, record)
+        self.assertEqual((status, data["code"]), (409, "esign_govbr_button_only"))
+        self.assertEqual(raw_call("POST", f"/api/esign/webhook/{domain}/{self.webhook_token(domain)}", raw=json.dumps({"token": "x"}),
+                                  headers={"Content-Type": "application/json"}, port=PORT)[0], 404)
+
+    def test_108_govbr_pending_requests_are_never_reconciled(self):
+        token, domain, record = self.gb_site()
+        self.gb_key(domain)
+        before = self.rows("SELECT updated_epoch FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
+        time.sleep(8)                                    # reconcile runs every 3 s here
+        self.assertEqual(self.rows("SELECT updated_epoch, state FROM esign_requests WHERE site_domain = ?", (domain,))[0], (before, "pending"))
+
+    def test_109_browser_govbr_walks_the_three_steps(self):
+        token, domain, record = self.gb_site()
+        signed_path = os.path.join(self.workdir, "assinado.pdf")
+        with open(signed_path, "wb") as fh:
+            fh.write(make_signed_pdf(PDF))
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "govbr", "pdf_path": signed_path})
+        steps = out["steps"]
+        self.assertRegex(steps["download_href"], rf"/api/esign/{domain}/document\.[0-9a-f]{{64}}$")
+        self.assertEqual((steps["assinador_href"], steps["assinador_target"], steps["assinador_rel"]), ("https://assinador.iti.br/", "_blank", "noopener noreferrer"))
+        self.assertEqual((steps["form_hidden"], steps["embed_visible"]), (True, True))
+        self.assertEqual(steps["message"], "Documento assinado recebido. Obrigado!")
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "signed")
+        self.assertEqual(out["opened"], [])
 
     # ---- keys and deletion (1.2, 2.6) ----
 

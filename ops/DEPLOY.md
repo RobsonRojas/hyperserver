@@ -411,7 +411,7 @@ Pendente em produção: gerar a chave, ligar, enviar um formulário real e confe
 ### Assinatura de documentos (change add-e-signature-providers)
 
 O dono do site escolhe um provedor em **CRM → Assinatura**, informa o token da API (guardado cifrado pela chave do site; o painel
-nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje têm adaptador o **ZapSign**, o **Clicksign**, o **D4Sign**, o **Autentique** e a **DocuSign**.
+nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje têm adaptador o **ZapSign**, o **Clicksign**, o **D4Sign**, o **Autentique** a **DocuSign** e o **gov.br** (modo manual).
 
 - **Migração `038_esign.sql`**: em SQLite o edge aplica ao subir. **Em Postgres rode `ops/pg_migrate.py migrate` antes de reiniciar o edge novo.**
 - **Webhook**: o painel mostra o endereço (`/api/esign/webhook/<domínio>/<segredo>`). O dono o cola no painel do provedor
@@ -443,6 +443,11 @@ nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão 
   token de acesso só em memória. **O PDF precisa conter o texto `/sn1/`** onde a assinatura deve ficar (pode ser branco): sem ele a DocuSign recusa o envelope.
   Estado: cadastre um Connect no formato JSON com o endereço mostrado no painel; sem Connect, a reconciliação confere a cada `ESIGN_RECONCILE_SECONDS`. O visitante volta ao site
   depois de assinar. O PDF assinado e o Certificado de Conclusão ficam anexados ao registro. O formato exato do Connect JSON e o retorno ao site são hipóteses a confirmar no sandbox.
+- **gov.br (modo manual)**: não há API de assinatura do gov.br para empresas. Não precisa de credencial. O visitante baixa o documento, assina no Assinador gov.br
+  (`https://assinador.iti.br`, conta nível prata ou ouro) e envia o PDF assinado, que vira anexo do registro. **A conferência é só estrutural**: o sistema
+  confere que o PDF tem uma assinatura digital, mas não a verifica criptograficamente; o dono valida em `https://validar.iti.gov.br` (o painel e a auditoria avisam).
+  A auditoria também registra `same_document=yes|no` (se o arquivo contém o documento oferecido). O pedido vale 72 horas (`ESIGN_GOVBR_HOURS`). Não há webhook
+  nem consulta periódica, e os pedidos gov.br não são criados pela rota do painel (só pelo botão do site).
 - **Limites** (`edge.env`; ver `.env.example`): `ESIGN_SITE_HOURLY` (30) pedidos por site por hora, porque cada clique gasta a cota do dono
   no provedor; `ESIGN_TOKEN_SECONDS` (600) vida do token de uso único do botão.
 - **Dados**: o visitante vira um registro do CRM (formulário "esign") com o consentimento; o PDF assinado vira anexo desse registro e entra
