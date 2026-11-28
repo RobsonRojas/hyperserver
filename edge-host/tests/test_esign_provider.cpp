@@ -107,6 +107,21 @@ int main() {
     EXPECT_TRUE(autentique_webhook_document(json::object()).empty() && autentique_webhook_document(json("nope")).empty() && autentique_webhook_document(json{{"event", 1}}).empty());
     EXPECT_TRUE(autentique_host("https://api.autentique.com.br/x") && autentique_host("https://files.autentique.com.br:443/x?y=1"));
     EXPECT_TRUE(!autentique_host("http://api.autentique.com.br/x") && !autentique_host("https://evilautentique.com.br/x") && !autentique_host("https://autentique.com.br.evil.com/x") && !autentique_host("https://s3.amazonaws.com/x") && !autentique_host("nope"));
+    // DocuSign
+    EXPECT_TRUE(base64url_from_standard("a+b/c==") == "a-b_c" && base64url_from_standard("QUJD") == "QUJD" && base64url_from_standard("") == "");
+    EXPECT_TRUE(docusign_state(json{{"status", "completed"}}) == "signed" && docusign_state(json{{"status", "Completed"}}) == "signed");
+    EXPECT_TRUE(docusign_state(json{{"status", "declined"}}) == "refused" && docusign_state(json{{"status", "voided"}}) == "expired");
+    for (const char* pending : {"sent", "delivered", "created", "signed", "processing", "weird", ""}) EXPECT_TRUE(docusign_state(json{{"status", pending}}) == "pending");
+    EXPECT_TRUE(docusign_state(json::object()) == "pending" && docusign_state(json{{"status", 5}}) == "pending");
+    EXPECT_TRUE(docusign_webhook_envelope(json{{"event", "envelope-completed"}, {"data", json{{"envelopeId", D}}}}) == D);
+    EXPECT_TRUE(docusign_webhook_envelope(json{{"envelopeId", D}}) == D);
+    EXPECT_TRUE(docusign_webhook_envelope(json{{"uri", "/restapi/v2.1/accounts/" + E + "/envelopes/" + D}}) == D);
+    EXPECT_TRUE(docusign_webhook_envelope(json(json{{"data", json{{"envelopeId", D}}}}.dump())) == D);
+    EXPECT_TRUE(docusign_webhook_envelope(json{{"data", json{{"envelopeId", "x"}}}}).empty() && docusign_webhook_envelope(json::object()).empty() && docusign_webhook_envelope(json("nope")).empty());
+    EXPECT_TRUE(docusign_base_ok("https://demo.docusign.net") && docusign_base_ok("https://na3.docusign.net/x") && docusign_base_ok("https://eu.docusign.net"));
+    EXPECT_TRUE(!docusign_base_ok("http://demo.docusign.net") && !docusign_base_ok("https://docusign.net") && !docusign_base_ok("https://evil.com") &&
+                !docusign_base_ok("https://demo.docusign.net.evil.com") && !docusign_base_ok("https://evildocusign.net") && !docusign_base_ok("https://demo.docusign.net:8443") &&
+                !docusign_base_ok("https://demo.docusign.net@evil.com") && !docusign_base_ok("https://a b.docusign.net") && !docusign_base_ok(""));
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::puts("ok");
     return 0;

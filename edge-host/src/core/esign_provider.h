@@ -230,4 +230,53 @@ inline bool autentique_host(const std::string& url) {
     return url.rfind("https://", 0) == 0 && host.size() > suffix.size() && host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+// ---- DocuSign (eSignature REST API v2.1) ----
+// base64url without padding (JWT segments). `std_b64` is standard base64 of the same bytes.
+inline std::string base64url_from_standard(std::string std_b64) {
+    for (char& c : std_b64) { if (c == '+') c = '-'; else if (c == '/') c = '_'; }
+    while (!std_b64.empty() && std_b64.back() == '=') std_b64.pop_back();
+    return std_b64;
+}
+
+// Envelope status (docs): completed, declined, voided (sender voided it, or it expired); sent, delivered, created, signed
+// (a transient state while it completes), processing and the rest stay pending, the safe side.
+inline std::string docusign_state(const json& envelope) {
+    std::string raw = lower(str_at(envelope, "status"));
+    if (raw == "completed") return "signed";
+    if (raw == "declined") return "refused";
+    if (raw == "voided") return "expired";
+    return "pending";
+}
+
+// A Connect notification (JSON) names the envelope in data.envelopeId, or at the top level, or at the end of `uri`
+// (".../envelopes/<id>"). Only a UUID is accepted. The payload shape comes from DocuSign's Connect JSON format, which the
+// pages read for this adapter do not show: the state is read back from the API anyway.
+inline std::string docusign_webhook_envelope(const json& payload_body) {
+    json body = payload_body;
+    if (body.is_string()) body = json::parse(body.get<std::string>(), nullptr, false);
+    if (!body.is_object()) return "";
+    std::string id;
+    if (body.contains("data") && body["data"].is_object()) id = str_at(body["data"], "envelopeId");
+    if (id.empty()) id = str_at(body, "envelopeId");
+    if (id.empty()) {
+        std::string uri = str_at(body, "uri");
+        size_t at = uri.rfind("/envelopes/");
+        if (at != std::string::npos) id = uri.substr(at + 11, 36);
+    }
+    return is_uuid(id) ? id : "";
+}
+
+// The API host DocuSign returns for an account (userinfo `base_uri`). The access token is sent there, so it must be https on a
+// docusign.net host (https://demo.docusign.net, https://na3.docusign.net, ...); anything else is refused.
+inline bool docusign_base_ok(const std::string& url) {
+    if (url.rfind("https://", 0) != 0) return false;
+    size_t start = 8, end = url.find_first_of("/:?#", start);
+    std::string host = lower(url.substr(start, end == std::string::npos ? std::string::npos : end - start));
+    const std::string suffix = ".docusign.net";
+    if (end != std::string::npos && url[end] == ':') return false;          // no explicit port
+    if (host.size() <= suffix.size() || host.compare(host.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+    for (char c : host) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-') return false;
+    return host.find("..") == std::string::npos;
+}
+
 }  // namespace core::esign_provider

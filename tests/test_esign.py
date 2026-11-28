@@ -295,6 +295,125 @@ class AuStub(BaseHTTPRequestHandler):
         self._send(200, {"errors": [{"message": "unknown operation"}], "data": None})
 
 
+DS_TOKEN = "ds-LIVE-TOKEN-" + "p4o3i2"
+DS_STUB_PORT = int(os.environ.get("TEST_ESIGN_DS_STUB_PORT", "18575"))
+DS_INTEGRATION = "11111111-1111-4111-8111-111111111111"
+DS_USER = "22222222-2222-4222-8222-222222222222"
+DS_ACCOUNT = "33333333-3333-4333-8333-333333333333"
+
+
+def _make_rsa_pair():
+    import tempfile as _t
+    d = _t.mkdtemp(prefix="ds-key-")
+    priv, pub = os.path.join(d, "k.pem"), os.path.join(d, "k.pub")
+    subprocess.run(["openssl", "genrsa", "-out", priv, "2048"], check=True, capture_output=True)
+    subprocess.run(["openssl", "rsa", "-in", priv, "-pubout", "-out", pub], check=True, capture_output=True)
+    with open(priv) as fh:
+        pem = fh.read()
+    return pem, pub
+
+
+DS_PRIVATE_PEM, DS_PUBLIC_PATH = _make_rsa_pair()
+
+
+def _b64url_decode(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+class DsStub(BaseHTTPRequestHandler):
+    """Minimal DocuSign: OAuth (JWT grant, signature verified with the public key), userinfo, envelopes, recipient view."""
+    jwts: list = []            # decoded {"header", "claims", "valid"} per token request
+    token_posts = 0
+    calls: list = []           # (method, path after the account)
+    bodies: list = []
+    envelopes: dict = {}       # id -> status
+    consent_missing = False
+    evil_base = False
+    reject_next_api_with_401 = False
+    fail_view = False
+    lenient = False            # accept any signature (the test uses a key pair the stub does not know)
+    counter = 0
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj=None, raw=None, ctype="application/json"):
+        body = raw if raw is not None else json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _verify(self, assertion):
+        head, claims, sig = assertion.split(".")
+        # openssl reads the data and the signature from files, written next to the key
+        data_path = DS_PUBLIC_PATH + ".data"
+        with open(data_path, "wb") as fh:
+            fh.write(f"{head}.{claims}".encode())
+        sig_path = DS_PUBLIC_PATH + ".sig"
+        with open(sig_path, "wb") as fh:
+            fh.write(_b64url_decode(sig))
+        ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", DS_PUBLIC_PATH, "-signature", sig_path, data_path], capture_output=True)
+        return ok.returncode == 0, json.loads(_b64url_decode(head)), json.loads(_b64url_decode(claims))
+
+    def _route(self):
+        from urllib.parse import parse_qs
+        n = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(n) if n else b""
+        path = self.path.split("?")[0]
+        if self.command == "POST" and path == "/oauth/token":
+            DsStub.token_posts += 1
+            form = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+            valid, header, claims = self._verify(form["assertion"])
+            DsStub.jwts.append({"header": header, "claims": claims, "valid": valid, "grant": form.get("grant_type")})
+            if DsStub.consent_missing:
+                return self._send(400, {"error": "consent_required"})
+            if not valid and not DsStub.lenient:
+                return self._send(400, {"error": "invalid_grant"})
+            return self._send(200, {"access_token": DS_TOKEN, "token_type": "Bearer", "expires_in": 3600})
+        if path == "/oauth/userinfo":
+            if self.headers.get("Authorization") != "Bearer " + DS_TOKEN:
+                return self._send(401, {})
+            base = "https://evil.example.com" if DsStub.evil_base else f"http://127.0.0.1:{DS_STUB_PORT}"
+            return self._send(200, {"sub": DS_USER, "accounts": [{"account_id": "99999999-9999-4999-8999-999999999999", "is_default": False, "base_uri": base},
+                                                                   {"account_id": DS_ACCOUNT, "is_default": True, "base_uri": base}]})
+        prefix = f"/restapi/v2.1/accounts/{DS_ACCOUNT}"
+        if not path.startswith(prefix):
+            return self._send(404, {})
+        rest = path[len(prefix):]
+        body = json.loads(raw) if raw and self.headers.get("Content-Type", "").startswith("application/json") else None
+        DsStub.calls.append((self.command, rest))
+        DsStub.bodies.append(body)
+        if DsStub.reject_next_api_with_401 or self.headers.get("Authorization") != "Bearer " + DS_TOKEN:
+            DsStub.reject_next_api_with_401 = False
+            return self._send(401, {"errorCode": "AUTHORIZATION_INVALID_TOKEN"})
+        seg = rest.strip("/").split("/")     # envelopes[/id[/views/recipient|documents/combined|documents/certificate]]
+        if self.command == "POST" and seg == ["envelopes"]:
+            DsStub.counter += 1
+            eid = "dddddddd-0000-4000-8000-%012d" % DsStub.counter
+            DsStub.envelopes[eid] = "sent"
+            return self._send(201, {"envelopeId": eid, "status": "sent"})
+        if len(seg) >= 2 and seg[0] == "envelopes" and seg[1] in DsStub.envelopes:
+            eid, tail = seg[1], seg[2:]
+            if self.command == "POST" and tail == ["views", "recipient"]:
+                if DsStub.fail_view:
+                    return self._send(400, {"errorCode": "UNKNOWN"})
+                return self._send(201, {"url": f"https://demo.docusign.net/Signing/MTRedeem/v1/{eid}?slt=token"})
+            if self.command == "GET" and not tail:
+                return self._send(200, {"envelopeId": eid, "status": DsStub.envelopes[eid]})
+            if self.command == "PUT" and not tail:
+                DsStub.envelopes[eid] = body.get("status", DsStub.envelopes[eid])
+                return self._send(200, {"envelopeId": eid})
+            if self.command == "GET" and tail == ["documents", "combined"]:
+                return self._send(200, raw=SIGNED, ctype="application/pdf")
+            if self.command == "GET" and tail == ["documents", "certificate"]:
+                return self._send(200, raw=b"%PDF-1.4 CERTIFICATE-OF-COMPLETION", ctype="application/pdf")
+        self._send(404, {})
+
+    do_GET = do_POST = do_PUT = _route
+
+
 CHROME = os.environ.get("CHROME_BINARY") or _shutil.which("google-chrome") or _shutil.which("chromium") or _shutil.which("chromium-browser")
 NODE = _shutil.which("node")
 DRIVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "esign_driver.js")
@@ -317,9 +436,11 @@ class EsignTests(CrmBase):
         threading.Thread(target=cls.d4_stub.serve_forever, daemon=True).start()
         cls.au_stub = HTTPServer(("127.0.0.1", AU_STUB_PORT), AuStub)
         threading.Thread(target=cls.au_stub.serve_forever, daemon=True).start()
+        cls.ds_stub = HTTPServer(("127.0.0.1", DS_STUB_PORT), DsStub)
+        threading.Thread(target=cls.ds_stub.serve_forever, daemon=True).start()
         cls.workdir = tempfile.mkdtemp(prefix="esign-")
         cls.log = os.path.join(cls.workdir, "edge.log")
-        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_RECONCILE_SECONDS": "3", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
+        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_API_BASE_DOCUSIGN": f"http://127.0.0.1:{DS_STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
         cls.addClassCleanup(stop_edge, cls.proc)
         _, login = call("POST", "/api/login", {"username": ADMIN[0], "password": ADMIN[1]}, port=PORT)
         cls.admin = login["token"]
@@ -330,6 +451,7 @@ class EsignTests(CrmBase):
         cls.click_stub.shutdown()
         cls.d4_stub.shutdown()
         cls.au_stub.shutdown()
+        cls.ds_stub.shutdown()
         stop_edge(cls.proc)
         for domain in cls.domains:
             shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
@@ -341,6 +463,8 @@ class EsignTests(CrmBase):
         ClickStub.calls.clear(); ClickStub.bodies.clear(); ClickStub.headers_seen.clear()
         D4Stub.fail_on = ""
         D4Stub.calls.clear(); D4Stub.queries.clear(); D4Stub.bodies.clear()
+        DsStub.jwts.clear(); DsStub.calls.clear(); DsStub.bodies.clear(); DsStub.token_posts = 0
+        DsStub.consent_missing = DsStub.evil_base = DsStub.reject_next_api_with_401 = DsStub.fail_view = DsStub.lenient = False
         AuStub.requests.clear()
         AuStub.graphql_errors = AuStub.link_in_create = AuStub.link_fails = False
 
@@ -1113,6 +1237,170 @@ class EsignTests(CrmBase):
         self.assertEqual(out["api"], ["GET /token", "POST /request"])
         self.assertEqual(len(out["opened"]), 1)
         self.assertRegex(out["opened"][0], r"^https://assina\.ae/ausig\d+$")
+
+    # ---- DocuSign (JWT grant per owner; recipient view at the moment of the click; Connect JSON webhook) ----
+
+    def ds_creds(self, **over):
+        c = {"integration_key": DS_INTEGRATION, "user_id": DS_USER, "private_key": DS_PRIVATE_PEM}
+        c.update(over)
+        return c
+
+    def ds_site(self):
+        token, domain, record = self.mk(provider=False)
+        status = self.configure(token, domain, provider="docusign", credentials=self.ds_creds(), pages=["index.html"])
+        self.assertEqual(status[0], 200, status)
+        self.set_document(token, domain)
+        return token, domain, record
+
+    def ds_envelope(self, domain):
+        return self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
+
+    def ds_hook(self, domain, envelope, event="envelope-completed"):
+        body = json.dumps({"event": event, "apiVersion": "v2.1", "data": {"accountId": DS_ACCOUNT, "envelopeId": envelope}})
+        return raw_call("POST", f"/api/esign/webhook/{domain}/{self.webhook_token(domain)}", raw=body, headers={"Content-Type": "application/json"}, port=PORT)
+
+    def test_80_docusign_signs_a_jwt_and_creates_an_embedded_envelope(self):
+        token, domain, record = self.ds_site()
+        status, data = self.request(token, domain, record, signer={"name": "Maria Souza", "email": "maria@example.com"})
+        self.assertEqual(status, 201, data)
+        envelope = self.ds_envelope(domain)
+        self.assertRegex(data["sign_url"], r"^https://demo\.docusign\.net/Signing/MTRedeem/v1/")
+        self.assertNotIn("embed", data)
+        jwt = DsStub.jwts[0]
+        self.assertTrue(jwt["valid"], "the JWT must verify with the owner's public key")
+        self.assertEqual(jwt["header"], {"alg": "RS256", "typ": "JWT"})
+        self.assertEqual(jwt["grant"], "urn:ietf:params:oauth:grant-type:jwt-bearer")
+        c = jwt["claims"]
+        self.assertEqual((c["iss"], c["sub"], c["aud"], c["scope"]), (DS_INTEGRATION, DS_USER, "account-d.docusign.com", "signature impersonation"))
+        self.assertTrue(0 < c["exp"] - c["iat"] <= 3600)
+        self.assertEqual([m + " " + p for m, p in DsStub.calls], ["POST /envelopes", f"POST /envelopes/{envelope}/views/recipient"])
+        env = DsStub.bodies[0]
+        signer = env["recipients"]["signers"][0]
+        self.assertEqual((env["status"], signer["email"], signer["name"], signer["clientUserId"]), ("sent", "maria@example.com", "Maria Souza", "1000"))
+        self.assertEqual(signer["tabs"]["signHereTabs"][0]["anchorString"], "/sn1/")
+        self.assertEqual(base64.b64decode(env["documents"][0]["documentBase64"]), PDF)
+        view = DsStub.bodies[1]
+        self.assertEqual((view["returnUrl"], view["email"], view["userName"], view["clientUserId"]), (f"https://{domain}/", "maria@example.com", "Maria Souza", "1000"))
+
+    def test_81_docusign_reuses_the_token_and_recovers_from_a_401(self):
+        token, domain, record = self.ds_site()
+        self.assertEqual(self.request(token, domain, record)[0], 201)
+        first = DsStub.token_posts
+        self.assertEqual(self.request(token, domain, record)[0], 201)
+        self.assertEqual(DsStub.token_posts, first, "the access token must be reused")
+        DsStub.reject_next_api_with_401 = True
+        self.assertEqual(self.request(token, domain, record)[0], 201)       # one 401, then a fresh token and the call again
+        self.assertEqual(DsStub.token_posts, first + 1)
+
+    def test_82_docusign_missing_consent_is_a_failure_that_hides_details(self):
+        token, domain, record = self.ds_site()
+        # a new key pair would be needed to bypass the cache of the earlier tests: change the account id so the cache key differs
+        self.assertEqual(self.configure(token, domain, provider="docusign", credentials=self.ds_creds(account_id=DS_ACCOUNT), pages=["index.html"])[0], 200)
+        DsStub.consent_missing = True
+        status, data = self.request(token, domain, record)
+        self.assertEqual(status, 502)
+        self.assertNotIn("consent", json.dumps(data).lower())
+        self.assertNotIn(DS_PRIVATE_PEM[:60], json.dumps(data))
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "error")
+
+    def test_83_docusign_settings_are_validated_and_the_private_key_is_never_returned(self):
+        token, domain, _ = self.mk(provider=False)
+        bad = lambda **over: self.configure(token, domain, provider="docusign", credentials=self.ds_creds(**over))[0]
+        self.assertEqual(bad(private_key="not a key"), 422)
+        self.assertEqual(bad(private_key=DS_PRIVATE_PEM[:300]), 422)
+        self.assertEqual(bad(integration_key="nope"), 422)
+        self.assertEqual(bad(user_id=""), 422)
+        self.assertEqual(bad(account_id="x"), 422)
+        self.assertEqual(bad(other="x"), 422)
+        self.assertEqual(self.configure(token, domain, provider="docusign", credentials={"api_token": "x"})[0], 422)
+        self.assertEqual(bad(), 200)
+        cfg = call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]
+        self.assertNotIn("PRIVATE KEY", json.dumps(cfg))
+        blob = self.rows("SELECT creds FROM esign_providers WHERE site_domain = ?", (domain,))[0][0]
+        self.assertNotIn(b"PRIVATE KEY", blob)
+        self.assertNotIn(DS_PRIVATE_PEM.split("\n")[1].encode(), blob)
+
+    def test_84_docusign_connect_event_stores_the_pdf_and_the_certificate_once(self):
+        token, domain, record = self.ds_site()
+        self.request(token, domain, record)
+        envelope = self.ds_envelope(domain)
+        DsStub.envelopes[envelope] = "completed"
+        self.assertEqual(self.ds_hook(domain, envelope)[0], 200)
+        self.assertEqual(self.ds_hook(domain, envelope)[0], 200)
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
+        self.assertEqual(sorted(r[0] for r in self.rows("SELECT kind FROM crm_attachments WHERE site_domain = ?", (domain,))), ["evidence", "signed"])
+
+    def test_85_docusign_declined_and_voided_end_the_request(self):
+        token, domain, record = self.ds_site()
+        self.request(token, domain, record)
+        envelope = self.ds_envelope(domain)
+        DsStub.envelopes[envelope] = "declined"
+        self.assertEqual(self.ds_hook(domain, envelope, event="recipient-declined")[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "refused")
+        token2, domain2, record2 = self.ds_site()
+        self.request(token2, domain2, record2)
+        envelope2 = self.ds_envelope(domain2)
+        DsStub.envelopes[envelope2] = "voided"
+        self.assertEqual(self.ds_hook(domain2, envelope2, event="envelope-voided")[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain2,))[0][0], "expired")
+
+    def test_86_docusign_webhook_needs_the_secret_and_a_known_envelope(self):
+        token, domain, record = self.ds_site()
+        self.request(token, domain, record)
+        body = json.dumps({"data": {"envelopeId": self.ds_envelope(domain)}})
+        self.assertEqual(raw_call("POST", f"/api/esign/webhook/{domain}/{'0' * 64}", raw=body, headers={"Content-Type": "application/json"}, port=PORT)[0], 401)
+        self.assertEqual(self.ds_hook(domain, "99999999-9999-4999-8999-999999999999")[0], 404)
+        self.assertEqual(self.ds_hook(domain, "not-an-envelope")[0], 404)
+
+    def test_87_docusign_pending_requests_are_reconciled_without_connect(self):
+        token, domain, record = self.ds_site()
+        self.request(token, domain, record)
+        DsStub.envelopes[self.ds_envelope(domain)] = "completed"
+        deadline = time.time() + 25
+        while time.time() < deadline and self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)) != [("signed", 0)]:
+            time.sleep(0.5)
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
+
+    def test_88_docusign_failure_after_the_envelope_voids_it(self):
+        token, domain, record = self.ds_site()
+        DsStub.fail_view = True
+        status, data = self.request(token, domain, record)
+        self.assertEqual(status, 502)
+        self.assertIn(("PUT", "/envelopes/" + [e for e in DsStub.envelopes][-1]), DsStub.calls)
+        self.assertEqual(list(DsStub.envelopes.values())[-1], "voided")
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "error")
+
+    def test_89_docusign_never_sends_the_token_to_an_address_outside_docusign(self):
+        token, domain, record = self.mk(provider=False)
+        pem2, _ = _make_rsa_pair()          # a key pair of its own: no cached session can answer for it
+        self.assertEqual(self.configure(token, domain, provider="docusign", credentials=self.ds_creds(private_key=pem2), pages=["index.html"])[0], 200)
+        DsStub.lenient = True
+        DsStub.evil_base = True
+        status, _ = self.request(token, domain, record)
+        self.assertEqual(status, 502)
+        self.assertEqual(DsStub.token_posts, 1, "the login happened and userinfo answered with a foreign host")
+        # (status polls of other tests' pending requests may run in the background; nothing may be created for this one)
+        self.assertEqual([c for c in DsStub.calls if c[0] in ("POST", "PUT")], [], "no API call may be made to an address outside docusign.net")
+        DsStub.evil_base = False
+        self.assertEqual(self.request(token, domain, record)[0], 201)      # the same owner works once the answer is sane
+
+    def test_90_docusign_secrets_never_reach_the_edge_log(self):
+        token, domain, record = self.ds_site()
+        self.request(token, domain, record)
+        DsStub.fail_view = True
+        self.request(token, domain, record)
+        time.sleep(0.5)
+        with open(self.log, "rb") as fh:
+            logged = fh.read()
+        self.assertNotIn(DS_TOKEN.encode(), logged)
+        self.assertNotIn(b"PRIVATE KEY", logged)
+        self.assertNotIn(DS_PRIVATE_PEM.split("\n")[1].encode(), logged)
+
+    def test_91_browser_docusign_opens_the_recipient_view(self):
+        token, domain, record = self.ds_site()
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open"})
+        self.assertEqual(len(out["opened"]), 1)
+        self.assertTrue(out["opened"][0].startswith("https://demo.docusign.net/Signing/MTRedeem/v1/"))
 
     # ---- keys and deletion (1.2, 2.6) ----
 

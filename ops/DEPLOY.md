@@ -411,7 +411,7 @@ Pendente em produção: gerar a chave, ligar, enviar um formulário real e confe
 ### Assinatura de documentos (change add-e-signature-providers)
 
 O dono do site escolhe um provedor em **CRM → Assinatura**, informa o token da API (guardado cifrado pela chave do site; o painel
-nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje têm adaptador o **ZapSign**, o **Clicksign**, o **D4Sign** e o **Autentique**.
+nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão "Assinar documento". Hoje têm adaptador o **ZapSign**, o **Clicksign**, o **D4Sign**, o **Autentique** e a **DocuSign**.
 
 - **Migração `038_esign.sql`**: em SQLite o edge aplica ao subir. **Em Postgres rode `ops/pg_migrate.py migrate` antes de reiniciar o edge novo.**
 - **Webhook**: o painel mostra o endereço (`/api/esign/webhook/<domínio>/<segredo>`). O dono o cola no painel do provedor
@@ -436,6 +436,13 @@ nunca o mostra de volta), envia o PDF a assinar e escolhe as páginas do botão 
   com o mesmo token; documentos de teste não gastam créditos e somem em alguns dias. O visitante abre o link de assinatura (`assina.ae`) e o Autentique
   também lhe envia o convite por e-mail. Cadastre o webhook no painel do Autentique (Desenvolvedores > Webhooks) com o endereço mostrado aqui e os eventos
   `document.finished`, `signature.accepted` e `signature.rejected`; sem webhook, a reconciliação confere o estado a cada `ESIGN_RECONCILE_SECONDS`.
+- **DocuSign**: autenticação JWT **por dono de site**. O dono cria uma Integration Key (JWT) no painel de desenvolvedor da DocuSign, gera o par de chaves RSA
+  (2048 bits ou mais) e informa no painel a chave de integração, o ID do usuário (GUID), a chave privada e, se quiser, o ID da conta (vazio usa a conta padrão).
+  O usuário autoriza a chave **uma vez** abrindo `https://account.docusign.com/oauth/auth?response_type=code&scope=signature%20impersonation&client_id=<chave>&redirect_uri=<endereço cadastrado>`
+  (teste: `account-d.docusign.com`); sem isso a DocuSign recusa com `consent_required` e a solicitação fica em "error". O edge guarda a chave privada cifrada e o
+  token de acesso só em memória. **O PDF precisa conter o texto `/sn1/`** onde a assinatura deve ficar (pode ser branco): sem ele a DocuSign recusa o envelope.
+  Estado: cadastre um Connect no formato JSON com o endereço mostrado no painel; sem Connect, a reconciliação confere a cada `ESIGN_RECONCILE_SECONDS`. O visitante volta ao site
+  depois de assinar. O PDF assinado e o Certificado de Conclusão ficam anexados ao registro. O formato exato do Connect JSON e o retorno ao site são hipóteses a confirmar no sandbox.
 - **Limites** (`edge.env`; ver `.env.example`): `ESIGN_SITE_HOURLY` (30) pedidos por site por hora, porque cada clique gasta a cota do dono
   no provedor; `ESIGN_TOKEN_SECONDS` (600) vida do token de uso único do botão.
 - **Dados**: o visitante vira um registro do CRM (formulário "esign") com o consentimento; o PDF assinado vira anexo desse registro e entra

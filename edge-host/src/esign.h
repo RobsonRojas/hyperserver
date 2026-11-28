@@ -1,7 +1,14 @@
 #pragma once
 // E-signature providers (openspec: add-e-signature-providers). Storage of the per-site provider and its sealed
 // credentials, signature requests and their state, and the provider adapters (C++, see "provider adapters" below).
+#include <algorithm>
+#include <map>
+#include <mutex>
 #include <string>
+
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 
 #include "api.h"
 #include "core/base64.h"
@@ -595,6 +602,187 @@ inline json autentique_call(const std::string& command, const json& p, std::stri
     return fail(error, "unknown command");
 }
 
+// ---- DocuSign (eSignature REST API v2.1, JWT grant per site owner) ----
+// Each owner brings their own integration key, the user id the app acts as, and the RSA private key of that integration key
+// (the owner grants consent once). The edge signs an RS256 JWT, exchanges it for a one-hour access token and asks /oauth/userinfo
+// for the account and its API host; the token is cached in memory only, never written anywhere. The signer is an *embedded*
+// recipient (clientUserId), so the signing URL is a recipient view generated at the moment of the click: it is single use and
+// short-lived, and the visitor comes back to the site afterwards. Tabs are placed by the anchor text "/sn1/", which the owner
+// writes in the PDF where the signature goes.
+inline bool docusign_key_ok(const std::string& pem) {
+    if (pem.size() < 200 || pem.size() > 4096 || pem.find("PRIVATE KEY") == std::string::npos) return false;
+    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    if (!bio) return false;
+    EVP_PKEY* key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+    BIO_free(bio);
+    bool ok = key && EVP_PKEY_base_id(key) == EVP_PKEY_RSA && EVP_PKEY_bits(key) >= 2048;
+    if (key) EVP_PKEY_free(key);
+    return ok;
+}
+
+// RS256: SHA-256 with the RSA key, over "<header>.<claims>", base64url. Empty on any failure. The key is never printed.
+inline std::string docusign_jwt(const std::string& pem, const json& claims) {
+    namespace ep = core::esign_provider;
+    std::string signing_input = ep::base64url_from_standard(core::base64::encode(json{{"alg", "RS256"}, {"typ", "JWT"}}.dump())) + "." +
+                                ep::base64url_from_standard(core::base64::encode(claims.dump()));
+    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    if (!bio) return "";
+    EVP_PKEY* key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+    BIO_free(bio);
+    if (!key) return "";
+    std::string signature;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    size_t len = 0;
+    if (ctx && EVP_DigestSignInit(ctx, nullptr, EVP_sha256(), nullptr, key) == 1 &&
+        EVP_DigestSign(ctx, nullptr, &len, reinterpret_cast<const unsigned char*>(signing_input.data()), signing_input.size()) == 1) {
+        signature.resize(len);
+        if (EVP_DigestSign(ctx, reinterpret_cast<unsigned char*>(&signature[0]), &len, reinterpret_cast<const unsigned char*>(signing_input.data()), signing_input.size()) == 1)
+            signature.resize(len);
+        else signature.clear();
+    }
+    if (ctx) EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    if (signature.empty()) return "";
+    return signing_input + "." + ep::base64url_from_standard(core::base64::encode(signature));
+}
+
+struct DocusignSession {
+    std::string token, api;   // access token; ".../restapi/v2.1/accounts/<id>"
+    long long expires = 0;
+};
+inline std::mutex& docusign_lock() { static std::mutex m; return m; }
+inline std::map<std::string, DocusignSession>& docusign_cache() { static std::map<std::string, DocusignSession> c; return c; }
+
+inline std::string docusign_oauth_base(const std::string& env) {
+    const char* over = std::getenv("ESIGN_API_BASE_DOCUSIGN");
+    if (over && *over && import_fetch::loopback_allowed()) return over;  // the test stub only; production ignores it
+    return env == "sandbox" ? "https://account-d.docusign.com" : "https://account.docusign.com";
+}
+
+// A usable session for these credentials: from the cache, or a fresh JWT exchange. Errors are fixed phrases.
+inline bool docusign_session(const json& creds, const std::string& env, bool fresh, DocusignSession& out, std::string& error) {
+    namespace ep = core::esign_provider;
+    auto cred = [&](const char* k) { return creds.is_object() && creds.value(k, json()).is_string() ? creds[k].get<std::string>() : std::string(); };
+    std::string integration = cred("integration_key"), user = cred("user_id"), pem = cred("private_key"), want_account = cred("account_id");
+    if (!ep::is_uuid(integration) || !ep::is_uuid(user) || pem.empty() || !valid_env(env)) { error = "invalid provider settings"; return false; }
+    std::string cache_key = crm::sha256_hex(integration + "|" + user + "|" + env + "|" + want_account + "|" + pem);
+    long long now = api::now_epoch();
+    {
+        std::lock_guard<std::mutex> lock(docusign_lock());
+        auto it = docusign_cache().find(cache_key);
+        if (fresh) { if (it != docusign_cache().end()) docusign_cache().erase(it); }
+        else if (it != docusign_cache().end() && it->second.expires > now) { out = it->second; return true; }
+    }
+    std::string base = docusign_oauth_base(env);
+    std::string aud = env == "sandbox" ? "account-d.docusign.com" : "account.docusign.com";
+    std::string jwt = docusign_jwt(pem, json{{"iss", integration}, {"sub", user}, {"aud", aud}, {"iat", now}, {"exp", now + 3000}, {"scope", "signature impersonation"}});
+    if (jwt.empty()) { error = "the private key could not sign"; return false; }
+    esign_http::Response t = esign_http::request("POST", base + "/oauth/token", {{"Content-Type", "application/x-www-form-urlencoded"}},
+                                                 "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=" + jwt);
+    if (t.status == 0) { error = t.error; return false; }
+    json tok = json::parse(t.body, nullptr, false);
+    if (t.status != 200 || !tok.is_object() || ep::str_at(tok, "access_token").empty()) {
+        error = ep::str_at(tok, "error") == "consent_required" ? "the DocuSign user has not granted consent" : "provider refused the credentials";
+        return false;
+    }
+    std::string token = ep::str_at(tok, "access_token");
+    long long life = tok.contains("expires_in") && tok["expires_in"].is_number_integer() ? tok["expires_in"].get<long long>() : 3600;
+    esign_http::Response u = esign_http::request("GET", base + "/oauth/userinfo", {{"Authorization", "Bearer " + token}}, "");
+    if (u.status == 0) { error = u.error; return false; }
+    json info = json::parse(u.body, nullptr, false);
+    if (u.status != 200 || !info.is_object() || !info.contains("accounts") || !info["accounts"].is_array()) { error = "provider did not return an account"; return false; }
+    const json* chosen = nullptr;
+    for (const json& a : info["accounts"]) {
+        if (!a.is_object()) continue;
+        std::string id = ep::str_at(a, "account_id");
+        bool is_default = a.contains("is_default") && (a["is_default"] == true || a["is_default"] == "true");
+        if (!want_account.empty() ? id == want_account : is_default) { chosen = &a; break; }
+        if (!chosen && want_account.empty()) chosen = &a;   // no default flagged: the first account
+    }
+    if (!chosen) { error = "provider did not return the account"; return false; }
+    std::string account = ep::str_at(*chosen, "account_id"), host = ep::str_at(*chosen, "base_uri");
+    bool stub = std::getenv("ESIGN_API_BASE_DOCUSIGN") && *std::getenv("ESIGN_API_BASE_DOCUSIGN") && import_fetch::loopback_allowed();
+    if (!ep::is_uuid(account) || !(ep::docusign_base_ok(host) || (stub && host == base))) { error = "provider returned an unexpected API address"; return false; }
+    DocusignSession session{token, host + "/restapi/v2.1/accounts/" + account, now + std::max<long long>(life - 900, 60)};
+    {
+        std::lock_guard<std::mutex> lock(docusign_lock());
+        docusign_cache()[cache_key] = session;
+    }
+    out = session;
+    return true;
+}
+
+inline json docusign_call(const std::string& command, const json& p, std::string& error) {
+    namespace ep = core::esign_provider;
+    if (command == "parse-webhook") {
+        std::string id = ep::docusign_webhook_envelope(p.value("body", json()));
+        if (id.empty()) return fail(error, "webhook without an envelope");
+        return json{{"external_id", id}};
+    }
+    json creds = p.value("creds", json::object());
+    std::string env = p.value("env", "");
+    // One authenticated call. A 401 drops the cached token and retries once with a fresh one.
+    auto api = [&](const char* method, const std::string& path, const json& body, const char* accept, esign_http::Response& r) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            DocusignSession session;
+            if (!docusign_session(creds, env, attempt == 1, session, error)) return false;
+            esign_http::Headers h = {{"Authorization", "Bearer " + session.token}, {"Accept", accept}};
+            if (!body.is_null()) h.push_back({"Content-Type", "application/json"});
+            r = esign_http::request(method, session.api + path, h, body.is_null() ? "" : body.dump());
+            if (r.status == 401 && attempt == 0) continue;
+            break;
+        }
+        if (r.status == 0) { error = r.error; return false; }
+        if (r.status != 200 && r.status != 201) { error = "provider answered HTTP " + std::to_string(r.status); return false; }
+        return true;
+    };
+    esign_http::Response r;
+
+    if (command == "create") {
+        json signer = p.value("signer", json::object());
+        std::string name = signer.value("name", ""), email = signer.value("email", "");
+        json envelope = {{"emailSubject", p.value("name", "Documento").substr(0, 100)},
+                         {"documents", json::array({json{{"documentBase64", p.value("pdf_b64", "")}, {"name", "documento.pdf"}, {"fileExtension", "pdf"}, {"documentId", "1"}}})},
+                         {"recipients", json{{"signers", json::array({json{{"email", email}, {"name", name}, {"recipientId", "1"}, {"routingOrder", "1"}, {"clientUserId", "1000"},
+                                                                             {"tabs", json{{"signHereTabs", json::array({json{{"anchorString", "/sn1/"}, {"anchorUnits", "pixels"}}})}}}}})}}},
+                         {"status", "sent"}};
+        if (!api("POST", "/envelopes", envelope, "application/json", r)) return json::object();
+        json out = json::parse(r.body, nullptr, false);
+        std::string id = out.is_object() ? ep::str_at(out, "envelopeId") : "";
+        if (!ep::is_uuid(id)) return fail(error, "provider did not return an envelope");
+        // A failure after the envelope exists leaves it waiting for a signer who will never come: void it (best effort).
+        auto abandon = [&]() { esign_http::Response ignore; std::string keep = error;
+                               api("PUT", "/envelopes/" + id, json{{"status", "voided"}, {"voidedReason", "request not completed"}}, "application/json", ignore); error = keep; return json::object(); };
+        std::string site = p.value("site_url", "");
+        if (site.rfind("https://", 0) != 0) { error = "missing site address"; return abandon(); }
+        json view = {{"returnUrl", site}, {"authenticationMethod", "none"}, {"email", email}, {"userName", name}, {"clientUserId", "1000"}};
+        if (!api("POST", "/envelopes/" + id + "/views/recipient", view, "application/json", r)) return abandon();
+        json v = json::parse(r.body, nullptr, false);
+        std::string url = v.is_object() ? ep::str_at(v, "url") : "";
+        if (url.rfind("https://", 0) != 0) { error = "provider did not return a signing link"; return abandon(); }
+        return json{{"external_id", id}, {"sign_url", url}};
+    }
+
+    std::string id = p.value("external_id", "");
+    if (!ep::is_uuid(id)) return fail(error, "missing field external_id");
+    if (command == "status") {
+        if (!api("GET", "/envelopes/" + id, json(), "application/json", r)) return json::object();
+        json out = json::parse(r.body, nullptr, false);
+        if (!out.is_object()) return fail(error, "provider returned invalid JSON");
+        return json{{"state", ep::docusign_state(out)}};
+    }
+    if (command == "fetch") {
+        if (!api("GET", "/envelopes/" + id + "/documents/combined", json(), "application/pdf", r)) return json::object();
+        if (r.body.empty()) return fail(error, "signed file is not available yet");
+        json out = {{"pdf_b64", core::base64::encode(r.body)}};
+        esign_http::Response cert;   // the Certificate of Completion is the evidence report; best effort
+        if (api("GET", "/envelopes/" + id + "/documents/certificate", json(), "application/pdf", cert) && !cert.body.empty()) out["report_b64"] = core::base64::encode(cert.body);
+        error.clear();
+        return out;
+    }
+    return fail(error, "unknown command");
+}
+
 // Runs one adapter command. Same signature the routes already use, so they do not change with the provider.
 inline json call(const std::string& command, const json& payload, std::string& error) {
     error.clear();
@@ -604,6 +792,7 @@ inline json call(const std::string& command, const json& payload, std::string& e
     if (provider == "clicksign") return clicksign_call(command, payload, error);
     if (provider == "d4sign") return d4sign_call(command, payload, error);
     if (provider == "autentique") return autentique_call(command, payload, error);
+    if (provider == "docusign") return docusign_call(command, payload, error);
     return fail(error, "provider is not implemented");
 }
 

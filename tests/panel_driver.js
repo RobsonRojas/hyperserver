@@ -138,6 +138,20 @@ function wsUrl() {
     out.steps.notice_when_on = await evaluate("!!document.querySelector('[data-testid=crm-off-notice]')");
   }
 
+  if (scenario.esignFields) {
+    await go("/crm/" + scenario.esignFields.domain, "!!document.querySelector('[data-testid=crm-screen]')", "crm screen");
+    await click('[data-tab="esign"]');
+    await waitFor("!!document.querySelector('[data-testid=crm-esign] [data-field=provider]')", "esign tab");
+    out.steps.fields = {};
+    for (const provider of ["zapsign", "clicksign", "d4sign", "autentique", "docusign", "govbr"]) {
+      await evaluate(`(() => { const el = document.querySelector('[data-field=provider]'); el.value = ${JSON.stringify(provider)}; el.dispatchEvent(new Event('change')); return true; })()`);
+      await sleep(150);
+      out.steps.fields[provider] = await evaluate(`({ token: !!document.querySelector('[data-field=token]'), d4: !!document.querySelector('[data-testid=esign-d4sign-fields]'),
+        ds: !!document.querySelector('[data-testid=esign-docusign-fields]'), click: !!document.querySelector('[data-testid=esign-clicksign-note]'),
+        au: !!document.querySelector('[data-testid=esign-autentique-note]'), key_is_secret: !document.querySelector('[data-field=private-key]') || document.querySelector('[data-field=private-key]').tagName === 'TEXTAREA' })`);
+    }
+  }
+
   if (scenario.esign) {
     const sc = scenario.esign;
     await go("/crm/" + sc.domain, "!!document.querySelector('[data-testid=crm-screen]')", "crm screen");

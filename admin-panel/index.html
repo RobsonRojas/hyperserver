@@ -960,7 +960,14 @@
                                 <label class="text-sm">Provedor <select v-model="esign.form.provider" class="border rounded px-2 py-1 w-full" data-field="provider"><option v-for="p in esignProviders" :key="p[0]" :value="p[0]">{{ p[1] }}</option></select></label>
                                 <label class="text-sm">Ambiente <select v-model="esign.form.env" class="border rounded px-2 py-1 w-full" data-field="env"><option value="sandbox">Teste (sandbox)</option><option value="production">Produção</option></select></label>
                             </div>
-                            <label v-if="esign.form.provider !== 'govbr'" class="text-sm block mb-2">Token da API <input v-model="esign.form.token" type="password" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="token" :placeholder="esign.cfg.has_credentials ? 'salvo (digite para trocar)' : ''"></label>
+                            <label v-if="esign.form.provider !== 'govbr' && esign.form.provider !== 'docusign'" class="text-sm block mb-2">Token da API <input v-model="esign.form.token" type="password" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="token" :placeholder="esign.cfg.has_credentials ? 'salvo (digite para trocar)' : ''"></label>
+                            <div v-if="esign.form.provider === 'docusign'" data-testid="esign-docusign-fields">
+                                <label class="text-sm block mb-2">Chave de integração (Integration Key) <input v-model="esign.form.integrationKey" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="integration-key"></label>
+                                <label class="text-sm block mb-2">ID do usuário (User ID, um GUID) <input v-model="esign.form.userId" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="user-id"></label>
+                                <label class="text-sm block mb-2">ID da conta (opcional; vazio usa a conta padrão do usuário) <input v-model="esign.form.accountId" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="account-id"></label>
+                                <label class="text-sm block mb-2">Chave privada RSA (a da Integration Key) <textarea v-model="esign.form.privateKey" autocomplete="off" rows="4" class="border rounded px-2 py-1 w-full font-mono text-xs" data-field="private-key" :placeholder="esign.cfg.has_credentials ? 'Guardada. Cole outra para trocar.' : '-----BEGIN PRIVATE KEY-----'"></textarea></label>
+                                <p class="text-xs text-gray-500 mb-2">DocuSign: crie uma Integration Key (autenticação JWT) no painel de desenvolvedor da DocuSign, gere o par de chaves RSA e cole aqui a chave privada. O usuário precisa autorizar a chave uma vez, abrindo no navegador o endereço <code>https://account.docusign.com/oauth/auth?response_type=code&amp;scope=signature%20impersonation&amp;client_id=SUA_INTEGRATION_KEY&amp;redirect_uri=ENDEREÇO_CADASTRADO</code> (no ambiente de teste, <code>account-d.docusign.com</code>). No PDF, escreva o texto <code>/sn1/</code> onde a assinatura deve ficar (pode ser em branco ou em fonte branca): sem ele a DocuSign recusa o envelope. Para o estado chegar na hora, cadastre um Connect (formato JSON) com o endereço abaixo; sem ele, o sistema confere o estado a cada 10 minutos.</p>
+                            </div>
                             <div v-if="esign.form.provider === 'd4sign'" data-testid="esign-d4sign-fields">
                                 <label class="text-sm block mb-2">UUID do cofre (onde os documentos serão guardados) <input v-model="esign.form.safe" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="safe"></label>
                                 <label class="text-sm block mb-2">Chave de criptografia (cryptKey, só se a conta exigir) <input v-model="esign.form.cryptKey" type="password" autocomplete="off" class="border rounded px-2 py-1 w-full" data-field="crypt-key"></label>
@@ -2073,7 +2080,7 @@ const app = createApp({
         // E-signature (openspec: add-e-signature-providers, group 5). The token is write-only: the API never returns it.
         const esignProviders = [['zapsign', 'ZapSign'], ['clicksign', 'Clicksign'], ['d4sign', 'D4Sign'], ['autentique', 'Autentique'], ['docusign', 'DocuSign'], ['govbr', 'gov.br (manual)']]
         const esignStates = { pending: 'Aguardando assinatura', signed: 'Assinado', refused: 'Recusado', expired: 'Expirado', error: 'Erro' }
-        const esign = reactive({ cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', pages: 'index.html' } })
+        const esign = reactive({ cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', integrationKey: '', userId: '', accountId: '', privateKey: '', pages: 'index.html' } })
         const esignOrigin = () => window.location.origin
         const loadEsign = async () => {
             if (!crm.site) return
@@ -2083,14 +2090,15 @@ const app = createApp({
                 esign.cfg = cfg.data
                 if (cfg.data.configured) { esign.form.provider = cfg.data.provider; esign.form.env = cfg.data.env }
                 esign.form.pages = (cfg.data.pages || ['index.html']).join(', ')
-                esign.form.token = ''; esign.form.cryptKey = ''
+                esign.form.token = ''; esign.form.cryptKey = ''; esign.form.privateKey = ''
             } else handleFailure(cfg)
             if (doc.ok) esign.doc = doc.data
         }
         const esignSave = async () => {
             const body = { provider: esign.form.provider, env: esign.form.env, pages: esign.form.pages.split(',').map(x => x.trim()).filter(Boolean),
-                credentials: esign.form.provider === 'govbr' ? {} : (esign.form.provider === 'd4sign' ? Object.assign({ api_token: esign.form.token, safe_uuid: esign.form.safe.trim() }, esign.form.cryptKey ? { crypt_key: esign.form.cryptKey } : {}) : { api_token: esign.form.token }) }
-            if (esign.form.provider !== 'govbr' && !esign.form.token) { notify('Informe o token da API do provedor.', 'error'); return }
+                credentials: esign.form.provider === 'govbr' ? {} : (esign.form.provider === 'docusign' ? Object.assign({ integration_key: esign.form.integrationKey.trim(), user_id: esign.form.userId.trim(), private_key: esign.form.privateKey.trim() }, esign.form.accountId.trim() ? { account_id: esign.form.accountId.trim() } : {}) : esign.form.provider === 'd4sign' ? Object.assign({ api_token: esign.form.token, safe_uuid: esign.form.safe.trim() }, esign.form.cryptKey ? { crypt_key: esign.form.cryptKey } : {}) : { api_token: esign.form.token }) }
+            if (esign.form.provider !== 'govbr' && esign.form.provider !== 'docusign' && !esign.form.token) { notify('Informe o token da API do provedor.', 'error'); return }
+            if (esign.form.provider === 'docusign' && !(esign.form.integrationKey.trim() && esign.form.userId.trim() && esign.form.privateKey.trim())) { notify('Informe a chave de integração, o ID do usuário e a chave privada RSA.', 'error'); return }
             if (esign.form.provider === 'd4sign' && !esign.form.safe.trim()) { notify('Informe o UUID do cofre do D4Sign.', 'error'); return }
             const result = await api('/api/sites/' + crm.site + '/crm/esign', { method: 'PUT', body: JSON.stringify(body) })
             if (result.ok) { notify('Provedor salvo e site publicado.'); await loadEsign() } else handleFailure(result)

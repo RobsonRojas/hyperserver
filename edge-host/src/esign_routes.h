@@ -43,10 +43,21 @@ inline void esign_put_config(int sock, store::Handle main, const CrmActor& who, 
         for (auto& [k, v] : creds.items())
             if (k.empty() || k.size() > 64 || !v.is_string() || v.get<std::string>().size() > 4096) shape_ok = false;
     if (!shape_ok) { crm_json(sock, "422 Unprocessable Entity", json{{"error", "credentials must be an object of short strings"}, {"code", "invalid_credentials"}}); return; }
-    // Manual gov.br needs no secret; every other provider needs an API token.
-    if (provider != "govbr" && creds.value("api_token", "").empty()) {
+    // Manual gov.br needs no secret; DocuSign signs a JWT with its own key set; every other provider needs an API token.
+    if (provider != "govbr" && provider != "docusign" && creds.value("api_token", "").empty()) {
         crm_json(sock, "422 Unprocessable Entity", json{{"error", "api_token is required"}, {"code", "invalid_credentials"}});
         return;
+    }
+    if (provider == "docusign") {   // integration key + user id (+ account id) + RSA private key of the integration key
+        bool ok = true;
+        for (auto& [k, v] : creds.items()) if (k != "integration_key" && k != "user_id" && k != "account_id" && k != "private_key") ok = false;
+        std::string account = creds.value("account_id", "");
+        ok = ok && core::esign_provider::is_uuid(creds.value("integration_key", "")) && core::esign_provider::is_uuid(creds.value("user_id", "")) &&
+             (account.empty() || core::esign_provider::is_uuid(account)) && esign::docusign_key_ok(creds.value("private_key", ""));
+        if (!ok) {
+            crm_json(sock, "422 Unprocessable Entity", json{{"error", "integration_key, user_id and an RSA private_key (2048 bits or more) are required"}, {"code", "invalid_credentials"}});
+            return;
+        }
     }
     if (provider == "d4sign") {   // the document goes into a safe the owner names; cryptKey is optional (accounts that enable it)
         std::string safe = creds.value("safe_uuid", "");
@@ -90,7 +101,7 @@ inline EsignReply esign_start(store::Handle main, const crm::SiteKeys& keys, con
     json creds;
     if (!esign::load_credentials(main, keys, domain, creds)) return {"500 Internal Server Error", json{{"error", "the provider credentials could not be read"}}};
     std::string error;
-    json out = esign::call("create", json{{"provider", prov.provider}, {"env", prov.env}, {"creds", creds}, {"pdf_b64", core::base64::encode(pdf)}, {"name", name}, {"signer", signer}}, error);
+    json out = esign::call("create", json{{"provider", prov.provider}, {"env", prov.env}, {"creds", creds}, {"pdf_b64", core::base64::encode(pdf)}, {"name", name}, {"signer", signer}, {"site_url", "https://" + domain + "/"}}, error);
     std::string id;
     if (out.empty()) {
         if (esign::create_request(main, keys, domain, rec.id, rec.form_id, prov.provider, "", signer, id)) esign::set_state(main, domain, id, "error");

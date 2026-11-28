@@ -130,6 +130,17 @@ class PanelTests(CrmBase):
         self.assertIn("desligado", off["off_notice"])
         self.assertEqual(off["rows_when_off"], 1)          # records already received stay available to the owner
 
+    def test_each_signature_provider_shows_its_own_fields(self):
+        token, domain = self.owner_site()
+        self.enable(token, domain)
+        fields = self.drive({"token": token, "esignFields": {"domain": domain}})["steps"]["fields"]
+        self.assertEqual(fields["zapsign"], {"token": True, "d4": False, "ds": False, "click": False, "au": False, "key_is_secret": True})
+        self.assertEqual((fields["clicksign"]["token"], fields["clicksign"]["click"]), (True, True))
+        self.assertEqual((fields["d4sign"]["token"], fields["d4sign"]["d4"], fields["d4sign"]["ds"]), (True, True, False))
+        self.assertEqual((fields["autentique"]["token"], fields["autentique"]["au"]), (True, True))
+        self.assertEqual((fields["docusign"]["token"], fields["docusign"]["ds"], fields["docusign"]["d4"]), (False, True, False))   # its own key fields, not a token
+        self.assertEqual((fields["govbr"]["token"], fields["govbr"]["ds"], fields["govbr"]["d4"]), (False, False, False))
+
     def test_owner_configures_the_signature_provider_and_document_in_the_panel(self):
         import base64
         token, domain, form, t = self.intake()

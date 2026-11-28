@@ -234,3 +234,34 @@ O sistema SHALL integrar o Autentique pela API GraphQL v2: enviar o PDF em uma c
 - **WHEN** o webhook traz um identificador de documento com caracteres fora do alfabeto seguro
 - **THEN** o sistema o ignora e nenhuma consulta é montada com ele
 
+### Requirement: DocuSign
+O sistema SHALL integrar a DocuSign pela API eSignature v2.1 com autenticação JWT por dono de site: o dono informa a chave de integração, o ID do usuário, a chave privada RSA (e, opcionalmente, o ID da conta), o sistema assina o JWT (RS256), troca por um token de acesso e consulta o endereço da API da conta. O token de acesso SHALL ficar apenas em memória, e a chave privada SHALL ser guardada cifrada e SHALL NOT aparecer em respostas, logs ou erros. O token de acesso SHALL ser enviado somente a um endereço https de `docusign.net` devolvido pela própria DocuSign. A assinatura SHALL ser embutida (signatário com `clientUserId`), e o link de assinatura SHALL ser gerado no momento do clique.
+
+#### Scenario: Envelope criado e link de assinatura
+- **WHEN** o visitante pede a assinatura em um site com DocuSign
+- **THEN** o sistema cria o envelope com o signatário embutido e o texto-âncora `/sn1/`, pede a visão do signatário com retorno ao site e devolve esse link
+
+#### Scenario: Token reaproveitado
+- **WHEN** duas solicitações do mesmo dono acontecem dentro da validade do token
+- **THEN** só uma troca de JWT é feita, e um 401 faz uma nova troca e repete a chamada uma vez
+
+#### Scenario: Chave inválida
+- **WHEN** o dono salva credenciais sem chave de integração GUID, sem ID de usuário GUID, com credencial desconhecida ou com chave que não seja RSA de 2048 bits ou mais
+- **THEN** o sistema recusa com 422 e nada é guardado
+
+#### Scenario: Endereço de API fora da DocuSign
+- **WHEN** a consulta de conta devolve um endereço que não seja https em docusign.net
+- **THEN** nenhuma chamada de API é feita a ele e a solicitação fica em "error"
+
+#### Scenario: Consentimento ausente
+- **WHEN** a DocuSign recusa o JWT por falta de consentimento do usuário
+- **THEN** a solicitação fica em "error" e o visitante não vê detalhe
+
+#### Scenario: Envelope concluído
+- **WHEN** o estado do envelope é "completed"
+- **THEN** o PDF combinado e o Certificado de Conclusão ficam anexados ao registro uma única vez, e "declined" vira "refused" e "voided" vira "expired"
+
+#### Scenario: Falha depois do envelope
+- **WHEN** a visão do signatário falha depois de o envelope ser criado
+- **THEN** o envelope é anulado e a solicitação fica em "error"
+
