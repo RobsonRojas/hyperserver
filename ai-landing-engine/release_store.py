@@ -314,6 +314,11 @@ def prune(storage, domain: str) -> None:
             storage.delete_prefix(_release_prefix(domain, release_id))
 
 
+def remove_site(storage, domain: str) -> None:
+    """Removes the pointer and every release of a site. Idempotent: a missing site is not an error."""
+    storage.delete_prefix(f"sites/{domain}/")
+
+
 def rollback(storage, domain: str, release_id: str | None = None) -> dict:
     """Moves the pointer to a previous release (the one before the active one by default)."""
     releases = list_releases(storage, domain)
@@ -403,12 +408,73 @@ def sync_domain(storage, output_root: str, domain: str) -> str:
     return "synced"
 
 
+def local_sites(output_root: str) -> list[str]:
+    """Names of the site directories this node currently serves (dot directories are bookkeeping)."""
+    try:
+        names = os.listdir(output_root)
+    except FileNotFoundError:
+        return []
+    return sorted(name for name in names
+                  if not name.startswith(".") and os.path.isfile(os.path.join(output_root, name, "index.html")))
+
+
 def sync_all(storage, output_root: str) -> dict:
     result = {}
-    for domain in domains_in(storage):
+    known = domains_in(storage)
+    for domain in known:
         try:
             result[domain] = sync_domain(storage, output_root, domain)
         except Exception as exc:  # one site must not stop the others
+            result[domain] = f"error: {exc}"
+    # A site whose pointer was removed (deleted by its owner) must not keep being served from this
+    # node's cache. Only directories without any pointer in storage are removed; anything that could
+    # not be read from storage leaves the cache alone.
+    for domain in local_sites(output_root):
+        if domain in known:
+            continue
+        try:
+            if read_pointer(storage, domain):
+                continue
+        except Exception as exc:
+            result[domain] = f"error: {exc}"
+            continue
+        shutil.rmtree(os.path.join(output_root, domain), ignore_errors=True)
+        try:
+            os.remove(local_marker(output_root, domain))
+        except FileNotFoundError:
+            pass
+        result[domain] = "removed"
+    return result
+
+
+def _is_uploaded_site(site_dir: str) -> bool:
+    """An uploaded site has no template metadata in its index page (template sites do)."""
+    import re
+    try:
+        with open(os.path.join(site_dir, "index.html"), encoding="utf-8", errors="replace") as fh:
+            html = fh.read()
+    except OSError:
+        return False
+    return re.search(r'<meta\s+name=["\']x-site-template["\']', html, re.IGNORECASE) is None
+
+
+def backfill(storage, output_root: str) -> dict:
+    """Publishes the current files of every uploaded site that has no pointer yet.
+
+    Repeatable: a site that already has a pointer is left alone, and the files are never changed.
+    Template sites and dot directories are skipped.
+    """
+    result = {}
+    for domain in local_sites(output_root):
+        site_dir = os.path.join(output_root, domain)
+        if not _is_uploaded_site(site_dir):
+            continue
+        try:
+            if read_pointer(storage, domain):
+                result[domain] = "unchanged"
+                continue
+            result[domain] = publish_release(storage, domain, site_dir)
+        except Exception as exc:  # one broken site must not stop the rest
             result[domain] = f"error: {exc}"
     return result
 
@@ -423,7 +489,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--output", default=os.path.join(here, "output"))
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("sync", help="serve the active release of every site from this node")
-    for name in ("list", "rollback", "publish"):
+    sub.add_parser("backfill", help="publish each uploaded site without a pointer as its first release")
+    for name in ("list", "rollback", "publish", "remove"):
         p = sub.add_parser(name)
         p.add_argument("--site", required=True)
         if name == "rollback":
@@ -432,12 +499,17 @@ def main(argv: list[str]) -> int:
     storage = storage_from_env(args.output)
     if args.cmd == "sync":
         print(json.dumps(sync_all(storage, args.output)))
+    elif args.cmd == "backfill":
+        print(json.dumps(backfill(storage, args.output)))
     elif args.cmd == "list":
         print(json.dumps({"releases": list_releases(storage, args.site), "active": read_pointer(storage, args.site)}))
     elif args.cmd == "rollback":
         print(json.dumps(rollback(storage, args.site, args.release)))
     elif args.cmd == "publish":
         print(json.dumps({"release": publish_release(storage, args.site, os.path.join(args.output, args.site), fence_from_env())}))
+    elif args.cmd == "remove":
+        remove_site(storage, args.site)
+        print(json.dumps({"removed": args.site}))
     return 0
 
 

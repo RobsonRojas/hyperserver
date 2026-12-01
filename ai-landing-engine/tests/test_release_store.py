@@ -159,6 +159,53 @@ class ReleaseTests(Temp):
         self.assertEqual(rs.sync_all(store, node), {"a.example": "synced", "b.example": "synced"})
 
 
+class RemovalAndBackfillTests(Temp):
+    def storage(self):
+        return rs.LocalStorage(os.path.join(self.tmp, "store"))
+
+    def test_removing_a_site_deletes_its_pointer_and_releases(self):
+        store = self.storage()
+        rs.publish_release(store, "a.example", self.site())
+        rs.publish_release(store, "b.example", self.site("b.example"))
+        rs.remove_site(store, "a.example")
+        self.assertIsNone(rs.read_pointer(store, "a.example"))
+        self.assertEqual(rs.list_releases(store, "a.example"), [])
+        self.assertIsNotNone(rs.read_pointer(store, "b.example"))  # other sites are untouched
+        rs.remove_site(store, "a.example")  # idempotent
+
+    def test_sync_removes_a_local_site_whose_pointer_is_gone(self):
+        store = self.storage()
+        rs.publish_release(store, "a.example", self.site())
+        node_b = os.path.join(self.tmp, "node-b")
+        os.makedirs(node_b)
+        self.assertEqual(rs.sync_domain(store, node_b, "a.example"), "synced")
+        rs.remove_site(store, "a.example")
+        self.assertEqual(rs.sync_all(store, node_b), {"a.example": "removed"})
+        self.assertFalse(os.path.isdir(os.path.join(node_b, "a.example")))
+        self.assertIsNone(rs.served_release(node_b, "a.example"))
+
+    def test_backfill_publishes_each_uploaded_site_once_without_touching_files(self):
+        out = os.path.join(self.tmp, "output")
+        uploaded = os.path.join(out, "uploaded.example")
+        write_tree(uploaded, {"index.html": "<h1>uploaded</h1>", "style.css": "body{}"})
+        write_tree(os.path.join(out, "template.example"),
+                   {"index.html": '<meta name="x-site-template" content="salon"><h1>template</h1>'})
+        before = {name: rs.sha256_file(os.path.join(uploaded, name)) for name in os.listdir(uploaded)}
+        store = self.storage()
+
+        first = rs.backfill(store, out)
+        self.assertIn("uploaded.example", first)
+        self.assertNotIn("template.example", first)
+        release = rs.read_pointer(store, "uploaded.example")["release"]
+        self.assertEqual(first["uploaded.example"], release)
+
+        second = rs.backfill(store, out)
+        self.assertEqual(second.get("uploaded.example"), "unchanged")
+        self.assertEqual(rs.read_pointer(store, "uploaded.example")["release"], release)
+        after = {name: rs.sha256_file(os.path.join(uploaded, name)) for name in os.listdir(uploaded)}
+        self.assertEqual(before, after)
+
+
 class FencingTests(Temp):
     def lock_db(self, owner, token, expires_in=60):
         path = os.path.join(self.tmp, "locks.sqlite")

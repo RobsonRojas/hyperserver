@@ -36,6 +36,32 @@ inline long lease_seconds() { return env_long("JOB_LEASE_SECONDS", 300); }
 inline long max_attempts() { return env_long("JOB_MAX_ATTEMPTS", 3); }
 inline long runner_count() { return env_long("ASYNC_GENERATION_CONCURRENCY", 2); }
 
+// Gives the engine child the lease it publishes under (SS_FENCE_*). The engine checks it right
+// before swapping or moving the release pointer, so a holder that stalled writes nothing.
+inline void export_fence(const locks::Lease& lease) {
+    if (!lease.held) return;
+    std::error_code ec;
+    if (store::configured_backend() == store::Backend::Postgres) {
+        // The engine asks this binary, which already reaches the database through its environment.
+        char exe[4096] = {0};
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        setenv("SS_FENCE_EDGE", n > 0 ? exe : "", 1);
+    } else {
+        setenv("SS_FENCE_DB", std::filesystem::absolute("hosting_admin.sqlite", ec).string().c_str(), 1);
+    }
+    setenv("SS_FENCE_RESOURCE", lease.resource.c_str(), 1);
+    setenv("SS_FENCE_OWNER", lease.owner.c_str(), 1);
+    setenv("SS_FENCE_TOKEN", std::to_string(lease.token).c_str(), 1);
+}
+
+inline void clear_fence() {
+    unsetenv("SS_FENCE_DB");
+    unsetenv("SS_FENCE_EDGE");
+    unsetenv("SS_FENCE_RESOURCE");
+    unsetenv("SS_FENCE_OWNER");
+    unsetenv("SS_FENCE_TOKEN");
+}
+
 // Backoff before a retry: 2, 4, 8 ... seconds, capped at 5 minutes.
 inline long backoff_seconds(long attempts) {
     long delay = 2;
@@ -220,28 +246,11 @@ inline void run_one(store::Handle db, const Claimed& job, const std::string& eng
         finish(db, job, false, "site is being published by another node", "");
         return;
     }
-    if (lease.held) {
-        std::error_code ec;
-        if (store::configured_backend() == store::Backend::Postgres) {
-            // The engine asks this binary (which reaches the database through the environment it inherits).
-            char exe[4096] = {0};
-            ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-            setenv("SS_FENCE_EDGE", n > 0 ? exe : "", 1);
-        } else {
-            setenv("SS_FENCE_DB", std::filesystem::absolute("hosting_admin.sqlite", ec).string().c_str(), 1);
-        }
-        setenv("SS_FENCE_RESOURCE", lease.resource.c_str(), 1);
-        setenv("SS_FENCE_OWNER", lease.owner.c_str(), 1);
-        setenv("SS_FENCE_TOKEN", std::to_string(lease.token).c_str(), 1);
-    }
+    export_fence(lease);
     int rc = -1;
     std::string out = api::run_process({"python3", engine_dir + "/site_render.py", "rerender", "--site-dir",
                                         engine_dir + "/output/" + domain}, 120, rc);
-    unsetenv("SS_FENCE_DB");
-    unsetenv("SS_FENCE_EDGE");
-    unsetenv("SS_FENCE_RESOURCE");
-    unsetenv("SS_FENCE_OWNER");
-    unsetenv("SS_FENCE_TOKEN");
+    clear_fence();
     if (lease.held) locks::release(db, lease);
     if (rc == 0) {
         finish(db, job, true, "", "rel-" + std::to_string(job.id));

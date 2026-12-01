@@ -326,6 +326,66 @@ def rerender(
 # --------------------------------------------------------------------------- #
 # Minimal CLI
 # --------------------------------------------------------------------------- #
+def publish_static_dir(site_dir: str, staging: str, fence, quiet: bool = False) -> dict:
+    """Atomically swap *staging* into *site_dir* and publish a release when releases are enabled.
+
+    ``staging`` must already contain the complete, validated site files; this function only does the
+    swap and the optional release upload.  It is the shared primitive used by both
+    ``publish_rerender`` (for template sites) and the ``publish-static`` CLI command (for uploaded
+    sites that have no template metadata).
+
+    Returns a dict with at least ``{"release": <staging basename>}``.
+    If releases are enabled and the publish succeeds, ``release_id`` is added.
+    If releases are enabled but the upload fails, ``release_error`` is added instead.
+    A ``StaleLease`` raised by the fence check propagates immediately (staging is removed first).
+
+    ``quiet`` suppresses the stderr line on a release failure.  Callers whose stdout is parsed as
+    JSON (the edge runs Python with stdout and stderr combined) pass ``quiet=True``; the failure is
+    still reported in the returned ``release_error``.
+    """
+    import shutil
+    import uuid
+
+    output_root = os.path.dirname(os.path.abspath(site_dir))
+    name = os.path.basename(os.path.abspath(site_dir))
+    scratch = os.path.join(output_root, ".staging")
+
+    # Fencing (plan-scale-out, 4.2): when the edge took a lease for this publish, it must still be
+    # current right before the directory swap.  A holder that stalled past its lease writes nothing.
+    try:
+        if fence:
+            fence.check()
+    except release_store.StaleLease:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    retired = os.path.join(scratch, f"{name}-retired-{uuid.uuid4().hex}")
+    if os.path.isdir(site_dir):
+        os.rename(site_dir, retired)
+    try:
+        os.rename(staging, site_dir)
+    except OSError:
+        if os.path.isdir(retired):
+            os.rename(retired, site_dir)  # put the previous release back
+        raise
+    if os.path.isdir(retired):
+        shutil.rmtree(retired, ignore_errors=True)
+
+    result: dict = {"release": os.path.basename(staging)}
+    if release_store.enabled():
+        # The local site is already live.  A storage failure keeps the old active pointer and is
+        # reported, not hidden (design D4).
+        try:
+            result["release_id"] = release_store.publish_release(
+                release_store.storage_from_env(output_root), name, site_dir, fence
+            )
+        except Exception as exc:
+            if not quiet:
+                print(f"release not published for {name}: {exc}", file=sys.stderr)
+            result["release_error"] = str(exc)
+    return result
+
+
 def publish_rerender(site_dir: str, data: dict | None = None) -> dict:
     """Regenerates a site from its stored data and publishes it atomically.
 
@@ -333,7 +393,6 @@ def publish_rerender(site_dir: str, data: dict | None = None) -> dict:
     replaced only when the whole render succeeded, so a failure leaves the previous release
     in place. Staging lives under <output>/.staging, which is not a site.
     """
-    import shutil
     import uuid
 
     meta = read_site_meta(site_dir)
@@ -350,31 +409,9 @@ def publish_rerender(site_dir: str, data: dict | None = None) -> dict:
     staging = os.path.join(scratch, f"{name}-{uuid.uuid4().hex}")
     write_site(staging, pages, only_changed=False)
 
-    # Fencing (plan-scale-out, 4.2): when the edge took a lease for this render, it must still be the current one right
-    # before the swap. A holder that stalled past its lease writes nothing.
     fence = release_store.fence_from_env()
-    try:
-        if fence:
-            fence.check()
-    except release_store.StaleLease:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    retired = os.path.join(scratch, f"{name}-retired-{uuid.uuid4().hex}")
-    os.rename(site_dir, retired)
-    try:
-        os.rename(staging, site_dir)
-    except OSError:
-        os.rename(retired, site_dir)  # put the previous release back
-        raise
-    shutil.rmtree(retired, ignore_errors=True)
-    result = {"pages": sorted(pages), "release": os.path.basename(staging)}
-    if release_store.enabled():
-        # The local site is already live. A storage failure keeps the old active pointer and is reported, not hidden.
-        try:
-            result["release_id"] = release_store.publish_release(release_store.storage_from_env(output_root), name, site_dir, fence)
-        except Exception as exc:
-            print(f"release not published for {name}: {exc}", file=sys.stderr)
-            result["release_error"] = str(exc)
+    result = publish_static_dir(site_dir, staging, fence)
+    result["pages"] = sorted(pages)
     return result
 
 

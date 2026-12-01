@@ -485,3 +485,34 @@ Veja `docs/cluster.md` (o que existe, o que não existe, operação e reversão)
 Alertas de capacidade: `ops/alerts/capacity.rules.yml`. Na parada do serviço, `SIGTERM` esvazia o nó: `/healthz` passa a
 responder 503, o pedido em curso termina e o processo sai; ajuste `DRAIN_GRACE_SECONDS` ao intervalo de verificação do
 balanceador.
+
+### Sites enviados como releases (change publish-uploaded-sites-as-releases)
+
+Com `RELEASES_ENABLED=true`, upload e edições do agente deixam de gravar só no disco do nó que atendeu o pedido: cada
+publicação grava um release imutável no storage e move o ponteiro `ACTIVE.json`. Assim o site aparece nos outros nós
+depois do `sync` e pode ser servido por qualquer um deles.
+
+1. **Escolha o storage.** `STORAGE_BACKEND=local` usa `RELEASES_DIR` (padrão `<output>/.releases`) e só replica entre nós
+   se esse diretório estiver num volume compartilhado. Para nós com discos próprios, use `STORAGE_BACKEND=s3` com
+   `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` e, se precisar, `S3_REGION`. O mesmo storage precisa estar
+   configurado no edge e no comando de migração abaixo.
+2. **Migre os sites antigos uma vez.** Antes de ligar a flag, no nó que tem os diretórios atuais:
+   `python3 ai-landing-engine/release_store.py --output ai-landing-engine/output backfill`
+   Ele publica como primeiro release cada site **enviado** que ainda não tem ponteiro. Sites de template já têm release e
+   são ignorados; repetir o comando não altera nada (sites com ponteiro ficam `unchanged`). O JSON mostra `publish`,
+   `unchanged` ou `error` por domínio.
+3. **Ligue e reinicie.** Ponha `RELEASES_ENABLED=true` no `/etc/superserver/edge.env` (mantenha `RELEASES_KEEP`, padrão 5)
+   e reinicie o serviço. Confira uma publicação pelo painel: a resposta traz `release_id` e
+   `release_store.py list --site <domínio>` mostra o release ativo.
+4. **Sincronize os outros nós.** Cada nó precisa rodar `release_store.py --output <seu output> sync` (cron ou serviço,
+   no mesmo intervalo que já usar para os sites de template). O `sync` baixa o release ativo, confere os hashes e troca o
+   diretório de uma vez; se um site foi apagado, o diretório local órfão é removido.
+5. **Exclusão.** Apagar um site com releases ligados remove primeiro o ponteiro e os releases e só então os arquivos
+   locais e o registro. Se o storage falhar, a exclusão é abortada: o site continua no ar em vez de ressuscitar no próximo
+   `sync` de outro nó.
+6. **`release_error`.** Quando o upload ou a edição grava os arquivos locais mas não consegue publicar o release, a
+   resposta HTTP e o painel mostram `release_error`. O site **continua sendo servido pelo nó local** com a versão nova; o
+   ponteiro não andou e os outros nós seguem na versão anterior. Verifique o storage (permissão, bucket, `RELEASES_DIR`,
+   disco) e repita a publicação; a próxima que der certo converge o ponteiro.
+7. **Reversão.** `RELEASES_ENABLED=false` e reinício: upload e edição voltam a gravar só no disco local. Os releases e
+   ponteiros existentes ficam no storage e podem ser reativados depois; nada é apagado.

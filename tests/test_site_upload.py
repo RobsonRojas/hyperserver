@@ -8,6 +8,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -16,6 +17,8 @@ import uuid
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BINARY = os.environ.get("EDGE_BINARY") or os.path.join(REPO, "edge-host", "edge_host")
 OUTPUT = os.path.join(REPO, "ai-landing-engine", "output")
+sys.path.insert(0, os.path.join(REPO, "ai-landing-engine"))
+import release_store  # noqa: E402
 
 
 def _free_port():
@@ -29,6 +32,10 @@ def _free_port():
 class TestCustomHtmlSiteUpload(unittest.TestCase):
 
     @classmethod
+    def extra_env(cls):
+        return {}
+
+    @classmethod
     def setUpClass(cls):
         cls.port = _free_port()
         cls.tmp = tempfile.mkdtemp(prefix="test_upload_")
@@ -38,6 +45,7 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
         cls.env["DB_PATH"] = cls.db_path
         cls.env["EDGE_PORT"] = str(cls.port)
         cls.env["EDGE_BIND"] = "127.0.0.1"
+        cls.env.update(cls.extra_env())
 
         cls.proc = subprocess.Popen([BINARY], env=cls.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1.0)
@@ -49,8 +57,8 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
             cls.proc.wait(timeout=5)
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def _request(self, method, path, body=None, token=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+    def _request(self, method, path, body=None, token=None, port=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port or self.port, timeout=5)
         h = {"Content-Type": "application/json"}
         if token:
             h["Authorization"] = f"Bearer {token}"
@@ -65,7 +73,7 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
         except Exception:
             return res.status, raw
 
-    def _login(self):
+    def _login(self, port=None):
         name = "up" + uuid.uuid4().hex[:10]
         st, _ = self._request("POST", "/api/register", {
             "username": name,
@@ -73,9 +81,9 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
             "email": name + "@example.test",
             "consent": True,
             "privacy_accepted": True
-        })
+        }, port=port)
         self.assertEqual(st, 201)
-        st, data = self._request("POST", "/api/login", {"username": name, "password": "senha12345"})
+        st, data = self._request("POST", "/api/login", {"username": name, "password": "senha12345"}, port=port)
         self.assertEqual(st, 200)
         return data["token"]
 
@@ -102,6 +110,13 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
         self.assertEqual(body["domain"]["domain"], custom_dom)
         self.assertEqual(body["domain"]["verification"]["status"], "pending")
         self.assertTrue(len(body["domain"]["verification"]["record"]["value"]) > 10)
+        if self.env.get("RELEASES_ENABLED"):
+            self.assertIn("release_id", body)
+            self.assertNotIn("release_error", body)
+        else:
+            # Releases are off by default: the upload behaves exactly as before.
+            self.assertNotIn("release_id", body)
+            self.assertNotIn("release_error", body)
 
         # Verify files were placed in output directory
         target_dir = os.path.join(OUTPUT, site_domain)
@@ -196,6 +211,76 @@ class TestCustomHtmlSiteUpload(unittest.TestCase):
 
         site_domain = first[1]["site"]["domain"]
         shutil.rmtree(os.path.join(OUTPUT, site_domain), ignore_errors=True)
+
+
+class TestUploadedSiteReleases(TestCustomHtmlSiteUpload):
+    """Uploaded sites replicate between nodes when releases are enabled."""
+
+    @classmethod
+    def extra_env(cls):
+        return {
+            "RELEASES_ENABLED": "1",
+            "STORAGE_BACKEND": "local",
+            "RELEASES_DIR": os.path.join(cls.tmp, "releases"),
+        }
+
+    def test_upload_publishes_a_release_that_another_node_syncs(self):
+        token = self._login()
+        files = [
+            {"path": "index.html", "content": "<html><body><h1>Release title</h1></body></html>"},
+            {"path": "style.css", "content": "h1 { color: red; }"},
+        ]
+        st, body = self._request("POST", "/api/sites/upload", {
+            "name": "Release Site",
+            "files": files,
+        }, token=token)
+        self.assertEqual(st, 201, body)
+        self.assertIn("release_id", body)
+        self.assertNotIn("release_error", body)
+        domain = body["site"]["domain"]
+        try:
+            node_b = os.path.join(self.tmp, "node-b")
+            store = release_store.LocalStorage(self.env["RELEASES_DIR"])
+            self.assertEqual(release_store.sync_domain(store, node_b, domain), "synced")
+            with open(os.path.join(node_b, domain, "index.html"), encoding="utf-8") as fh:
+                self.assertIn("Release title", fh.read())
+            self.assertEqual(release_store.served_release(node_b, domain), body["release_id"])
+        finally:
+            shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
+
+    def test_storage_failure_keeps_the_upload_and_reports_the_error(self):
+        port = _free_port()
+        workdir = tempfile.mkdtemp(prefix="test_upload_fail_")
+        env = dict(os.environ, EDGE_DEV_MODE="1", DB_PATH=os.path.join(workdir, "hosting.db"),
+                   EDGE_PORT=str(port), EDGE_BIND="127.0.0.1", RELEASES_ENABLED="1", STORAGE_BACKEND="ftp")
+        proc = subprocess.Popen([BINARY], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        domain = None
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    if self._request("GET", "/healthz", port=port)[0] == 200:
+                        break
+                except OSError:
+                    time.sleep(0.2)
+            token = self._login(port=port)
+            st, body = self._request("POST", "/api/sites/upload", {
+                "name": "Storage Failure Site",
+                "files": [{"path": "index.html", "content": "<html><body>still here</body></html>"}],
+            }, token=token, port=port)
+            self.assertEqual(st, 201, body)
+            self.assertIn("release_error", body)
+            self.assertNotIn("release_id", body)
+            domain = body["site"]["domain"]
+            with open(os.path.join(OUTPUT, domain, "index.html"), encoding="utf-8") as fh:
+                self.assertIn("still here", fh.read())
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            if domain:
+                shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

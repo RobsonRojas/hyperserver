@@ -30,7 +30,7 @@ Medido em `edge-host/` (13 806 linhas de C++ em `src/`):
 
 A conclusão importante: **a troca não é uma interface em cima do sqlite_orm**, como o design D1 supunha. O ORM é a menor parte. O grosso é SQL cru espalhado em todos os módulos.
 
-Também há dados que **não entram** nesta migração e continuam em arquivos locais: o SQLite por site do CRM (`crm_data/`) e o armazenamento dos sites (`output/`, que já tem a trilha de releases e S3).
+Também há dados que **não entram** nesta migração e continuam em arquivos locais: o SQLite por site do CRM (`crm_data/`) e o armazenamento dos sites (`output/`, que já tem a trilha de releases e S3). Com `RELEASES_ENABLED`, até os sites enviados por upload e as edições do agente publicam release, então o `output/` de cada nó é só um cache do ponteiro `ACTIVE.json` no armazenamento compartilhado; o `sync` reconstrói esse cache (e remove o que foi apagado) sem passar pelo Postgres.
 
 Já existe no servidor de build o cabeçalho do `libpq` (`/usr/include/postgresql`), então a biblioteca cliente é viável sem dependência nova de terceiros além da `libpq-dev`.
 

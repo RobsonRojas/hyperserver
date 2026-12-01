@@ -755,36 +755,40 @@ void handle_upload_site(Storage& db, int sock, const User& user, const json& pay
     }
     const std::string domain = site.domain;
 
-    // Create target directory in output
-    std::string target_dir = engine + "/output/" + domain;
-    std::error_code ec;
-    std::filesystem::create_directories(target_dir, ec);
-    if (ec) {
-        db.template remove<UserSite>(site.id);
-        api::error(sock, 500, "failed to create site directory");
-        return;
-    }
-
-    // Write sanitized files
-    bool write_ok = true;
-    for (const auto& f : val_result["sanitized_files"]) {
-        std::string rel_path = f.value("path", "");
-        std::string content = f.value("content", "");
-        std::filesystem::path full_file = std::filesystem::path(target_dir) / rel_path;
-        std::filesystem::create_directories(full_file.parent_path(), ec);
-        std::ofstream out(full_file, std::ios::binary);
-        if (!out) {
-            write_ok = false;
-            break;
+    // One publisher per site across processes and nodes (openspec: publish-uploaded-sites-as-releases, D3).
+    jobs::Db lock_conn;
+    locks::Lease lease;
+    if (lock_conn) {
+        lease = locks::acquire(lock_conn.db, "site:" + domain, locks::owner_id(), jobs::lease_seconds());
+        if (!lease.held && !lease.error) {
+            db.template remove<UserSite>(site.id);  // release the reserved domain
+            api::error(sock, 409, "site is being published by another node");
+            return;
         }
-        out.write(content.data(), content.size());
-        out.close();
     }
+    jobs::export_fence(lease);
 
-    if (!write_ok || !std::filesystem::exists(target_dir + "/index.html")) {
+    // The engine writes the sanitized files to staging, swaps them in atomically and, when releases
+    // are enabled, publishes them as a release so every node serves the same site.
+    int write_rc = -1;
+    std::string target_dir = engine + "/output/" + domain;
+    json write_in = json{{"output_root", engine + "/output"}, {"domain", domain},
+                         {"files", val_result["sanitized_files"]}};
+    std::string write_out = api::run_process({"python3", engine + "/site_agent.py", "publish-static"},
+                                             120, write_rc, 512 * 1024, write_in.dump());
+    jobs::clear_fence();
+    if (lease.held) locks::release(lock_conn.db, lease);
+
+    json write_result = json::object();
+    try { write_result = json::parse(write_out); } catch (...) {}
+    bool write_ok = write_rc == 0 && write_result.value("ok", false) &&
+                    std::filesystem::exists(target_dir + "/index.html");
+    if (!write_ok) {
+        std::error_code ec;
         std::filesystem::remove_all(target_dir, ec);
         db.template remove<UserSite>(site.id);
-        api::error(sock, 500, "failed to write site files");
+        std::string err = write_result.value("error", write_out.empty() ? "failed to write site files" : write_out);
+        api::error(sock, 500, err);
         return;
     }
 
@@ -810,6 +814,8 @@ void handle_upload_site(Storage& db, int sock, const User& user, const json& pay
     { jobs::Db badge_db; if (badge_db) growth::queue_badge_refresh(badge_db.db, user.id); }
 
     json res = json{{"site", site_json(site)}};
+    if (write_result.contains("release_id")) res["release_id"] = write_result["release_id"];
+    if (write_result.contains("release_error")) res["release_error"] = write_result["release_error"];
     if (domain_resp != nullptr) {
         res["domain"] = domain_resp;
     }
@@ -828,6 +834,17 @@ void handle_delete_site(Storage& db, int sock, const User& user, const std::stri
         return;
     }
     std::string engine = api::engine_dir();
+    // With releases enabled, remove the pointer and releases first: otherwise a node that syncs
+    // afterwards would materialize the deleted site again (openspec: publish-uploaded-sites-as-releases, D5).
+    if (!engine.empty() && api::valid_domain(site.domain) && api::env_flag("RELEASES_ENABLED", false)) {
+        int rc = -1;
+        std::string out = api::run_process({"python3", engine + "/release_store.py", "--output", engine + "/output",
+                                            "remove", "--site", site.domain}, 60, rc, 256 * 1024);
+        if (rc != 0) {
+            api::error(sock, 500, "could not remove the site releases: " + out);
+            return;
+        }
+    }
     if (!engine.empty() && api::valid_domain(site.domain)) {
         std::error_code ec;
         std::filesystem::remove_all(engine + "/output/" + site.domain, ec);
@@ -2173,11 +2190,25 @@ bool handle_agent(Storage& db, int sock, const User& user, const json& payload) 
         return false;
     }
     std::string site_dir = engine + "/output/" + site.domain;
+    // A concurrent upload, edit or render must not publish this site at the same time; the engine
+    // checks the lease again right before the swap and before moving the release pointer.
+    jobs::Db lock_conn;
+    locks::Lease lease;
+    if (lock_conn) {
+        lease = locks::acquire(lock_conn.db, "site:" + site.domain, locks::owner_id(), jobs::lease_seconds());
+        if (!lease.held && !lease.error) {
+            api::error(sock, 409, "site is being published by another node");
+            return false;
+        }
+    }
+    jobs::export_fence(lease);
     int rc = -1;
     std::string out = api::run_process({"python3", engine + "/site_agent.py", "apply",
                                         "--site-dir", site_dir, "--instruction", instruction,
                                         "--customization-mode", customization_mode(site)},
                                        60, rc);
+    jobs::clear_fence();
+    if (lease.held) locks::release(lock_conn.db, lease);
     if (out.empty()) {
         api::error(sock, 500, "agent produced no output");
         return false;

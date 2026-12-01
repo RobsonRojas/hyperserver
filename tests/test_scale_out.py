@@ -19,10 +19,14 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 
 sys.path.insert(0, os.path.dirname(__file__))
 from test_generation_jobs import Edge, OUTPUT, wait_for_status  # noqa: E402
 from test_plans import BINARY, call, start_edge, stop_edge  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ai-landing-engine"))
+import release_store  # noqa: E402
 
 PORT = int(os.environ.get("TEST_SCALE_PORT", "18530"))
 
@@ -239,6 +243,63 @@ class DegradationTests(Base):
             edge.stop()
             for d in domains:
                 shutil.rmtree(os.path.join(OUTPUT, d), ignore_errors=True)
+
+
+class UploadedSiteReplicationTests(Base):
+    def test_upload_edit_and_delete_reach_a_second_node(self):
+        store_dir = tempfile.mkdtemp(prefix="scale-releases-")
+        node_b = tempfile.mkdtemp(prefix="scale-node-b-")
+        edge = Edge(PORT + 8, {"RELEASES_ENABLED": "1", "STORAGE_BACKEND": "local",
+                               "RELEASES_DIR": store_dir, "LLM_ENABLED": "false"})
+        domain = None
+        try:
+            username = "sc" + uuid.uuid4().hex[:10]
+            edge.call("POST", "/api/register", {"username": username, "password": "senha12345",
+                                                 "email": username + "@example.test", "consent": True,
+                                                 "privacy_accepted": True})
+            status, login, _ = edge.call("POST", "/api/login", {"username": username, "password": "senha12345"})
+            self.assertEqual(status, 200, login)
+            token = login["token"]
+
+            status, uploaded, _ = edge.call("POST", "/api/sites/upload", {
+                "name": "Replicated upload",
+                "files": [{"path": "index.html", "content": "<html><body><h1>Before edit</h1></body></html>"}],
+            }, token)
+            self.assertEqual(status, 201, uploaded)
+            self.assertIn("release_id", uploaded)
+            domain = uploaded["site"]["domain"]
+            store = release_store.LocalStorage(store_dir)
+            self.assertEqual(release_store.sync_domain(store, node_b, domain), "synced")
+            self.assertIn("Before edit", self._read(node_b, domain))
+
+            # An agent edit publishes a new release, and the second node follows on its next sync.
+            status, edited, _ = edge.call("POST", "/api/agent", {
+                "domain": domain,
+                "instruction": 'substitua "Before edit" por "After edit"',
+            }, token)
+            self.assertEqual(status, 200, edited)
+            self.assertIn("release_id", edited["result"])
+            self.assertEqual(release_store.sync_domain(store, node_b, domain), "synced")
+            self.assertIn("After edit", self._read(node_b, domain))
+
+            # Deleting the site removes its releases, and the next sync drops the stale local copy.
+            status, _, _ = edge.call("DELETE", f"/api/sites/{domain}", token=token)
+            self.assertEqual(status, 200)
+            self.assertIsNone(release_store.read_pointer(store, domain))
+            self.assertEqual(release_store.list_releases(store, domain), [])
+            self.assertEqual(release_store.sync_all(store, node_b).get(domain), "removed")
+            self.assertFalse(os.path.isdir(os.path.join(node_b, domain)))
+        finally:
+            edge.stop()
+            if domain:
+                shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
+            shutil.rmtree(store_dir, ignore_errors=True)
+            shutil.rmtree(node_b, ignore_errors=True)
+
+    @staticmethod
+    def _read(node, domain):
+        with open(os.path.join(node, domain, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
 
 
 if __name__ == "__main__":

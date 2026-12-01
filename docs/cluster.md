@@ -12,6 +12,8 @@ variáveis abaixo.
 | Lock por site com lease e fencing token (render e geração) | sempre (tabela `locks`, migração 032) | `edge-host/tests/test_locks.cpp`, `SiteLockTests` |
 | O motor recusa a troca do release se o lease não for mais o vigente | automático (variáveis `SS_FENCE_*` que o edge define) | `ai-landing-engine/tests/test_release_store.py::FencingTests` |
 | Releases imutáveis com manifesto de hashes, ponteiro `ACTIVE.json` atômico, rollback, poda | `RELEASES_ENABLED=true`, `STORAGE_BACKEND=local\|s3` | `test_release_store.py` |
+| Sites **enviados** (upload e edições do agente) também viram release e replicam | `RELEASES_ENABLED=true`; `publish-static` do motor | `tests/test_site_upload.py::TestUploadedSiteReleases`, `ai-landing-engine/tests/test_uploaded_static_agent.py` |
+| Excluir um site apaga ponteiro e releases; o `sync` remove o diretório local órfão | `RELEASES_ENABLED=true` no edge | `RemovalAndBackfillTests`, `UploadedSiteReplicationTests` |
 | Outro nó serve o release sem o disco do publicador (`release_store.py sync`) | rodar o `sync` em cada nó (cron ou serviço) | `ReleaseTests` |
 | Cliente S3 (MinIO, S3, R2) com SigV4, sem dependência | `STORAGE_BACKEND=s3` + `S3_*` | `S3Tests` (inclui o vetor oficial da AWS) |
 | Alertas de capacidade e métricas de saturação | `ops/alerts/capacity.rules.yml` | `SaturationMetricsTests` |
@@ -26,10 +28,17 @@ incompleto e deixa o ponteiro onde estava. O ponteiro nunca anda para um token m
 python3 ai-landing-engine/release_store.py --output ai-landing-engine/output list --site meu.exemplo
 python3 ai-landing-engine/release_store.py --output ai-landing-engine/output rollback --site meu.exemplo [--release ID]
 python3 ai-landing-engine/release_store.py --output ai-landing-engine/output sync          # em cada nó
+python3 ai-landing-engine/release_store.py --output ai-landing-engine/output backfill      # uma vez, na ativação
+python3 ai-landing-engine/release_store.py --output ai-landing-engine/output remove --site meu.exemplo
 ```
 
+Sites de template e sites **enviados** usam o mesmo caminho: o upload grava os arquivos validados num diretório de
+preparo, troca o diretório atual de uma vez e publica o release; cada edição do agente faz o mesmo. Excluir um site
+remove o ponteiro e os releases, para que ele não reapareça em outro nó.
+
 Cada nó mantém o **seu** diretório de saída como cache: `sync` baixa o release ativo para uma área de preparo, confere
-todos os hashes e troca o diretório de uma vez; se algo não confere, o nó continua servindo o release anterior.
+todos os hashes e troca o diretório de uma vez; se algo não confere, o nó continua servindo o release anterior. Se o
+ponteiro de um site local sumiu (site apagado), o `sync` apaga o diretório local desse site.
 
 ## Postgres (change `migrate-sqlite-to-postgres`)
 

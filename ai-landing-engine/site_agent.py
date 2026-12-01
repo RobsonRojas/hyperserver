@@ -24,7 +24,9 @@ from __future__ import annotations
 import copy
 import os
 import re
+import shutil
 import sys
+import uuid
 from pathlib import Path
 
 import jsonschema
@@ -33,6 +35,7 @@ ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 if ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 
+import release_store  # noqa: E402
 import site_render  # noqa: E402
 import llm_adapter  # noqa: E402
 import site_upload_validator  # noqa: E402
@@ -347,6 +350,13 @@ def _static_allowed_files(site_dir: str) -> dict[str, str]:
 
 
 def _publish_static_files(site_dir: str, files: dict[str, str]) -> dict:
+    """Validate the full static file set, stage it, swap it in and publish a release.
+
+    The live directory is never edited in place: every file (including files the agent does not
+    manage, such as images) is copied to staging, only the changed pages are rewritten there, and
+    the whole directory is swapped in one rename. A validation or write failure leaves the previous
+    files live. When releases are enabled the same staged directory becomes the new release.
+    """
     snapshot = _static_allowed_files(site_dir)
     candidate_paths = {rel: content for rel, content in files.items()}
 
@@ -358,33 +368,42 @@ def _publish_static_files(site_dir: str, files: dict[str, str]) -> dict:
 
     root = os.path.realpath(site_dir)
     changed: list[str] = []
+    for rel, content in candidate_paths.items():
+        if snapshot.get(rel) == content:
+            continue
+        ext = os.path.splitext(rel)[1].lower()
+        if ext not in ALLOWED_STATIC_EXTENSIONS:
+            raise CustomizationError(f"unsupported static file: {rel!r}")
+        _safe_path(root, rel)  # reject traversal before creating any staging directory
+        changed.append(rel)
+    changed.sort()
+
+    if not changed:
+        return {"files": [], "summary": "nenhum conteúdo alterado"}
+
+    output_root = os.path.dirname(os.path.abspath(site_dir))
+    scratch = os.path.join(output_root, ".staging")
+    os.makedirs(scratch, exist_ok=True)
+    staging = os.path.join(scratch, f"{os.path.basename(root)}-agent-{uuid.uuid4().hex}")
     try:
-        for rel, content in candidate_paths.items():
-            if snapshot.get(rel) == content:
-                continue
-            path = _safe_path(root, rel)
-            ext = os.path.splitext(rel)[1].lower()
-            if ext not in ALLOWED_STATIC_EXTENSIONS:
-                raise CustomizationError(f"unsupported static file: {rel!r}")
+        shutil.copytree(root, staging)  # preserves files the agent does not manage
+        for rel in changed:
+            path = _safe_path(staging, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp_path = path + ".agent-tmp"
             with open(tmp_path, "w", encoding="utf-8", newline="") as fh:
-                fh.write(content)
+                fh.write(candidate_paths[rel])
             os.replace(tmp_path, path)
-            changed.append(rel)
+        result = site_render.publish_static_dir(root, staging, release_store.fence_from_env(), quiet=True)
     except Exception:
-        for rel, content in snapshot.items():
-            path = _safe_path(root, rel)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8", newline="") as fh:
-                fh.write(content)
+        shutil.rmtree(staging, ignore_errors=True)
         raise
 
-    changed.sort()
-    return {
+    result.update({
         "files": changed,
-        "summary": "arquivos estáticos atualizados" if changed else "nenhum conteúdo alterado",
-    }
+        "summary": "arquivos estáticos atualizados",
+    })
+    return result
 
 
 def replace_in_uploaded_file(site_dir: str, relpath: str, old: str, new: str, count: int = 1) -> dict:
@@ -578,8 +597,61 @@ customize = apply_instruction
 
 
 # --------------------------------------------------------------------------- #
-# CLI (used by the edge-host /api/agent endpoint)
+# publish-static: write validated files to staging and swap atomically         #
+# (called by the edge instead of std::ofstream for uploaded-site creation)     #
 # --------------------------------------------------------------------------- #
+def publish_static(
+    output_root: str,
+    domain: str,
+    files: list[dict],
+) -> dict:
+    """Write *files* (list of ``{"path": rel, "content": str}`` dicts, already validated and
+    sanitized) to a staging directory and atomically swap them into ``output/<domain>``.
+
+    When ``RELEASES_ENABLED`` is set, the site is published as a release from the same staging
+    directory, using the fencing credentials from the environment (``SS_FENCE_*``).
+
+    Returns a JSON-serializable dict suitable for the edge to forward to the caller.
+    Raises ``CustomizationError`` on path-traversal or write errors.
+    """
+    output_root = os.path.abspath(output_root)
+    site_dir = os.path.join(output_root, domain)
+    scratch = os.path.join(output_root, ".staging")
+    os.makedirs(scratch, exist_ok=True)
+    staging = os.path.join(scratch, f"{domain}-{uuid.uuid4().hex}")
+    os.makedirs(staging, exist_ok=True)
+
+    try:
+        for f in files:
+            rel = (f.get("path") or "").lstrip("/")
+            content = f.get("content", "")
+            if not rel:
+                raise CustomizationError("file entry has empty path")
+            # Guard against traversal: resolve inside staging and check containment.
+            target = os.path.realpath(os.path.join(staging, rel))
+            if not (target == staging or target.startswith(staging + os.sep)):
+                raise CustomizationError(f"path escapes site directory: {rel!r}")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            # Write as bytes so binary content (e.g. images served as text) is preserved exactly.
+            encoded = content.encode("utf-8") if isinstance(content, str) else content
+            tmp = target + ".pub-tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(encoded)
+            os.replace(tmp, target)
+
+        if not os.path.isfile(os.path.join(staging, "index.html")):
+            raise CustomizationError("sanitized files must include index.html")
+
+        result = site_render.publish_static_dir(site_dir, staging, release_store.fence_from_env(), quiet=True)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    result["ok"] = True
+    result["domain"] = domain
+    return result
+
+
 def _cli(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -591,6 +663,12 @@ def _cli(argv: list[str] | None = None) -> int:
     p_apply.add_argument("--instruction", required=True)
     p_apply.add_argument("--customization-mode", choices=("template", "uploaded-static"), default=None)
     p_apply.set_defaults(func=_cmd_apply)
+
+    p_pub = sub.add_parser(
+        "publish-static",
+        help="read validated files from stdin JSON, write to staging, and swap atomically",
+    )
+    p_pub.set_defaults(func=_cmd_publish_static)
 
     args = parser.parse_args(argv)
     return args.func(args)
@@ -606,6 +684,48 @@ def _cmd_apply(args) -> int:
         return 1
     except Exception as exc:  # pragma: no cover - defensive
         print(json.dumps({"error": f"{type(exc).__name__}: {exc}", "code": "invalid"}))
+        return 1
+    print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+    return 0
+
+
+def _cmd_publish_static(_args) -> int:  # noqa: ANN001
+    """Read a JSON payload from stdin and publish the files atomically.
+
+    Expected stdin schema::
+
+        {"output_root": "<abs path>", "domain": "<site domain>",
+         "files": [{"path": "index.html", "content": "..."}]}
+
+    Exit codes:
+    * 0  – success; result JSON printed to stdout.
+    * 3  – validation error (``CustomizationError``); JSON error on stderr.
+    * 1  – unexpected error; JSON error on stderr.
+    """
+    import json
+    import sys as _sys
+
+    raw = _sys.stdin.buffer.read()
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        _sys.stderr.write(json.dumps({"error": f"invalid JSON on stdin: {exc}", "code": "invalid"}) + "\n")
+        return 1
+
+    output_root = payload.get("output_root", "")
+    domain = payload.get("domain", "")
+    files = payload.get("files", [])
+    if not output_root or not domain:
+        _sys.stderr.write(json.dumps({"error": "output_root and domain are required", "code": "invalid"}) + "\n")
+        return 1
+
+    try:
+        result = publish_static(output_root, domain, files)
+    except CustomizationError as exc:
+        _sys.stderr.write(json.dumps({"error": str(exc), "code": getattr(exc, "code", "invalid")}) + "\n")
+        return 3
+    except Exception as exc:  # pragma: no cover - defensive
+        _sys.stderr.write(json.dumps({"error": f"{type(exc).__name__}: {exc}", "code": "internal"}) + "\n")
         return 1
     print(json.dumps({"ok": True, **result}, ensure_ascii=False))
     return 0
