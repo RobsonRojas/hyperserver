@@ -130,6 +130,9 @@ step_systemd() {
   install_if_absent "$tmp" "$UNIT_DIR/$SERVICE.service" 644
   rm -f "$tmp"
   if [ "${SKIP_BACKUP_TIMERS:-0}" != "1" ]; then
+    # the units call these two scripts; without them every run fails with status 203/EXEC
+    install_if_absent "$HERE/backup-sqlite.sh" /usr/local/sbin/backup-sqlite.sh 755
+    install_if_absent "$HERE/verify-sqlite-backup.sh" /usr/local/sbin/verify-sqlite-backup.sh 755
     for f in superserver-backup.service superserver-backup.timer \
              superserver-backup-verify.service superserver-backup-verify.timer; do
       [ -f "$HERE/$f" ] && install_if_absent "$HERE/$f" "$UNIT_DIR/$f" 644

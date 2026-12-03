@@ -5,6 +5,6 @@ After=network.target
 [Service]
 Type=oneshot
 EnvironmentFile=-/etc/default/superserver-backup
-WorkingDirectory=/var/lib/superserver
+Environment=DB_PATH=/opt/superserver/shared/hosting_admin.sqlite
+WorkingDirectory=/opt/superserver/shared
 ExecStart=/usr/local/sbin/backup-sqlite.sh
-OnFailure=journalctl -xe

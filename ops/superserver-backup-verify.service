@@ -5,6 +5,6 @@ After=network.target
 [Service]
 Type=oneshot
 EnvironmentFile=-/etc/default/superserver-backup
-WorkingDirectory=/var/lib/superserver
-ExecStart=/bin/sh -c 'set -e; BACKUP_DIR="${BACKUP_DIR:-/var/backups/superserver}"; LATEST=$(ls -1t "$BACKUP_DIR"/hosting_admin-*.sqlite 2>/dev/null | head -n 1); [ -n "$LATEST" ]; sqlite3 "$LATEST" "PRAGMA integrity_check;" | tail -n 1 | grep -q "ok"; TMP=$(mktemp -d); sqlite3 "$LATEST" ".restore '"'"'$TMP/verify.sqlite'"'"'"; sqlite3 "$TMP/verify.sqlite" "PRAGMA integrity_check;" | tail -n 1 | grep -q "ok"; rm -rf "$TMP"'
-OnFailure=journalctl -xe
+Environment=DB_PATH=/opt/superserver/shared/hosting_admin.sqlite
+WorkingDirectory=/opt/superserver/shared
+ExecStart=/usr/local/sbin/verify-sqlite-backup.sh
