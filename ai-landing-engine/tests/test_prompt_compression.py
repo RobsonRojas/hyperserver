@@ -347,7 +347,7 @@ class UsageLog(unittest.TestCase):
         self.env = {"ANTHROPIC_API_KEY": "k", "GOOGLE_AI_API_KEY": "", "LLM_ENABLED": "true",
                     "LLM_USAGE_LOG_PATH": os.path.join(self.tmp, "usage.jsonl"), "LLM_PROMPTS_LOG_PATH": os.path.join(self.tmp, "p.jsonl"),
                     "LLM_BUDGET_STATE_PATH": os.path.join(self.tmp, "b.json"), "LLM_MONTHLY_BUDGET_USD": "20", "LLM_MAX_RETRIES": "0",
-                    "LLM_LOG_PROMPTS": "false", "LLM_PROVIDER_PRIMARY": "anthropic", "LLM_MODEL_PRIMARY": "claude-haiku-4.5",
+                    "LLM_LOG_PROMPTS": "false", "LLM_PROVIDER_PRIMARY": "anthropic", "LLM_MODEL_PRIMARY": "claude-haiku-4-5",
                     "LLM_PROVIDER_FALLBACK": "none"}
         patcher = mock.patch.dict(os.environ, self.env)
         patcher.start()
@@ -379,7 +379,7 @@ class UsageLog(unittest.TestCase):
         self.assertGreater(record["tokens_saved_estimate"], 0)
         self.assertEqual(record["tokens_in"], 123)  # what the provider reported, not our estimate
         self.assertEqual(result["tokens_in"], 123)
-        self.assertEqual(result["cost_usd"], llm_adapter.estimate_cost("claude-haiku-4.5", 123, 7))
+        self.assertEqual(result["cost_usd"], llm_adapter.estimate_cost("claude-haiku-4-5", 123, 7))
 
     def test_a_fallback_reason_is_logged(self):
         with mock.patch.object(pc, "_call_library", side_effect=RuntimeError("x")):

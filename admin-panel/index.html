@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SuperServer — Plataforma</title>
-    <link rel="stylesheet" href="/admin/vendor/panel.8ecbc0bc.css">
+    <link rel="stylesheet" href="/admin/vendor/panel.d7ae7d53.css">
     <script src="/admin/vendor/vue-3.5.13.global.prod.js"></script>
 </head>
 <body class="bg-gray-100 font-sans leading-normal tracking-normal">
@@ -495,7 +495,20 @@
                     </div>
                 </div>
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                    <div class="lg:col-span-2 border rounded overflow-hidden bg-white">
+                    <!-- AI agent: first thing in the DOM (above the preview on narrow screens), top right beside the preview on wide ones -->
+                    <section class="border rounded p-4 bg-gray-50 flex flex-col lg:col-start-3 lg:row-start-1" data-testid="site-agent">
+                        <h3 class="font-semibold mb-2">Agente de IA</h3>
+                        <p class="text-xs text-gray-500 mb-3">Descreva a alteração (ex.: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”).</p>
+                        <form @submit.prevent="sendInstruction" class="flex flex-col gap-2">
+                            <textarea v-model="agentForm.instruction" rows="3" class="shadow border rounded w-full p-2 text-sm" placeholder="Sua instrução…" required></textarea>
+                            <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded" type="submit">Aplicar</button>
+                        </form>
+                        <div v-if="agentResult" class="mt-3 text-xs bg-white border rounded p-2">
+                            <p class="font-semibold text-green-700 mb-1">{{ agentResult.summary || 'Alteração aplicada' }}</p>
+                            <p v-if="agentResult.files?.length" class="text-gray-600">Arquivos: {{ agentResult.files.join(', ') }}</p>
+                        </div>
+                    </section>
+                    <div class="lg:col-span-2 lg:col-start-1 lg:row-start-1 border rounded overflow-hidden bg-white">
                         <iframe title="Pré-visualização do site" :key="frameKey" :src="'/site/' + currentSite.domain + '/index.html'" class="w-full" style="height: 70vh"></iframe>
                     </div>
                     <div class="lg:col-span-2 border rounded p-4 bg-white" data-testid="site-crm">
@@ -564,16 +577,6 @@
                                 <input type="checkbox" :checked="shareOnSite" @change="setShareOnSite($event.target.checked)" class="mt-1" data-testid="share-on-site">
                                 <span>Mostrar um botão de compartilhar no próprio site<br><span class="text-gray-500">Visitantes compartilham a página no WhatsApp, sem scripts de terceiros.</span></span>
                             </label>
-                        </div>
-                        <h3 class="font-semibold mb-2">Agente de IA</h3>
-                        <p class="text-xs text-gray-500 mb-3">Descreva a alteração (ex.: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”).</p>
-                        <form @submit.prevent="sendInstruction" class="flex flex-col gap-2">
-                            <textarea v-model="agentForm.instruction" rows="3" class="shadow border rounded w-full p-2 text-sm" placeholder="Sua instrução…" required></textarea>
-                            <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded" type="submit">Aplicar</button>
-                        </form>
-                        <div v-if="agentResult" class="mt-3 text-xs bg-white border rounded p-2">
-                            <p class="font-semibold text-green-700 mb-1">{{ agentResult.summary || 'Alteração aplicada' }}</p>
-                            <p v-if="agentResult.files?.length" class="text-gray-600">Arquivos: {{ agentResult.files.join(', ') }}</p>
                         </div>
                     </aside>
                 </div>
@@ -1972,7 +1975,14 @@ const app = createApp({
                 // The reason comes from the server (openspec: fix-agent-apply-error).
                 const code = result.data.code
                 let hint = ''
-                if (code === 'llm_unavailable') hint = ' O modo de IA está desligado ou sem chave neste servidor, então só algumas frases simples são aceitas.'
+                const reason = result.data.reason
+                if (code === 'llm_unavailable') {
+                    // disabled / no_key: the platform has no AI configured. Anything else: the AI is configured but did not answer
+                    // (credentials refused, provider down, over budget). The provider's text never reaches the panel.
+                    hint = (!reason || reason === 'disabled' || reason === 'no_key')
+                        ? ' O modo de IA está desligado ou sem chave neste servidor, então só algumas frases simples são aceitas.'
+                        : ' A IA está indisponível no momento, então só algumas frases simples são aceitas. Tente de novo em alguns minutos.'
+                }
                 if (code === 'not_understood' || code === 'llm_unavailable') hint += ' Exemplos: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”.'
                 notify(result.data.error + '.' + hint, 'error')
             } else {

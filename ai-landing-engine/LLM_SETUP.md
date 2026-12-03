@@ -33,7 +33,7 @@ Todas as variáveis (com defaults):
 | `LLM_ENABLED` | `true` | Kill switch. `false` = 100% determinístico |
 | `ANTHROPIC_API_KEY` | — | Chave do provider primário. Sem ela, modo determinístico |
 | `LLM_PROVIDER_PRIMARY` | `anthropic` | Provider primário |
-| `LLM_MODEL_PRIMARY` | `claude-haiku-4.5` | Modelo primário |
+| `LLM_MODEL_PRIMARY` | `claude-haiku-4-5` | Modelo primário |
 | `GOOGLE_AI_API_KEY` | — | Chave do fallback (opcional) |
 | `LLM_PROVIDER_FALLBACK` | `google` | Provider secundário |
 | `LLM_MODEL_FALLBACK` | `gemini-3.1-flash` | Modelo secundário |

@@ -493,6 +493,10 @@ class PlatformCase(unittest.TestCase):
         self.assertIsInstance(data, dict)
         self.assertIn("error", data)
         self.assertIn(data["code"], ("not_understood", "llm_unavailable"))
+        if data["code"] == "llm_unavailable":
+            # the engine's fixed reason reaches the panel; no key is configured in this suite
+            self.assertIn(data["reason"], ("disabled", "no_key"), data)
+            self.assertNotIn("sk-", json.dumps(data))
 
     def test_11_agent_denied_for_non_owner(self):
         _, _, _, token = self.register()

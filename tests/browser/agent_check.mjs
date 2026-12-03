@@ -89,6 +89,37 @@ async function main() {
   const good = await send("mude a cor do cabeçalho para #0a7");
   check("agente: uma instrução válida é aplicada", good.includes("Alteração aplicada"), good);
 
+  // Layout (openspec: fix-site-agent-availability-and-layout): wide screen = agent in the first row, right of the preview; narrow = above it.
+  const boxes = `(() => { const r = (el) => { const b = el.getBoundingClientRect(); return { top: Math.round(b.top), left: Math.round(b.left), right: Math.round(b.right), bottom: Math.round(b.bottom) }; };
+    const agent = document.querySelector('[data-testid="site-agent"]'); const frame = document.querySelector('iframe[title^="Pré-visualização"]');
+    return agent && frame ? { agent: r(agent), frame: r(frame) } : null; })()`;
+  await page.send("Emulation.setDeviceMetricsOverride", { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
+  await sleep(500);
+  const wide = await page.evaluate(boxes);
+  check("layout largo: o agente está ao lado da visualização, na mesma linha", !!wide && wide.agent.left >= wide.frame.right - 1 && Math.abs(wide.agent.top - wide.frame.top) <= 2, JSON.stringify(wide));
+  check("layout largo: o agente aparece sem rolar a página", !!wide && wide.agent.top < 900 && wide.agent.bottom > 0, JSON.stringify(wide));
+  await page.send("Emulation.setDeviceMetricsOverride", { width: 600, height: 900, deviceScaleFactor: 1, mobile: true });
+  await sleep(500);
+  const narrow = await page.evaluate(boxes);
+  check("layout estreito: o agente fica acima da visualização", !!narrow && narrow.agent.bottom <= narrow.frame.top + 1, JSON.stringify(narrow));
+  await page.send("Emulation.clearDeviceMetricsOverride");
+
+  // The message for a configured-but-failing AI (credentials refused, provider down) must not claim the AI is off.
+  // The edge answers with the fixed `reason`; stub that response in the page so the panel's wording is what is checked.
+  await page.evaluate(`(() => {
+    window.__realFetch = window.fetch;
+    window.fetch = (url, opts) => String(url).includes('/api/agent')
+      ? Promise.resolve(new Response(JSON.stringify({ error: 'instruction not understood', code: 'llm_unavailable', reason: 'auth' }), { status: 422, headers: { 'Content-Type': 'application/json' } }))
+      : window.__realFetch(url, opts);
+    const t = document.querySelector('textarea[placeholder^="Sua instrução"]'); t.value = 'qualquer coisa'; t.dispatchEvent(new Event('input', { bubbles: true }));
+    t.form.querySelector('button[type=submit]').click();
+    return true;
+  })()`);
+  await waitFor(page.evaluate, `(() => { const p = document.querySelector('p.rounded.p-3'); return !!p && p.innerText.includes('instruction not understood'); })()`, 8000);
+  const authMessage = (await page.evaluate(`(() => { window.fetch = window.__realFetch; const p = document.querySelector('p.rounded.p-3'); return p ? p.innerText : ''; })()`)) || "";
+  check("agente: IA recusada pelo provedor diz 'indisponível no momento'", authMessage.includes("indisponível no momento"), authMessage);
+  check("agente: IA recusada não diz que o modo de IA está desligado", !authMessage.includes("desligado"), authMessage);
+
   const uploaded = await api("/api/sites/upload", {
     name: "Agent Upload " + USER,
     files: [{ path: "index.html", content: "<html><body><h1>Browser old title</h1></body></html>" }]

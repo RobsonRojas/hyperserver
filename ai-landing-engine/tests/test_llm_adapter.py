@@ -69,7 +69,7 @@ class EnvBase(unittest.TestCase):
             "LLM_MAX_RETRIES": "1",
             "LLM_LOG_PROMPTS": "false",
             "LLM_PROVIDER_PRIMARY": "anthropic",
-            "LLM_MODEL_PRIMARY": "claude-haiku-4.5",
+            "LLM_MODEL_PRIMARY": "claude-haiku-4-5",
             "LLM_PROVIDER_FALLBACK": "google",
             "LLM_MODEL_FALLBACK": "gemini-3.1-flash",
         }
@@ -159,7 +159,7 @@ class TestInterpret(EnvBase):
         self.assertEqual(result["role"], "primary")
         self.assertGreater(result["cost_usd"], 0)
         body = post.call_args.kwargs["json_body"]
-        self.assertEqual(body["model"], "claude-haiku-4.5")
+        self.assertEqual(body["model"], "claude-haiku-4-5")
         record = self.usage_records()[-1]
         self.assertTrue(record["ok"])
         self.assertEqual(record["path"], "primary")
@@ -184,6 +184,44 @@ class TestInterpret(EnvBase):
         # primary was attempted with retries before exhausting
         self.assertGreaterEqual(len(self.usage_records()), 2)
         self.assertFalse(any(r["ok"] for r in self.usage_records()))
+
+    def reason_for(self, status=None, env=None):
+        with mock.patch.dict(os.environ, env or {}):
+            with mock.patch.object(llm_adapter, "_http_post", return_value=FakeResponse(status, {}) if status else None):
+                with self.assertRaises(llm_adapter.LLMUnavailable) as ctx:
+                    llm_adapter.interpret("algo", self.inventory, "/tmp/s")
+        return ctx.exception.reason
+
+    def test_unavailability_reason_is_classified(self):
+        self.assertEqual(self.reason_for(401), "auth")
+        self.assertEqual(self.reason_for(403), "auth")
+        self.assertEqual(self.reason_for(404), "config")       # e.g. an unknown model id
+        self.assertEqual(self.reason_for(429), "server")
+        self.assertEqual(self.reason_for(503), "server")
+        self.assertEqual(self.reason_for(env={"LLM_ENABLED": "false"}), "disabled")
+        self.assertEqual(self.reason_for(env={"ANTHROPIC_API_KEY": "", "GOOGLE_AI_API_KEY": ""}), "no_key")
+        llm_adapter._record_spend(25.0)
+        self.assertEqual(self.reason_for(), "budget")
+
+    def test_network_failure_reason_and_no_provider_text_in_reason(self):
+        import requests
+        with mock.patch("requests.post", side_effect=requests.ConnectionError("secret-host.internal refused")):
+            with self.assertRaises(llm_adapter.LLMUnavailable) as ctx:
+                llm_adapter.interpret("algo", self.inventory, "/tmp/s")
+        self.assertEqual(ctx.exception.reason, "unreachable")
+
+    def test_dotted_model_id_from_an_old_env_file_is_sent_dashed(self):
+        # The Anthropic API answers 404 to "claude-haiku-4.5"; only the dashed id exists.
+        with mock.patch.dict(os.environ, {"LLM_MODEL_PRIMARY": "claude-haiku-4.5"}):
+            with mock.patch.object(llm_adapter, "_http_post",
+                                   return_value=anthropic_tool_use("change_header_color", {"color": "#123456"})) as post:
+                llm_adapter.interpret("mude a cor", self.inventory, "/tmp/s")
+        self.assertEqual(post.call_args.kwargs["json_body"]["model"], "claude-haiku-4-5")
+
+    def test_default_model_id_is_the_dashed_one(self):
+        env = {k: v for k, v in os.environ.items() if k != "LLM_MODEL_PRIMARY"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(llm_adapter._providers()[0]["model"], "claude-haiku-4-5")
 
     def test_unknown_tool_is_schema_rejected(self):
         with mock.patch.object(
@@ -283,6 +321,20 @@ class TestAgentIntegration(EnvBase):
             with self.assertRaises(site_agent.CustomizationError) as ctx:
                 site_agent.apply_instruction(self.site_dir, "qualquer coisa estranha")
         self.assertIn("instruction not understood", str(ctx.exception))
+
+    def test_agent_error_carries_the_unavailability_reason(self):
+        for reason in ("auth", "server", "budget", "no_key"):
+            with mock.patch.object(llm_adapter, "interpret", side_effect=llm_adapter.LLMUnavailable("detail with secret", reason)):
+                with self.assertRaises(site_agent.CustomizationError) as ctx:
+                    site_agent.apply_instruction(self.site_dir, "qualquer coisa estranha")
+            self.assertEqual((ctx.exception.code, ctx.exception.reason), ("llm_unavailable", reason))
+            self.assertNotIn("secret", str(ctx.exception))
+
+    def test_disabled_llm_reports_the_disabled_reason(self):
+        with mock.patch.dict(os.environ, {"LLM_ENABLED": "false"}):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site_dir, "qualquer coisa estranha")
+        self.assertEqual((ctx.exception.code, ctx.exception.reason), ("llm_unavailable", "disabled"))
 
     def test_disabled_llm_never_calls_interpret(self):
         with mock.patch.dict(os.environ, {"LLM_ENABLED": "false"}):

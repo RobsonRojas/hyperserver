@@ -2259,6 +2259,8 @@ bool handle_agent(Storage& db, int sock, const User& user, const json& payload) 
         json body = json::object();
         body["error"] = result.value("error", "could not apply instruction");
         body["code"] = result.value("code", "invalid");
+        // Why the AI could not help (fixed values from the engine: disabled, no_key, budget, auth, config, server, unreachable).
+        if (result.contains("reason") && result["reason"].is_string()) body["reason"] = result["reason"];
         body["result"] = result;
         api::send_json(sock, "422 Unprocessable Entity", body);
         return false;

@@ -372,6 +372,16 @@ o botão faz o `POST` e há "voltar a receber". Os relatórios levam `List-Unsub
 (um clique no cliente de e-mail). O relatório soma também os eventos ainda não consolidados, então o último dia do
 mês entra mesmo quando o envio roda no dia 1.
 
+## Conferir se a IA do agente responde
+
+O agente de IA do painel só entende frases complexas se a chave do provedor for aceita. Para conferir, no servidor:
+
+```
+sudo ops/check-llm.sh
+```
+
+Imprime `ok` ou o motivo (`HTTP 401 - the API key was refused`, `model '...' does not exist`, `unreachable`) e **nunca** a chave. Saída 0 = responde, 1 = recusou ou não respondeu, 3 = IA desligada ou sem chave. O `setup-and-deploy.sh verify` roda o mesmo teste e só avisa, sem falhar o deploy. Id do modelo: a API usa hífen (`claude-haiku-4-5`); o padrão do código e o `edge.env` antigo com ponto (`claude-haiku-4.5`) são aceitos e convertidos.
+
 ## Compressão do prompt do customizador de LLM
 
 Desligada (`LLM_COMPRESSION=off`). `compact` reduz cerca de 15% dos tokens de entrada sem dependência; `headroom` só

@@ -50,6 +50,7 @@ class CustomizationError(Exception):
     """
 
     code = "invalid"
+    reason = ""   # for llm_unavailable: why the AI could not help (llm_adapter.LLMUnavailable.reason); fixed values only
 
 
 # Shape the embedded site data must conform to after every edit.
@@ -576,14 +577,16 @@ def apply_instruction(site_dir: str, instruction: str, customization_mode: str |
             # Kill switch: never even build the inventory.
             if getattr(deterministic_error, "code", "") == "not_understood":
                 deterministic_error.code = "llm_unavailable"
+                deterministic_error.reason = "disabled"
             raise deterministic_error
         try:
             return _apply_llm(site_dir, text)
-        except llm_adapter.LLMUnavailable:
+        except llm_adapter.LLMUnavailable as unavailable:
             # Disabled, unconfigured, over budget or provider down: behave
             # exactly like the pre-LLM agent.
             if getattr(deterministic_error, "code", "") == "not_understood":
                 deterministic_error.code = "llm_unavailable"
+                deterministic_error.reason = unavailable.reason
             raise deterministic_error
         except llm_adapter.LLMInterpretError as exc:
             # Schema reject: nothing was applied; keep the error contract.
@@ -682,7 +685,10 @@ def _cmd_apply(args) -> int:
     try:
         result = apply_instruction(args.site_dir, args.instruction, args.customization_mode)
     except CustomizationError as exc:
-        print(json.dumps({"error": str(exc), "code": getattr(exc, "code", "invalid")}))
+        body = {"error": str(exc), "code": getattr(exc, "code", "invalid")}
+        if getattr(exc, "reason", ""):
+            body["reason"] = exc.reason
+        print(json.dumps(body))
         return 1
     except Exception as exc:  # pragma: no cover - defensive
         print(json.dumps({"error": f"{type(exc).__name__}: {exc}", "code": "invalid"}))

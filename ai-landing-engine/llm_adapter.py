@@ -39,7 +39,24 @@ import site_render  # noqa: E402
 
 
 class LLMUnavailable(Exception):
-    """No provider could answer (disabled, unconfigured, over budget, down)."""
+    """No provider could answer (disabled, unconfigured, over budget, down).
+
+    ``reason`` is a fixed machine-readable value, safe to show the panel (never provider text or a key):
+    ``disabled``, ``no_key``, ``budget``, ``auth`` (credentials refused: 401/403), ``config`` (other client
+    error, e.g. an unknown model), ``server`` (429/5xx) or ``unreachable`` (network).
+    """
+
+    def __init__(self, message: str = "", reason: str = "unreachable"):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _http_failure(provider: str, status: int) -> "LLMUnavailable":
+    if status in (401, 403):
+        return LLMUnavailable(f"{provider} http {status} (credentials refused)", "auth")
+    if status == 429 or status >= 500:
+        return LLMUnavailable(f"{provider} http {status}", "server")
+    return LLMUnavailable(f"{provider} http {status} (client error)", "config")
 
 
 class LLMInterpretError(Exception):
@@ -206,7 +223,8 @@ def _budget_state_path() -> str:
 # USD per 1M tokens (input, output). Confirm at implementation time; override
 # via env PRICES_JSON if a provider changes pricing.
 _PRICES = {
-    "claude-haiku-4.5": (0.80, 4.00),
+    "claude-haiku-4-5": (1.00, 5.00),
+    "claude-haiku-4.5": (1.00, 5.00),   # old (invalid) spelling, kept so past usage log lines still price
     "gemini-3.1-flash": (0.30, 1.20),
 }
 _DEFAULT_PRICE = (1.00, 5.00)
@@ -217,10 +235,15 @@ def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
     return round((tokens_in * pin + tokens_out * pout) / 1_000_000.0, 8)
 
 
+def _anthropic_model(model: str) -> str:
+    """The API takes dashed ids ("claude-haiku-4-5"); an env file written with the dotted spelling still works."""
+    return model.replace(".", "-") if model.startswith("claude-") else model
+
+
 def _providers() -> list[dict]:
     """Configured providers in order: primary, then fallback (skipping keyless)."""
     plan = [
-        ("primary", _env("LLM_PROVIDER_PRIMARY", "anthropic"), _env("LLM_MODEL_PRIMARY", "claude-haiku-4.5"), _env("ANTHROPIC_API_KEY")),
+        ("primary", _env("LLM_PROVIDER_PRIMARY", "anthropic"), _env("LLM_MODEL_PRIMARY", "claude-haiku-4-5"), _env("ANTHROPIC_API_KEY")),
         ("fallback", _env("LLM_PROVIDER_FALLBACK", "google"), _env("LLM_MODEL_FALLBACK", "gemini-3.1-flash"), _env("GOOGLE_AI_API_KEY")),
     ]
     seen: set[str] = set()
@@ -229,6 +252,8 @@ def _providers() -> list[dict]:
         if not key or provider in seen:
             continue
         seen.add(provider)
+        if provider == "anthropic":
+            model = _anthropic_model(model)
         providers.append({"role": role, "provider": provider, "model": model, "key": key})
     return providers
 
@@ -366,7 +391,7 @@ def _http_post(url: str, *, headers: dict, json_body: dict, timeout: float):
     try:
         return requests.post(url, headers=headers, json=json_body, timeout=timeout)
     except requests.RequestException as exc:
-        raise LLMUnavailable(f"provider unreachable: {exc.__class__.__name__}") from exc
+        raise LLMUnavailable(f"provider unreachable: {exc.__class__.__name__}", "unreachable") from exc
 
 
 def _call_anthropic(pcfg: dict, instruction: str, inventory: dict) -> dict:
@@ -396,9 +421,7 @@ def _call_anthropic(pcfg: dict, instruction: str, inventory: dict) -> dict:
         timeout=_timeout(),
     )
     if resp.status_code >= 400:
-        if resp.status_code in (429,) or resp.status_code >= 500:
-            raise LLMUnavailable(f"anthropic http {resp.status_code}")
-        raise LLMUnavailable(f"anthropic http {resp.status_code} (client error)")
+        raise _http_failure("anthropic", resp.status_code)
 
     data = resp.json()
     usage = data.get("usage", {}) or {}
@@ -444,7 +467,7 @@ def _call_gemini(pcfg: dict, instruction: str, inventory: dict) -> dict:
         timeout=_timeout(),
     )
     if resp.status_code >= 400:
-        raise LLMUnavailable(f"gemini http {resp.status_code}")
+        raise _http_failure("gemini", resp.status_code)
 
     data = resp.json()
     usage = data.get("usageMetadata", {}) or {}
@@ -509,18 +532,19 @@ def interpret(instruction: str, inventory: dict, site_dir: str = "") -> dict:
     executable (schema reject).
     """
     if not is_enabled():
-        raise LLMUnavailable("LLM_ENABLED=false")
+        raise LLMUnavailable("LLM_ENABLED=false", "disabled")
     providers = _providers()
     if not providers:
-        raise LLMUnavailable("no provider configured (missing API key)")
+        raise LLMUnavailable("no provider configured (missing API key)", "no_key")
 
     over, reason = budget_exceeded()
     if over:
-        raise LLMUnavailable(reason)
+        raise LLMUnavailable(reason, "budget")
 
     retries = _max_retries()
     site_hash = hashlib.sha256((site_dir or "unknown").encode()).hexdigest()[:12]
 
+    last_reason = "unreachable"
     for pcfg in providers:
         client = _CLIENTS.get(pcfg["provider"])
         if client is None:
@@ -539,6 +563,7 @@ def interpret(instruction: str, inventory: dict, site_dir: str = "") -> dict:
                     "retry_count": attempt, "schema_reject": False,
                     **_compression_fields(instruction, inventory),
                 })
+                last_reason = exc.reason
                 continue  # retry this provider, then fall through to the next
             latency_ms = int((time.monotonic() - started) * 1000)
             tool = result["tool"]
@@ -585,4 +610,4 @@ def interpret(instruction: str, inventory: dict, site_dir: str = "") -> dict:
                 "latency_ms": latency_ms,
             }
 
-    raise LLMUnavailable("all providers exhausted")
+    raise LLMUnavailable("all providers exhausted", last_reason)
