@@ -18,4 +18,4 @@
 ## 4. Verificação
 
 - [x] 4.1 Rodar as suítes afetadas e o ctest; conferir que o teste do edge falha sem a correção
-- [ ] 4.2 Após o deploy, abrir `desmultado-teste-u2` em produção e confirmar que não há erro
+- [x] 4.2 Após o deploy, abrir `desmultado-teste-u2` em produção e confirmar que não há erro
