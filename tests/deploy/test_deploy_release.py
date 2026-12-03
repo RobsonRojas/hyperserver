@@ -181,6 +181,14 @@ class DeployTests(DeployCase):
         self.assertEqual(self.current(), self.sha_a)
         self.assertEqual(healthz(self.live), "ok")
 
+    def test_the_release_carries_the_ai_health_check_that_verify_runs(self):
+        # `setup-and-deploy.sh verify` looks for ops/check-llm.sh in the active release; without it the check was silently skipped.
+        os.makedirs(os.path.join(self.source, "ops"), exist_ok=True)
+        shutil.copy(os.path.join(REPO, "ops", "check-llm.sh"), os.path.join(self.source, "ops", "check-llm.sh"))
+        result = self.deploy(self.sha_a)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.app, "releases", self.sha_a, "ops", "check-llm.sh")))
+
     def test_generated_sites_and_database_survive_two_deploys(self):
         self.assertEqual(self.deploy(self.sha_a).returncode, 0)
         site = os.path.join(self.app, "shared", "output", "salao-u1")

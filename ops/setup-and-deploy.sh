@@ -269,10 +269,17 @@ do_verify() {
     as_root grep -Eq '^ADMIN_PASSWORD=(change-me|admin|password)$' "$ENV_FILE" && fail "ADMIN_PASSWORD is a default value"
     as_root grep -Eq '^EDGE_DEV_MODE=1' "$ENV_FILE" && fail "EDGE_DEV_MODE=1 must never be set in production"
     as_root grep -Eq '^ANTHROPIC_API_KEY=.+' "$ENV_FILE" || vwarn "ANTHROPIC_API_KEY not set: the LLM customizer uses the regex fallback"
-    if as_root grep -Eq '^ANTHROPIC_API_KEY=.+' "$ENV_FILE" && [ -f "$HERE/check-llm.sh" ]; then
+    if as_root grep -Eq '^ANTHROPIC_API_KEY=.+' "$ENV_FILE"; then
       # A warning, never a failure: the AI is optional. It catches a refused key or a wrong model id the day they are configured.
-      local llm_out; llm_out="$(as_root env ENV_FILE="$ENV_FILE" bash "$HERE/check-llm.sh" 2>&1)"
-      case $? in 0) ok "AI provider answers ($llm_out)" ;; 3) ;; *) vwarn "AI provider check: $llm_out (the agent falls back to simple phrases)" ;; esac
+      # The script ships with the release (ops/check-llm.sh); a checkout next to this script is the fallback.
+      local llm_script=""
+      for cand in "$APP_ROOT/current/ops/check-llm.sh" "$HERE/check-llm.sh"; do [ -f "$cand" ] && { llm_script="$cand"; break; }; done
+      if [ -z "$llm_script" ]; then
+        vwarn "check-llm.sh not found (looked in $APP_ROOT/current/ops and $HERE): the AI provider was not checked"
+      else
+        local llm_out llm_rc; llm_out="$(as_root env ENV_FILE="$ENV_FILE" bash "$llm_script" 2>&1)"; llm_rc=$?
+        case $llm_rc in 0) ok "AI provider answers ($llm_out)" ;; 3) ;; *) vwarn "AI provider check: $llm_out (the agent falls back to simple phrases)" ;; esac
+      fi
     fi
   else
     fail "$ENV_FILE missing"

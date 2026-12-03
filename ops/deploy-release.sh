@@ -92,9 +92,10 @@ cp "$SOURCE_DIR/edge-host/edge_host" "$STAGING/edge-host/edge_host"
 [ -f "$SOURCE_DIR/edge-host/brotli_compress" ] && cp "$SOURCE_DIR/edge-host/brotli_compress" "$STAGING/edge-host/brotli_compress" || true
 cp -r "$SOURCE_DIR/edge-host/migrations" "$STAGING/edge-host/migrations"
 cp -r "$SOURCE_DIR/edge-host/seeds" "$STAGING/edge-host/seeds"
-# The Postgres tooling travels with the release (only needed, and checked, when DB_BACKEND=postgres).
+# The Postgres tooling travels with the release (only needed, and checked, when DB_BACKEND=postgres), and so does the AI health check
+# that `setup-and-deploy.sh verify` runs (check-llm.sh).
 mkdir -p "$STAGING/ops"
-for f in pg_migrate.py pg_init.sh; do [ -f "$SOURCE_DIR/ops/$f" ] && cp "$SOURCE_DIR/ops/$f" "$STAGING/ops/$f" || true; done
+for f in pg_migrate.py pg_init.sh check-llm.sh; do [ -f "$SOURCE_DIR/ops/$f" ] && cp "$SOURCE_DIR/ops/$f" "$STAGING/ops/$f" || true; done
 cp -r "$SOURCE_DIR/admin-panel" "$STAGING/admin-panel"
 cp -r "$SOURCE_DIR/ai-landing-engine" "$STAGING/ai-landing-engine"
 rm -rf "$STAGING/ai-landing-engine/output"
