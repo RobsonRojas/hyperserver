@@ -109,6 +109,24 @@ class TestUploadedStaticAgent(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(root, "upload.example", "stale.txt")))
         self.assertEqual(os.listdir(os.path.join(root, ".staging")), [])
 
+    def test_publish_static_works_when_the_output_root_is_a_symlink(self):
+        # Production: <release>/output is a symlink to the shared output directory. Every upload failed with
+        # "path escapes site directory" because the containment check compared a realpath with an abspath.
+        real = tempfile.mkdtemp(prefix="uploaded_static_real_")
+        self.addCleanup(shutil.rmtree, real, ignore_errors=True)
+        link = real + "-link"
+        os.symlink(real, link)
+        self.addCleanup(os.unlink, link)
+        result = site_agent.publish_static(link, "upload.example", [
+            {"path": "index.html", "content": "<h1>new</h1>"},
+            {"path": "assets/style.css", "content": "body{}"},
+        ])
+        self.assertTrue(result["ok"])
+        with open(os.path.join(real, "upload.example", "assets", "style.css"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "body{}")
+        with self.assertRaises(site_agent.CustomizationError):   # traversal is still refused through the link
+            site_agent.publish_static(link, "upload.example", [{"path": "../escape.html", "content": "x"}])
+
     def test_static_inventory_excludes_unsupported_files(self):
         with open(os.path.join(self.site_dir, "notes.txt"), "w", encoding="utf-8"):
             pass

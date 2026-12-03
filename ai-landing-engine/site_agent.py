@@ -614,7 +614,9 @@ def publish_static(
     Returns a JSON-serializable dict suitable for the edge to forward to the caller.
     Raises ``CustomizationError`` on path-traversal or write errors.
     """
-    output_root = os.path.abspath(output_root)
+    # realpath, not abspath: in production <release>/output is a symlink to the shared directory, and the containment
+    # check below compares realpaths (with abspath every upload failed with "path escapes site directory").
+    output_root = os.path.realpath(output_root)
     site_dir = os.path.join(output_root, domain)
     scratch = os.path.join(output_root, ".staging")
     os.makedirs(scratch, exist_ok=True)
