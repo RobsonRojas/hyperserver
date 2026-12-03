@@ -127,6 +127,17 @@ class LargeFiles(unittest.TestCase):
         ctx = site_locate.build_file_context({"style.css": css}, 'mude o fundo de ".botao-principal"')
         self.assertTrue(any(".botao-principal{background:#0a7}" in e["source"] for e in ctx["excerpts"]))
 
+    def test_the_platform_esign_block_is_never_offered_as_a_target(self):
+        block = ('<section class="esign" data-esign-button data-esign-domain="d"><button class="esign-btn" data-esign-open>Assinar documento</button>'
+                 '<form data-esign-form hidden><label>Nome completo</label></form></section>')
+        page = f'<html><body><main><button id="sign">Assinar procuração</button>{block}</main></body></html>'
+        ctx = site_locate.build_file_context({"index.html": page}, 'O botão "Assinar documento" deve ser substituído pelo "Assinar procuração"')
+        blob = json.dumps(ctx, ensure_ascii=False)
+        self.assertIn("Assinar procuração", blob)
+        self.assertNotIn("data-esign-open", json.dumps(ctx["excerpts"]))
+        self.assertFalse(any("Assinar documento" in line for line in ctx["text_map"]))
+        self.assertFalse(any("Nome completo" in line for line in ctx["text_map"]))
+
 
 if __name__ == "__main__":
     unittest.main()

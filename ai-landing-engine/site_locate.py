@@ -50,6 +50,9 @@ _QUOTE_RE = re.compile(r'["“”«»](.+?)["“”«»]')
 _WORD_RE = re.compile(r"[^\W_]{4,}", re.UNICODE)
 _BLOCK_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.S | re.I)
 _SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script\s*>", re.S | re.I)
+# The platform's own e-signature block is not the owner's text: it is never a target for an edit (the agent marks the
+# owner's own button with data-esign-trigger instead).
+_ESIGN_BLOCK_RE = re.compile(r'<section class="esign" data-esign-button\b.*?</section>', re.S)
 _DATA_URI_RE = re.compile(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=]{64,}")
 
 
@@ -103,6 +106,7 @@ def _blocked_ranges(source: str, html_file: bool) -> list[tuple[int, int]]:
     spans = [(m.start(), m.end()) for m in _DATA_URI_RE.finditer(source)]
     if html_file:
         spans += [(m.start(), m.end()) for m in _SCRIPT_RE.finditer(source)]
+        spans += [(m.start(), m.end()) for m in _ESIGN_BLOCK_RE.finditer(source)]
     spans.sort()
     merged: list[tuple[int, int]] = []
     for start, end in spans:
@@ -251,9 +255,10 @@ def _text_map(files: dict[str, str], terms: list[tuple[str, int]], cap: int) -> 
         source = files[rel]
         if not _is_html(rel) or not source or len(source) > MAX_FILE_CHARS:
             continue
-        parser = _TextMap(source)
+        masked = _ESIGN_BLOCK_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), source)   # same length: offsets stay true
+        parser = _TextMap(masked)
         try:
-            parser.feed(source)
+            parser.feed(masked)
             parser.close()
         except Exception:   # malformed markup: the map is only a hint
             pass
