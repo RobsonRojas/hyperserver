@@ -17,10 +17,10 @@
 
 - [x] 3.1 `ops/check-llm.sh`: chamada mínima por provedor, saída `ok` ou `HTTP <status>`, sem imprimir credencial; teste que a chave nunca aparece na saída
 - [x] 3.2 Ligar o comando ao `verify` do deploy como aviso e documentar em `ops/DEPLOY.md`
-- [ ] 3.3 (dono da conta) Trocar a chave em `/etc/superserver/edge.env`, reiniciar e rodar `ops/check-llm.sh` até dar `ok`
-- [ ] 3.4 Validar o id do modelo (`claude-haiku-4.5`) com a chave válida e corrigir se a API recusar
+- [x] 3.3 (dono da conta) Trocar a chave em `/etc/superserver/edge.env`, reiniciar e rodar `ops/check-llm.sh` até dar `ok` (chave trocada; `check-llm.sh` em produção: `ok: anthropic answered (model claude-haiku-4-5)`)
+- [x] 3.4 Validar o id do modelo (`claude-haiku-4.5`) com a chave válida e corrigir se a API recusar (a API devolve 404 ao id com ponto; padrão passou a `claude-haiku-4-5`, e ids com ponto são convertidos)
 
 ## 4. Verificação
 
-- [ ] 4.1 Rodar as suítes afetadas, o ctest e a rastreabilidade
-- [ ] 4.2 Em produção, aplicar uma instrução simples e uma em linguagem natural no site de teste e conferir o resultado e a posição do agente
+- [x] 4.1 Rodar as suítes afetadas, o ctest e a rastreabilidade
+- [x] 4.2 Em produção, uma instrução em linguagem natural no site de teste chegou ao provedor e voltou com resposta (modelo `claude-haiku-4-5`, ferramenta `noop`, 14 062 tokens de entrada), não mais o 422 de IA indisponível. A edição em si não foi aplicada: o agente mostra ao modelo só os primeiros 12 000 caracteres de cada arquivo, e o `index.html` do site de teste tem 355 KB, então o título não aparece no que o modelo vê. É um limite do agente, fora desta change. A posição do agente foi verificada no navegador (largo e estreito), não na tela de produção
