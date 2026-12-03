@@ -1,0 +1,170 @@
+"""The AI agent edits text far from the start of a large uploaded page (openspec: ai-locate-text-in-large-files).
+
+Provider HTTP is mocked at ``llm_adapter._http_post``; the fake model answers from what the PROMPT carries, so these tests fail
+when the file context does not reach the model.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ENGINE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ENGINE_DIR not in sys.path:
+    sys.path.insert(0, ENGINE_DIR)
+import llm_adapter  # noqa: E402
+import prompt_compression  # noqa: E402
+import site_agent  # noqa: E402
+from tests.test_llm_adapter import FakeResponse, anthropic_tool_use  # noqa: E402
+
+FILLER = "".join(f"<p class=\"row\">Parágrafo de enchimento número {i} sem nada importante.</p>\n" for i in range(400))
+TITLE = "<h1>Multa injusta? Não pague sem contestar.</h1>"
+
+
+def page(body_after_filler=TITLE + "<button>Assinar documento</button>"):
+    return ("<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>Site</title></head><body>"
+            + FILLER + body_after_filler + "</body></html>")
+
+
+class LargeUploadEditing(unittest.TestCase):
+    def setUp(self):
+        self.site = tempfile.mkdtemp(prefix="large_upload_")
+        self.addCleanup(shutil.rmtree, self.site, ignore_errors=True)
+        self.env = {"ANTHROPIC_API_KEY": "test-key", "GOOGLE_AI_API_KEY": "", "LLM_ENABLED": "true",
+                    "LLM_USAGE_LOG_PATH": os.path.join(self.site + "-logs", "u.jsonl"),
+                    "LLM_BUDGET_STATE_PATH": os.path.join(self.site + "-logs", "b.json"),
+                    "LLM_MONTHLY_BUDGET_USD": "20", "RELEASES_ENABLED": "false"}
+        os.makedirs(self.site + "-logs")
+        self.addCleanup(shutil.rmtree, self.site + "-logs", ignore_errors=True)
+        patcher = mock.patch.dict(os.environ, self.env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.write("index.html", page())
+
+    def write(self, rel, text):
+        with open(os.path.join(self.site, rel), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def read(self, rel="index.html"):
+        with open(os.path.join(self.site, rel), encoding="utf-8") as fh:
+            return fh.read()
+
+    @staticmethod
+    def prompt_of(post):
+        body = post.call_args.kwargs["json_body"]
+        return body["messages"][0]["content"]
+
+    def test_the_title_is_far_beyond_the_old_preview(self):
+        self.assertGreater(self.read().find("Multa injusta"), 12000)
+
+    def test_the_prompt_carries_the_source_of_the_target_and_the_edit_is_applied(self):
+        seen = {}
+
+        def fake_model(url, *, headers, json_body, timeout):
+            content = json_body["messages"][0]["content"]
+            seen["content"] = content
+            inventory = json.loads(content[content.index("{"):])
+            excerpt = next(e for e in inventory["excerpts"] if "<h1>" in e["source"])
+            start = excerpt["source"].index("<h1>")
+            old = excerpt["source"][start:excerpt["source"].index("</h1>") + 5]
+            return anthropic_tool_use("replace_in_file", {"relpath": excerpt["file"], "old": old, "new": old.replace("</h1>", " (teste)</h1>")})
+
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=fake_model):
+            result = site_agent.apply_instruction(self.site, 'no título principal que começa com "Multa injusta" acrescente (teste) no final')
+        self.assertIn("Multa injusta? Não pague sem contestar. (teste)</h1>", self.read())
+        self.assertIn("interpretado por IA", result["summary"])
+        self.assertLess(len(seen["content"]), 30000)                  # the whole prompt stays bounded
+
+    def test_the_context_is_bounded_not_proportional_to_the_page(self):
+        sizes = []
+        for rows in (400, 4000):
+            self.write("index.html", page().replace(FILLER, FILLER * (rows // 400)))
+            inventory = llm_adapter.build_inventory(self.site, 'altere "Multa injusta"')
+            sizes.append(len(json.dumps(inventory, ensure_ascii=False)))
+        self.assertLess(sizes[1], 30000)
+        self.assertLess(abs(sizes[1] - sizes[0]), 6000)
+
+    def test_an_edit_whose_text_appears_twice_is_refused_and_nothing_changes(self):
+        self.write("index.html", page(TITLE + "<p>Assinar</p><p>Assinar</p>"))
+        before = self.read()
+        with mock.patch.object(llm_adapter, "_http_post",
+                               return_value=anthropic_tool_use("replace_in_file", {"relpath": "index.html", "old": "Assinar", "new": "Firmar"})):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, "troque Assinar por Firmar")
+        self.assertEqual(ctx.exception.code, "not_understood")
+        self.assertIn("2 vezes", str(ctx.exception))
+        self.assertEqual(self.read(), before)
+
+    def test_the_deterministic_edit_with_a_repeated_text_is_refused_too(self):
+        self.write("index.html", page(TITLE + "<p>Assinar</p><p>Assinar</p>"))
+        before = self.read()
+        with mock.patch.dict(os.environ, {"LLM_ENABLED": "false"}):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, 'troque "Assinar" por "Firmar"')
+        self.assertIn("2 vezes", str(ctx.exception))
+        self.assertEqual(self.read(), before)
+
+    def test_a_text_that_is_not_in_the_site_is_not_understood_without_the_models_explanation(self):
+        before = self.read()
+        leak = "SEGREDO que o modelo repetiu da página"
+        with mock.patch.object(llm_adapter, "_http_post", return_value=anthropic_tool_use("noop", {"reason": leak})):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, 'altere "frase que não existe" para outra coisa')
+        self.assertEqual(ctx.exception.code, "not_understood")
+        self.assertNotIn(leak, str(ctx.exception))
+        self.assertIn("Cite o texto exato", str(ctx.exception))
+        self.assertEqual(self.read(), before)
+
+    def test_a_guessed_text_that_is_not_in_the_file_is_not_understood(self):
+        before = self.read()
+        with mock.patch.object(llm_adapter, "_http_post",
+                               return_value=anthropic_tool_use("replace_in_file", {"relpath": "index.html", "old": "texto inventado", "new": "x"})):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, "mude o texto inventado")
+        self.assertEqual(ctx.exception.code, "not_understood")
+        self.assertEqual(self.read(), before)
+
+    def test_the_excerpts_survive_prompt_compression(self):
+        inventory = llm_adapter.build_inventory(self.site, 'altere "Multa injusta"')
+        for mode in ("off", "compact"):
+            with mock.patch.dict(os.environ, {"LLM_COMPRESSION": mode}):
+                built = prompt_compression.build('altere "Multa injusta"', inventory, llm_adapter._plain_user_content)
+            self.assertIn("Multa injusta? Não pague sem contestar.", built.text, mode)
+
+    def test_template_sites_keep_their_inventory_and_their_noop_wording(self):
+        import site_render
+        root = tempfile.mkdtemp(prefix="large_upload_tpl_")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        site = site_render.instantiate("real-estate", "tpl.example.com", root)
+        inventory = llm_adapter.build_inventory(site, 'altere "x"')
+        self.assertTrue(inventory["item_ids"])            # structured inventory, not file excerpts
+        self.assertNotIn("excerpts", inventory)
+        with mock.patch.object(llm_adapter, "_http_post", return_value=anthropic_tool_use("noop", {"reason": "não sei qual imóvel mudar"})):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(site, "mude o preço para algo menor")
+        self.assertIn("não sei qual imóvel mudar", str(ctx.exception))   # templates still show the model's reason
+
+
+REAL = os.path.join(ENGINE_DIR, "..", "Desmultado.html")
+
+
+@unittest.skipUnless(os.path.isfile(REAL), "Desmultado.html is not in the repository")
+class RealDesmultadoPage(unittest.TestCase):
+    def test_the_real_355kb_page_reaches_the_model_with_its_title_inside_the_budget(self):
+        site = tempfile.mkdtemp(prefix="desmultado_real_")
+        self.addCleanup(shutil.rmtree, site, ignore_errors=True)
+        shutil.copy(REAL, os.path.join(site, "index.html"))
+        inventory = llm_adapter.build_inventory(site, "no título principal da página, que começa com Multa injusta, acrescente a palavra (teste)")
+        blob = json.dumps(inventory, ensure_ascii=False)
+        self.assertIn("<h1>Multa injusta? Não pague sem contestar.</h1>", blob)
+        self.assertLess(len(blob), 30000)
+        self.assertNotIn("base64,", blob)
+
+
+if __name__ == "__main__":
+    unittest.main()

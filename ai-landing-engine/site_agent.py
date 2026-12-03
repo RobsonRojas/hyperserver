@@ -53,6 +53,17 @@ class CustomizationError(Exception):
     reason = ""   # for llm_unavailable: why the AI could not help (llm_adapter.LLMUnavailable.reason); fixed values only
 
 
+def not_understood(message: str) -> "CustomizationError":
+    """An instruction the agent could not apply for lack of a clear target: 422 with code ``not_understood`` (quota not consumed)."""
+    err = CustomizationError(message)
+    err.code = "not_understood"
+    return err
+
+
+# Fixed wording (openspec: ai-locate-text-in-large-files): the model's own explanation can quote the owner's page, so it is not repeated.
+NOT_FOUND_HINT = "não encontrei no site o trecho que você descreveu. Cite o texto exato entre aspas, por exemplo: troque “texto atual” por “texto novo”"
+
+
 # Shape the embedded site data must conform to after every edit.
 DATA_SCHEMA = {
     "type": "object",
@@ -418,7 +429,11 @@ def replace_in_uploaded_file(site_dir: str, relpath: str, old: str, new: str, co
         raise CustomizationError(f"file not found: {relpath}")
     text = files[relpath]
     if not old or old not in text:
-        raise CustomizationError(f"text not found in {relpath}: {old!r}")
+        raise not_understood(NOT_FOUND_HINT)
+    occurrences = text.count(old)
+    if occurrences > 1:
+        # Replacing "the first one" on a big page can change the wrong place without anyone noticing.
+        raise not_understood(f"esse trecho aparece {occurrences} vezes em {relpath}; inclua mais texto ao redor para indicar qual alterar")
 
     updated = text.replace(old, new, count)
     if updated == text:
@@ -439,8 +454,8 @@ def _apply_static_deterministic(site_dir: str, text: str) -> dict:
         files = _static_allowed_files(site_dir)
         matches = [(rel, content) for rel, content in files.items() if old in content]
         if len(matches) != 1:
-            raise CustomizationError(
-                "text match is ambiguous or missing" if not matches else "text match is ambiguous across multiple files"
+            raise not_understood(
+                NOT_FOUND_HINT if not matches else "esse texto aparece em mais de um arquivo; indique em qual deles alterar"
             )
         return replace_in_uploaded_file(site_dir, matches[0][0], old, new)
 
@@ -539,11 +554,14 @@ def _execute_tool(site_dir: str, tool: str, args: dict) -> dict:
 
 
 def _apply_llm(site_dir: str, text: str) -> dict:
-    inventory = llm_adapter.build_inventory(site_dir)
+    inventory = llm_adapter.build_inventory(site_dir, text)
     result = llm_adapter.interpret(text, inventory, site_dir=site_dir)
     tool = result["tool"]
     args = result["args"]
     if tool == "noop":
+        if is_uploaded_static_site(site_dir):
+            # The model's reason is not shown: it can quote the owner's page. The panel gets the fixed hint and the usual examples.
+            raise not_understood(NOT_FOUND_HINT)
         reason = (args.get("reason") or "").strip()
         raise CustomizationError(
             f"não entendi a instrução: {reason or 'instrução ambígua ou fora de escopo'}"

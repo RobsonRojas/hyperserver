@@ -35,6 +35,7 @@ if ENGINE_DIR not in sys.path:
 import jsonschema  # noqa: E402
 
 import prompt_compression  # noqa: E402
+import site_locate  # noqa: E402
 import site_render  # noqa: E402
 
 
@@ -170,6 +171,7 @@ Regras:
 - Nunca invente item_id, href ou chave de texto: use somente valores presentes no inventário.
 - Cores sempre em formato hex (#RRGGBB).
 - Se a instrução for ambígua, pedir várias mudanças conflitantes, for fora do catálogo ou insegura, use a ferramenta `noop` explicando em pt-BR, sem adivinhar.
+- Em sites enviados por upload o inventário traz `excerpts` (trechos do CÓDIGO-FONTE ORIGINAL dos arquivos, com `file` e `offset`), `text_map` (um mapa do texto visível, só para você se orientar) e `file_heads` (começo dos arquivos). Para `replace_in_file`, copie `old` EXATAMENTE de um `source` em `excerpts`, com as tags e a pontuação como estão, e inclua texto ao redor suficiente para o trecho aparecer UMA ÚNICA vez no arquivo. Nunca use uma linha do `text_map` como `old`. Se o texto citado pelo usuário não estiver em nenhum `excerpt` nem no `text_map`, use `noop`: não adivinhe onde editar.
 - Instruções triviais que o sistema já entende (cor do cabeçalho em hex, texto do cabeçalho, preço/campo de item) também devem ser resolvidas com a ferramenta correspondente."""
 
 
@@ -309,28 +311,38 @@ def _record_spend(cost_usd: float) -> None:
 # --------------------------------------------------------------------------- #
 # Inventory (minimal data sent to the model)
 # --------------------------------------------------------------------------- #
-def build_inventory(site_dir: str) -> dict:
-    """Compact site inventory: no bulk content, no visitor data (LGPD)."""
+def _read_static_files(site_dir: str) -> dict[str, str]:
+    """The editable files (.html/.css/.js) of an uploaded site, as text. Symlinks and unreadable files are skipped."""
+    files: dict[str, str] = {}
+    for root, _dirs, names in os.walk(site_dir):
+        for name in names:
+            if os.path.splitext(name)[1].lower() not in {".html", ".css", ".js"}:
+                continue
+            path = os.path.join(root, name)
+            if os.path.islink(path):
+                continue
+            rel = os.path.relpath(path, site_dir).replace(os.sep, "/")
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    files[rel] = fh.read()
+            except (UnicodeDecodeError, OSError):
+                files[rel] = ""
+    return files
+
+
+def build_inventory(site_dir: str, instruction: str = "") -> dict:
+    """Compact site inventory: no bulk content, no visitor data (LGPD).
+
+    For an uploaded static site the file context is chosen for ``instruction`` by ``site_locate`` (the part of each file the
+    instruction refers to, within a fixed budget) instead of the first characters of every file."""
     try:
         data = site_render.read_site_data(site_dir)
         meta = site_render.read_site_meta(site_dir)
     except (OSError, ValueError):
-        files = []
-        previews = {}
-        for root, _dirs, names in os.walk(site_dir):
-            for name in names:
-                rel = os.path.relpath(os.path.join(root, name), site_dir).replace(os.sep, "/")
-                if os.path.splitext(name)[1].lower() not in {".html", ".css", ".js"}:
-                    continue
-                files.append(rel)
-                path = os.path.join(root, name)
-                try:
-                    with open(path, encoding="utf-8") as fh:
-                        previews[rel] = fh.read(12000)
-                except (UnicodeDecodeError, OSError):
-                    pass
-        files.sort()
-        return {"template": None, "domain": None, "site": {}, "item_ids": [], "files": files, "file_previews": previews}
+        sources = _read_static_files(site_dir)
+        context = site_locate.build_file_context({rel: text for rel, text in sources.items() if text}, instruction)
+        return {"template": None, "domain": None, "site": {}, "item_ids": [], "files": sorted(sources),
+                "file_heads": context["file_heads"], "excerpts": context["excerpts"], "text_map": context["text_map"]}
     meta = meta or {}
     site = data.get("site", {}) or {}
     texts = site.get("texts", {}) or {}
