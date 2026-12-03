@@ -389,5 +389,11 @@ class TestMenuMutations(EnvBase):
             site_agent.remove_menu_entry(self.site_dir, "/nao-existe")
 
 
+class EsignTriggerRule(unittest.TestCase):
+    def test_prompt_tells_the_ai_to_mark_the_owner_button_and_not_touch_the_platform_block(self):
+        self.assertIn("data-esign-trigger", llm_adapter.SYSTEM_PROMPT)
+        self.assertIn("data-esign-button", llm_adapter.SYSTEM_PROMPT)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -91,14 +91,16 @@ function wsUrl() {
   await waitFor("document.readyState === 'complete'", "page load");
   const out = { steps: {} };
 
-  out.steps.has_button = await evaluate("!!document.querySelector('[data-esign-open]')");
+  const OPEN = scenario.open_selector || "[data-esign-open]";   // an owner's own button (data-esign-trigger) can be the one that opens it
+  out.steps.has_button = await evaluate(`!!document.querySelector(${JSON.stringify(OPEN)})`);
+  out.steps.platform_button = await evaluate("!!document.querySelector('[data-esign-open]')");
   out.steps.unavailable = await evaluate("!!document.querySelector('[data-esign-unavailable]')");
   if (!out.steps.has_button) { out.errors = errors; out.api = api; out.opened = opened; return done(0, out); }
 
   out.steps.form_hidden_at_start = await evaluate("document.querySelector('[data-esign-form]').hidden");
-  await evaluate("document.querySelector('[data-esign-open]').click(), true");
+  await evaluate(`document.querySelector(${JSON.stringify(OPEN)}).click(), true`);
   out.steps.form_visible_after_click = await evaluate("!document.querySelector('[data-esign-form]').hidden");
-  out.steps.expanded = await evaluate("document.querySelector('[data-esign-open]').getAttribute('aria-expanded')");
+  out.steps.expanded = await evaluate(`document.querySelector(${JSON.stringify(OPEN)}).getAttribute('aria-expanded')`);
 
   const fill = `(() => { const f = document.querySelector('[data-esign-form]');
     f.elements.name.value = ${JSON.stringify(scenario.name || "")}; f.elements.email.value = ${JSON.stringify(scenario.email || "")};

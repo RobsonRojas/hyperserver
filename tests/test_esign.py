@@ -1656,6 +1656,23 @@ class EsignTests(CrmBase):
         self.assertEqual(out["api"], ["GET /token", "POST /request"])
         self.assertEqual(len(out["opened"]), 1)
 
+    def test_113_a_button_of_the_owner_marked_as_trigger_opens_the_form_and_signs(self):
+        page = self.STATIC_PAGE.replace("</main>", '<button id="sign" data-esign-trigger>Assinar procuração</button></main>')
+        token, domain = self.static_site(html=page)
+        self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)
+        self.assertEqual(self.set_document(token, domain)[0], 200)
+        html = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertNotIn("data-esign-open", html)                  # the platform's own button is not added
+        self.assertNotIn("Assinar documento", html)
+        self.assertIn("Assinar procuração", html)
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open", "open_selector": "#sign"})
+        self.assertFalse(out["steps"]["platform_button"])
+        self.assertTrue(out["steps"]["form_hidden_at_start"])
+        self.assertTrue(out["steps"]["form_visible_after_click"])
+        self.assertEqual(out["steps"]["expanded"], "true")
+        self.assertEqual(out["api"], ["GET /token", "POST /request"])
+        self.assertEqual(len(out["opened"]), 1)
+
     # ---- keys and deletion (1.2, 2.6) ----
 
     def test_12_credentials_survive_a_key_rotation(self):

@@ -48,19 +48,25 @@
 
     function init(root) {
         var domain = root.getAttribute("data-esign-domain");
-        var open = root.querySelector("[data-esign-open]");
+        var own = root.querySelector("[data-esign-open]");
+        // A button of the site's owner marked data-esign-trigger can open the form in place of the platform's own button.
+        var triggers = own ? [own] : Array.prototype.slice.call(document.querySelectorAll("[data-esign-trigger]"));
         var form = root.querySelector("[data-esign-form]");
         var msg = root.querySelector("[data-esign-msg]");
-        if (!domain || !open || !form || !msg) return;
+        if (!domain || !triggers.length || !form || !msg) return;
         var busy = false;
 
         function say(text) { msg.textContent = text; }
         function base() { return "/api/esign/" + encodeURIComponent(domain); }
 
-        open.addEventListener("click", function () {
-            form.hidden = !form.hidden;
-            open.setAttribute("aria-expanded", form.hidden ? "false" : "true");
-            if (!form.hidden) { var first = form.querySelector("input"); if (first) first.focus(); }
+        triggers.forEach(function (open) {
+            open.setAttribute("aria-controls", form.id || "esign-form");
+            open.addEventListener("click", function (event) {
+                if (!own) event.preventDefault();
+                form.hidden = !form.hidden;
+                triggers.forEach(function (t) { t.setAttribute("aria-expanded", form.hidden ? "false" : "true"); });
+                if (!form.hidden) { var first = form.querySelector("input"); if (first) first.focus(); }
+            });
         });
 
         function fail(res, data) {
@@ -127,7 +133,7 @@
                         list.appendChild(li1); list.appendChild(li2); list.appendChild(li3);
                         steps.appendChild(list);
                         form.hidden = true;
-                        open.hidden = true;
+                        triggers.forEach(function (t) { t.hidden = true; });
                         steps.hidden = false;
                         say("");
                         var sending = false;
@@ -175,7 +181,7 @@
                             else if (event.data === "wrong-data") say("Os dados informados não conferem. Confira o nome e o e-mail.");
                         });
                         form.hidden = true;
-                        open.hidden = true;
+                        triggers.forEach(function (t) { t.hidden = true; });
                         holder.hidden = false;
                         holder.appendChild(frame);
                         say("");
@@ -195,7 +201,7 @@
                                     say("Assinatura concluída. Obrigado!");
                                 });
                                 form.hidden = true;
-                                open.hidden = true;
+                                triggers.forEach(function (t) { t.hidden = true; });
                                 box.hidden = false;
                                 widget.mount(box.id);
                                 say("");

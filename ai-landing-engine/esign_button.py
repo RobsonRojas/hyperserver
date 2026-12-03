@@ -34,7 +34,7 @@ def normalize_state(state: dict) -> dict:
     return {"available": bool(state.get("available", False)), "pages": clean}
 
 
-def render_button(domain: str, available: bool) -> str:
+def render_button(domain: str, available: bool, own_button: bool = True) -> str:
     d = html.escape(domain, quote=True)
     if not available:
         return (f'<section class="esign" {MARKER} data-esign-unavailable>'
@@ -42,7 +42,7 @@ def render_button(domain: str, available: bool) -> str:
                 '<p class="esign-note">A assinatura de documentos ainda não está disponível neste site.</p></section>')
     return (
         f'<section class="esign" {MARKER} data-esign-domain="{d}">'
-        '<button type="button" class="esign-btn" data-esign-open aria-expanded="false" aria-controls="esign-form">Assinar documento</button>'
+        + ('<button type="button" class="esign-btn" data-esign-open aria-expanded="false" aria-controls="esign-form">Assinar documento</button>' if own_button else '') +
         '<form id="esign-form" class="esign-form" data-esign-form hidden novalidate>'
         '<p><label>Nome completo <input name="name" autocomplete="name" required maxlength="200"></label></p>'
         '<p><label>E-mail <input name="email" type="email" autocomplete="email" required maxlength="254"></label></p>'
@@ -91,6 +91,10 @@ _BLOCK_RE = re.compile(r'<section class="esign" data-esign-button\b.*?</section>
 _SCRIPT_RE = re.compile(r'<script src="(?:\.\./)*' + re.escape(SCRIPT) + r'" defer></script>')
 
 
+def _has_trigger(content: str) -> bool:
+    return "data-esign-trigger" in _BLOCK_RE.sub("", content)
+
+
 def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, str]:
     """The same button for an UPLOADED static site, whose HTML is the owner's own file and is edited in place.
 
@@ -100,13 +104,14 @@ def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, 
     returned only when a usable button was placed."""
     if not state or not state.get("pages"):
         return pages
-    block = render_button(domain, bool(state.get("available")))
     out = dict(pages)
     used = False
     for page in state["pages"]:
         content = out.get(page)
         if content is None:
             continue
+        # A button of the owner marked data-esign-trigger opens the form, so the platform's own button is left out.
+        block = render_button(domain, bool(state.get("available")), own_button=not _has_trigger(content))
         content = _SCRIPT_RE.sub("", content)
         slot = re.search(r'<div\s+data-esign-slot\s*></div>', content)
         if _BLOCK_RE.search(content):

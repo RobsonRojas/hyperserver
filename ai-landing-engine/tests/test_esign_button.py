@@ -166,5 +166,38 @@ class StaticSite(unittest.TestCase):
                 site_render.set_crm(site, {"forms": "not a list"})          # still validated
 
 
+class OwnerTrigger(unittest.TestCase):
+    """openspec: esign-trigger-on-existing-button"""
+    STATE = {"available": True, "pages": ["index.html"]}
+    MINE = '<!DOCTYPE html><html><body><main><button id="sign" data-esign-trigger>Assinar procuração</button></main></body></html>'
+    PLAIN = '<!DOCTYPE html><html><body><main><button id="sign">Assinar procuração</button></main></body></html>'
+
+    def run_static(self, html):
+        return esign_button.inject_static("a.example", self.STATE, {"index.html": html})["index.html"]
+
+    def test_without_marker_the_platform_button_stays(self):
+        self.assertIn("data-esign-open", self.run_static(self.PLAIN))
+
+    def test_with_marker_there_is_no_platform_button_but_the_form_stays(self):
+        out = self.run_static(self.MINE)
+        self.assertNotIn("data-esign-open", out)
+        self.assertNotIn("Assinar documento", out)
+        self.assertIn("data-esign-form", out)
+        self.assertIn("Assinar procuração", out)
+
+    def test_marker_added_after_the_block_exists_and_repeating_is_stable(self):
+        first = self.run_static(self.PLAIN)
+        self.assertIn("Assinar documento", first)
+        marked = first.replace('<button id="sign">', '<button id="sign" data-esign-trigger>')
+        second = self.run_static(marked)
+        self.assertNotIn("Assinar documento", second)
+        self.assertEqual(second.count("data-esign-button"), 1)
+        self.assertEqual(self.run_static(second), second)
+
+    def test_the_marker_inside_the_platform_block_does_not_count(self):
+        self.assertTrue(esign_button._has_trigger(self.MINE))
+        self.assertFalse(esign_button._has_trigger('<section class="esign" data-esign-button>data-esign-trigger</section>'))
+
+
 if __name__ == "__main__":
     unittest.main()
