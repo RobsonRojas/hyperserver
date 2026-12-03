@@ -71,7 +71,11 @@ function wsUrl() {
 
   if (scenario.setup) {
     await go("/crm/" + scenario.setup.domain, "!!document.querySelector('[data-testid=crm-screen]')", "crm screen");
-    await click('[data-tab="forms"]');
+    // The screen can still be loading the site's data when it first appears, and that reload resets the tab: click until it sticks.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await click('[data-tab="forms"]');
+      if (await waitFor("!!document.querySelector('[data-testid=crm-forms]')", "forms tab", 1500).then(() => true, () => false)) break;
+    }
     await waitFor("!!document.querySelector('[data-testid=crm-forms]')", "forms tab");
     out.steps.setup_visible = await waitFor("!!document.querySelector('[data-testid=crm-triagem-setup]')", "triagem box").then(() => true);
     out.steps.setup_text = await evaluate("document.querySelector('[data-testid=crm-triagem-setup]').innerText");
