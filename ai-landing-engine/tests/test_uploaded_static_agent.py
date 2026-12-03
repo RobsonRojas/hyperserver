@@ -44,6 +44,34 @@ class TestUploadedStaticAgent(unittest.TestCase):
     def test_detects_uploaded_static_site(self):
         self.assertTrue(site_agent.is_uploaded_static_site(self.site_dir))
 
+    def test_two_quoted_phrases_without_a_replace_verb_are_not_a_literal_replacement(self):
+        # 'o botão "A" deve substituir o botão "B"': "A" is the NEW text. Never swap it for "B".
+        with self.assertRaises(site_agent.CustomizationError):
+            site_agent._apply_static_deterministic(self.site_dir, 'O botão "Old title" deve substituir a função do botão "New title"')
+        with open(os.path.join(self.site_dir, "index.html"), encoding="utf-8") as fh:
+            self.assertIn("Old title", fh.read())
+
+    def test_explicit_replace_verbs_with_por_or_para_still_work(self):
+        site_agent._apply_static_deterministic(self.site_dir, 'Troque o título "Old title" para "New title"')
+        with open(os.path.join(self.site_dir, "index.html"), encoding="utf-8") as fh:
+            self.assertIn("New title", fh.read())
+
+    def test_text_inside_the_platform_esign_button_is_not_editable_by_the_agent(self):
+        import esign_button
+        path = os.path.join(self.site_dir, "index.html")
+        with open(path, encoding="utf-8") as fh:
+            html = fh.read()
+        html = html.replace("</body>", esign_button.render_button("d.example", True) + "</body>", 1) if "</body>" in html else html + esign_button.render_button("d.example", True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            site_agent.replace_in_uploaded_file(self.site_dir, "index.html", "Assinar documento</button><form", "x")
+        self.assertIn("botão de assinatura", str(ctx.exception))
+        with self.assertRaises(site_agent.CustomizationError):
+            site_agent.replace_in_uploaded_file(self.site_dir, "index.html", "Assinar documento", "Assinar procuração")
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), html)
+
     def test_replaces_text_and_preserves_other_file(self):
         result = site_agent.apply_instruction(
             self.site_dir,

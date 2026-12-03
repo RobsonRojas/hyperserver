@@ -37,6 +37,7 @@ if ENGINE_DIR not in sys.path:
 
 import release_store  # noqa: E402
 import site_render  # noqa: E402
+import esign_button  # noqa: E402
 import llm_adapter  # noqa: E402
 import site_upload_validator  # noqa: E402
 
@@ -434,6 +435,13 @@ def replace_in_uploaded_file(site_dir: str, relpath: str, old: str, new: str, co
     text = files[relpath]
     if not old or old not in text:
         raise not_understood(NOT_FOUND_HINT)
+    # The e-signature button is the platform's own block: it is rewritten whenever the signature setting changes, and a
+    # replacement that straddles its edges (an AI picked a long span) leaves half of it behind on the page.
+    start = text.find(old)
+    for block in esign_button._BLOCK_RE.finditer(text):
+        if start < block.end() and start + len(old) > block.start():
+            raise not_understood("esse trecho faz parte do botão de assinatura, que a plataforma gerencia; "
+                                 "para mudá-lo use as configurações de assinatura do site", specific=True)
     occurrences = text.count(old)
     if occurrences > 1:
         # Replacing "the first one" on a big page can change the wrong place without anyone noticing.
@@ -450,11 +458,19 @@ def replace_in_uploaded_file(site_dir: str, relpath: str, old: str, new: str, co
     return result
 
 
+STATIC_REPLACE_RE = re.compile(
+    r'^\s*(?:substitua|substituir|troque|trocar|mude|mudar|altere|alterar|replace|change)\b[^"“]*["“](.+?)["”]\s*(?:por|para|with|to|->|→)\s*["“](.+?)["”]',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 def _apply_static_deterministic(site_dir: str, text: str) -> dict:
     low = text.lower()
-    quoted = re.findall(r'["“](.+?)["”]', text)
-    if len(quoted) >= 2:
-        old, new = quoted[0], quoted[1]
+    # Only an explicit "<verb> "old" por "new"" is a literal replacement. Two quoted phrases alone are not: in
+    # 'o botão "A" deve substituir o botão "B"' the first one is the NEW text, so guessing would do the opposite.
+    pair = STATIC_REPLACE_RE.search(text)
+    if pair:
+        old, new = pair.group(1), pair.group(2)
         files = _static_allowed_files(site_dir)
         matches = [(rel, content) for rel, content in files.items() if old in content]
         if len(matches) != 1:
