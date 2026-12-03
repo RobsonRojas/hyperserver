@@ -37,6 +37,7 @@ class Stub(BaseHTTPRequestHandler):
     docs: dict = {}
     refused_signer: set = set()
     seen_auth: list = []
+    last_body: dict = {}
     fail_create = False
     counter = 0
 
@@ -52,7 +53,7 @@ class Stub(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        json.loads(self.rfile.read(n))
+        Stub.last_body = json.loads(self.rfile.read(n))
         Stub.seen_auth.append(self.headers.get("Authorization"))
         if Stub.fail_create or self.headers.get("Authorization") != "Bearer " + TOKEN:
             return self._send(500, {"detail": "boom " + TOKEN})
@@ -671,6 +672,21 @@ class EsignTests(CrmBase):
         Stub.seen_auth.clear()
         self.assertEqual(self.request(token, domain, record)[0], 201)
         self.assertEqual(Stub.seen_auth, ["Bearer " + TOKEN])
+
+    def test_30b_zapsign_documents_can_be_refused_by_the_signer(self):
+        token, domain, record = self.mk()
+        self.assertEqual(self.request(token, domain, record)[0], 201)
+        self.assertIs(Stub.last_body.get("allow_refuse_signature"), True)
+
+    def test_32b_a_document_the_provider_marks_recusado_ends_the_request(self):
+        """The real sandbox answers status "recusado" (the signer stays "link-opened") after a refusal."""
+        token, domain, record = self.mk()
+        self.request(token, domain, record)
+        doc = self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
+        Stub.docs[doc] = "recusado"
+        self.assertEqual(self.webhook(domain, doc)[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "refused")
+        self.assertEqual(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ?", (domain,)), [])
 
     def test_32_a_refusing_signer_ends_the_request(self):
         token, domain, record = self.mk()

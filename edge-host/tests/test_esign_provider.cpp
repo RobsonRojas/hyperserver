@@ -22,6 +22,11 @@ int main() {
     EXPECT_TRUE(zapsign_state(json{{"status", "refused"}}) == "refused");
     EXPECT_TRUE(zapsign_state(json{{"status", "canceled"}}) == "refused");
     EXPECT_TRUE(zapsign_state(json{{"status", "expired"}}) == "expired");
+    // as the real sandbox answered after a refusal made through POST /refuse/ (the signer stayed "link-opened")
+    EXPECT_TRUE(zapsign_state(json{{"status", "recusado"}, {"rejected_reason", "x"}, {"signers", json::array({json{{"status", "link-opened"}}})}}) == "refused");
+    EXPECT_TRUE(zapsign_state(json{{"status", "Recusado"}}) == "refused" && zapsign_state(json{{"status", "cancelado"}}) == "refused");
+    EXPECT_TRUE(zapsign_state(json{{"status", "assinado"}}) == "signed" && zapsign_state(json{{"status", "expirado"}}) == "expired");
+    EXPECT_TRUE(zapsign_state(json{{"status", "pending"}, {"signers", json::array({json{{"status", "link-opened"}}})}}) == "pending");
     EXPECT_TRUE(zapsign_state(json{{"status", "weird"}}) == "pending");     // unknown stays pending
     EXPECT_TRUE(zapsign_state(json::object()) == "pending");
     EXPECT_TRUE(zapsign_state(json{{"status", 7}}) == "pending");           // wrong type

@@ -276,7 +276,9 @@ inline json zapsign_call(const std::string& command, const json& p, std::string&
     };
     if (command == "create") {
         json signer = p.value("signer", json::object());
-        json body = {{"name", p.value("name", "Documento")}, {"base64_pdf", p.value("pdf_b64", "")}, {"lang", "pt-br"},
+        // allow_refuse_signature: without it the signing page has no way to refuse (seen in the real sandbox), and a visitor who does
+        // not want to sign could only leave the request pending forever.
+        json body = {{"name", p.value("name", "Documento")}, {"base64_pdf", p.value("pdf_b64", "")}, {"lang", "pt-br"}, {"allow_refuse_signature", true},
                      {"signers", json::array({json{{"name", signer.value("name", "")}, {"email", signer.value("email", "")}, {"auth_mode", "assinaturaTela"}}})}};
         esign_http::Headers h = auth;
         h.push_back({"Content-Type", "application/json"});

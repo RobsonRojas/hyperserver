@@ -35,15 +35,16 @@ inline std::string str_at(const json& j, const char* key) {
     return it != j.end() && it->is_string() ? it->get<std::string>() : "";
 }
 
-// ZapSign document -> request state. The docs list only "pending" and "signed" for the document; a refusal (event
-// doc_refused) may show up on a signer instead, so a refusing signer also ends the request. Anything unknown stays
-// pending, the safe side: a pending request is asked about again, a wrong final state never comes back.
+// ZapSign document -> request state. Seen in the real sandbox: "pending", "signed" and, after a refusal or a cancellation,
+// "recusado" (Portuguese, with `rejected_reason` filled in) while the signer stays "link-opened". The English spellings and a
+// refusing signer are kept as well. Anything unknown stays pending, the safe side: a pending request is asked about again, a
+// wrong final state never comes back.
 inline std::string zapsign_state(const json& doc) {
     std::string raw = lower(str_at(doc, "status"));
     std::string state = "pending";
-    if (raw == "signed") state = "signed";
-    else if (raw == "refused" || raw == "canceled" || raw == "cancelled") state = "refused";
-    else if (raw == "expired") state = "expired";
+    if (raw == "signed" || raw == "assinado") state = "signed";
+    else if (raw == "refused" || raw == "recusado" || raw == "canceled" || raw == "cancelled" || raw == "cancelado") state = "refused";
+    else if (raw == "expired" || raw == "expirado") state = "expired";
     if (state == "pending" && doc.contains("signers") && doc["signers"].is_array()) {
         for (const json& s : doc["signers"]) {
             std::string st = lower(str_at(s, "status"));

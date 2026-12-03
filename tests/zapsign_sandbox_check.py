@@ -24,9 +24,7 @@ import unittest
 import urllib.request
 
 from tests.test_crm import BINARY, call, crm_token, page_for, start_edge, stop_edge
-from tests.test_esign import EsignTests
-
-PORT = int(os.environ.get("TEST_ZAPSIGN_SANDBOX_PORT", "18590"))
+from tests.test_esign import PORT, EsignTests   # the helpers of the suite talk to this port, so the edge runs on it too
 
 
 def one_page_pdf(text="Procuracao de teste (sandbox)"):
@@ -92,7 +90,6 @@ class Sandbox(EsignTests):
         return {"status": doc.get("status"), "has_signed_file": bool(doc.get("signed_file")), "signers": signers, "doc_keys": sorted(doc.keys())}
 
     def test_flow(self):
-        global PORT
         token, domain = self.owner_site()
         self.enable(token, domain)
         form = self.create_form(token, domain)
@@ -123,8 +120,17 @@ class Sandbox(EsignTests):
         print("[2] document read back directly ->", json.dumps(self.shape(self.direct(doc_token)), ensure_ascii=False))
         print("[2] state in the edge:", self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0])
 
+        if os.environ.get("REFUSE_VIA_API"):
+            # The company side refuses the document (POST /refuse/), as the owner could: no person needed. It also shows what the
+            # provider's own answer looks like afterwards (status "recusado", the signer stays "link-opened").
+            req = urllib.request.Request("https://sandbox.api.zapsign.com.br/api/v1/refuse/", method="POST",
+                                         data=json.dumps({"doc_token": doc_token, "rejected_reason": "teste de recusa no sandbox", "notify_signer": False}).encode(),
+                                         headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                print("[2b] refused through the API -> HTTP", resp.status)
         wait = int(os.environ.get("ZAPSIGN_WAIT_SECONDS", "900"))
-        print(f"[3] open the link and {'REFUSE' if os.environ.get('REFUSE') else 'SIGN'} the document; waiting up to {wait} s ...", flush=True)
+        if not os.environ.get("REFUSE_VIA_API"):
+            print(f"[3] open the link and {'REFUSE' if os.environ.get('REFUSE') else 'SIGN'} the document; waiting up to {wait} s ...", flush=True)
         deadline = time.time() + wait
         last = ""
         while time.time() < deadline:
@@ -140,7 +146,7 @@ class Sandbox(EsignTests):
         state = self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
         attachments = [r[0] for r in self.rows("SELECT kind FROM crm_attachments WHERE site_domain = ?", (domain,))]
         print("[4] final edge state:", state, "| attachments:", attachments)
-        if os.environ.get("REFUSE"):
+        if os.environ.get("REFUSE") or os.environ.get("REFUSE_VIA_API"):
             self.assertEqual(state, "refused", "a refusal at the sandbox must end the request as refused")
         else:
             self.assertEqual(state, "signed")
