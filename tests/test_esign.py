@@ -457,7 +457,7 @@ class EsignTests(CrmBase):
         threading.Thread(target=cls.ds_stub.serve_forever, daemon=True).start()
         cls.workdir = tempfile.mkdtemp(prefix="esign-")
         cls.log = os.path.join(cls.workdir, "edge.log")
-        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_API_BASE_DOCUSIGN": f"http://127.0.0.1:{DS_STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
+        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_API_BASE_DOCUSIGN": f"http://127.0.0.1:{DS_STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "LEAD_RETENTION_INTERVAL_SECONDS": "3600", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
         cls.addClassCleanup(stop_edge, cls.proc)
         _, login = call("POST", "/api/login", {"username": ADMIN[0], "password": ADMIN[1]}, port=PORT)
         cls.admin = login["token"]

@@ -1156,7 +1156,22 @@ inline void crm_tick(store::Handle db) {
         long long removed = crm::purge_expired(db, domain);
         if (removed > 0) crm::audit(db, "system", "system", "crm_retention", domain, "", "ok", "", "removed=" + std::to_string(removed));
     }
-    esign_reconcile(db);
+}
+
+// The e-signature safety net runs on its own cadence: crm_tick is hourly (retention), which made a lost webhook cost up to an
+// hour instead of ESIGN_RECONCILE_SECONDS. The tick is at most 30 s, and never longer than the reconcile interval itself.
+inline void esign_tick(store::Handle db) {
+    static long long last = 0;
+    static const long long every = [] {
+        const char* v = std::getenv("ESIGN_RECONCILE_SECONDS");
+        long long n = v && *v ? std::atoll(v) : 600;
+        if (n < 1) n = 600;
+        return n < 30 ? n : 30LL;
+    }();
+    long long now = api::now_epoch();
+    if (now - last < every) return;
+    last = now;
+    if (crm::active()) esign_reconcile(db);
 }
 
 // Called when a site is deleted: its CRM data and keys go with it, the audit entries stay.

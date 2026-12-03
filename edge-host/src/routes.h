@@ -46,6 +46,7 @@ namespace routes {
 // Defined in crm_routes.h (included before handle_api); used earlier by the site delete handler and the runner tick.
 inline void crm_erase_site_data(const std::string& domain, const std::string& actor, const std::string& role);
 inline void crm_tick(store::Handle db);
+inline void esign_tick(store::Handle db);
 
 using api::json;
 
@@ -3631,6 +3632,7 @@ inline void lead_worker_tick(store::Handle db) {
             long long n = v ? std::atoll(v) : 3600;
             return n > 0 ? n : 3600LL;
         }();
+        esign_tick(db);  // lost-webhook safety net of the e-signature module, on its own short cadence
         if (now - last_retention >= retention_every) {
             last_retention = now;
             long long removed = run_lead_retention(db);
