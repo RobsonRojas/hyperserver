@@ -210,6 +210,55 @@ class ContentEditorTests(unittest.TestCase):
         self.assertEqual(source, "editor")
         self.assertNotIn("Auditado", fields_json)
 
+    # ---- sites created by uploading files have no structured content (openspec: fix-content-editor-on-uploaded-sites) ----
+
+    UPLOADED_PAGE = "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>Enviado</title></head><body><main><h1>Enviado por upload</h1></main></body></html>"
+
+    def uploaded_owner(self):
+        username = "up" + uuid.uuid4().hex[:10]
+        call("POST", "/api/register", {"username": username, "password": "senha12345", "email": username + "@example.test",
+                                       "consent": True, "privacy_accepted": True})
+        token = call("POST", "/api/login", {"username": username, "password": "senha12345"})[1]["token"]
+        status, data = call("POST", "/api/sites/upload", {"name": "Upload " + username, "files": [{"path": "index.html", "content": self.UPLOADED_PAGE}]}, token)
+        self.assertEqual(status, 201, data)
+        domain = data["site"]["domain"]
+        self.created.append(domain)
+        return token, domain
+
+    def test_uploaded_site_content_is_a_409_not_a_server_error(self):
+        token, domain = self.uploaded_owner()
+        before = fetch_page(domain)[1]
+        status, data = call("GET", f"/api/sites/{domain}/content", token=token)
+        self.assertEqual(status, 409, data)                      # was 500 "content is not available"
+        self.assertEqual(data["code"], "no-structured-content")
+        self.assertNotIn(OUTPUT, json.dumps(data))               # fixed phrase: no paths or internals
+        status, data = call("PUT", f"/api/sites/{domain}/content", {"version": 1, "content": {"site": {"title": "Novo"}}}, token)
+        self.assertEqual(status, 409, data)
+        status, data = call("POST", f"/api/sites/{domain}/content/preview", {"version": 1, "content": {"site": {"title": "Novo"}}}, token)
+        self.assertEqual(status, 409, data)
+        self.assertEqual(fetch_page(domain)[1], before)          # the files are untouched
+
+    def test_template_site_whose_page_lost_its_data_block_is_also_a_409(self):
+        token, domain = self.owner("salon", "Sem Dados")
+        index = os.path.join(OUTPUT, domain, "index.html")
+        with open(index, encoding="utf-8") as fh:
+            html = fh.read()
+        import re
+        with open(index, "w", encoding="utf-8") as fh:
+            fh.write(re.sub(r'<script id="site-data">.*?</script>', "", html, flags=re.S))
+        status, data = call("GET", f"/api/sites/{domain}/content", token=token)
+        self.assertEqual(status, 409, data)                      # the engine says "no embedded data" (exit 3), the edge maps it
+
+    def test_template_site_content_still_works(self):
+        token, domain = self.owner("salon", "Segue Funcionando")
+        self.assertIn("version", self.content(token, domain))
+
+    def test_site_list_tells_the_panel_which_sites_have_structured_content(self):
+        token, domain = self.uploaded_owner()
+        sites = call("GET", "/api/sites", token=token)[1]
+        items = sites["sites"] if isinstance(sites, dict) else sites
+        self.assertEqual([s["customization_mode"] for s in items if s["domain"] == domain], ["uploaded-static"])
+
 
 if __name__ == "__main__":
     unittest.main()

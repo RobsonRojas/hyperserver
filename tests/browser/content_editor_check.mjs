@@ -96,6 +96,23 @@ async function main() {
   check("cor curta aparece expandida no seletor", shortShown);
   check("cor curta não marca alterações ao abrir", !(await evaluate(hasText("Há alterações não salvas"))));
 
+  // A site created by uploading files has no structured content (openspec: fix-content-editor-on-uploaded-sites): the list offers the
+  // AI instead of the field editor, and the editor route explains itself instead of showing a "content is not available" banner.
+  const uploadedSite = await api("/api/sites/upload", { name: "Editor Upload", files: [{ path: "index.html", content: "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>Up</title></head><body><main><h1>Enviado</h1></main></body></html>" }] }, token);
+  const uploadedDomain = uploadedSite.data.site.domain;
+  check("site de upload criado (pré-condição)", uploadedSite.status === 201, JSON.stringify(uploadedSite.data).slice(0, 100));
+  await evaluate("location.hash = '#/sites'");
+  await waitFor(evaluate, `!!document.querySelector('a[href="#/site/${uploadedDomain}"]')`, 10000);
+  const rowLinks = await evaluate(`(() => { const li = [...document.querySelectorAll('li')].find(x => x.innerText.includes(${JSON.stringify(uploadedDomain)})); return li ? [...li.querySelectorAll('a')].map(a => a.innerText.trim()) : null; })()`);
+  check("lista: site de upload mostra \"Editar com IA\" e não \"Editar conteúdo\"", Array.isArray(rowLinks) && rowLinks.includes("Editar com IA") && !rowLinks.includes("Editar conteúdo"), JSON.stringify(rowLinks));
+  const templateRowLinks = await evaluate(`(() => { const li = [...document.querySelectorAll('li')].find(x => x.innerText.includes(${JSON.stringify(shortDomain)})); return li ? [...li.querySelectorAll('a')].map(a => a.innerText.trim()) : null; })()`);
+  check("lista: site de template continua com \"Editar conteúdo\"", Array.isArray(templateRowLinks) && templateRowLinks.includes("Editar conteúdo") && !templateRowLinks.includes("Editar com IA"), JSON.stringify(templateRowLinks));
+  await evaluate(`location.hash = '#/editor/${uploadedDomain}'`);
+  const explained = await waitFor(evaluate, `!!document.querySelector('[data-testid="editor-unavailable"]')`, 10000);
+  check("rota do editor de um site de upload explica e oferece a IA", explained);
+  check("rota do editor de um site de upload não mostra faixa de erro", !(await evaluate(hasText("content is not available"))) && !(await evaluate(hasText("no structured content"))));
+  check("o link da explicação leva à tela do site", (await evaluate(`document.querySelector('[data-testid="editor-unavailable-ai"]')?.getAttribute('href')`)) === "#/site/" + uploadedDomain);
+
   // A published real-estate site viewed under /site/<domain>/ (the panel's path prefix) must load its stylesheet and images
   // (openspec: fix-site-asset-urls-under-path-prefix). Done before any editor is dirty, then back to the panel.
   const estate = await api("/api/sites", { name: "Imob UI", template: "real-estate" }, token);

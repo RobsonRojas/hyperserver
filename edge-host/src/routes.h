@@ -1332,10 +1332,22 @@ bool content_site_for(Storage& db, int sock, const User& user, const std::string
     return true;
 }
 
+// A site created by uploading files has no structured content (the editor's data block lives only in template pages).
+// That is a state of the site, not a server failure: answer 409 with a fixed message (openspec: fix-content-editor-on-uploaded-sites).
+inline void reply_no_structured_content(int sock) {
+    api::send_json(sock, "409 Conflict",
+                   json{{"error", "this site has no structured content to edit (it was uploaded as files); edit it through its files or the AI"},
+                        {"code", "no-structured-content"}});
+}
+
 template <class Storage>
 void handle_content_get(Storage& db, int sock, const User& user, const std::string& domain) {
     UserSite site{};
     if (!content_site_for(db, sock, user, domain, site)) return;
+    if (customization_mode(site) != "template") {
+        reply_no_structured_content(sock);
+        return;
+    }
     std::string engine = api::engine_dir();
     if (engine.empty()) {
         api::error(sock, 500, "site engine is not available");
@@ -1350,6 +1362,10 @@ void handle_content_get(Storage& db, int sock, const User& user, const std::stri
         result = json::parse(out);
     } catch (...) {
         rc = -1;
+    }
+    if (rc == 3) {  // the page carries no embedded data: not applicable, not a failure
+        reply_no_structured_content(sock);
+        return;
     }
     if (rc != 0) {
         api::error(sock, 500, "content is not available");
@@ -1376,6 +1392,10 @@ void handle_content_put(Storage& db, int sock, const User& user, const std::stri
     }
     UserSite site{};
     if (!content_site_for(db, sock, user, domain, site)) return;
+    if (customization_mode(site) != "template") {
+        reply_no_structured_content(sock);
+        return;
+    }
     if (!api::rate_limit_allow("content-write:" + std::to_string(user.id))) {
         api::send_json(sock, "429 Too Many Requests", json{{"error", "too many content changes, slow down"}});
         return;
@@ -1436,6 +1456,10 @@ void handle_content_put(Storage& db, int sock, const User& user, const std::stri
     }
     if (rc == 2 && result.contains("errors")) {
         api::send_json(sock, "422 Unprocessable Entity", json{{"errors", result["errors"]}});
+        return;
+    }
+    if (rc == 3) {
+        reply_no_structured_content(sock);
         return;
     }
     if (rc != 0) {
@@ -1538,6 +1562,10 @@ void handle_content_preview(Storage& db, int sock, const User& user, const std::
     }
     UserSite site{};
     if (!content_site_for(db, sock, user, domain, site)) return;
+    if (customization_mode(site) != "template") {
+        reply_no_structured_content(sock);
+        return;
+    }
     if (!api::rate_limit_allow("content-preview:" + std::to_string(user.id), content_preview_rate_scale())) {
         api::send_json(sock, "429 Too Many Requests", json{{"error", "too many content changes, slow down"}});
         return;
@@ -1582,6 +1610,11 @@ void handle_content_preview(Storage& db, int sock, const User& user, const std::
     if (rc == 2 && result.contains("errors")) {
         std::filesystem::remove_all(dir, ec);
         api::send_json(sock, "422 Unprocessable Entity", json{{"errors", result["errors"]}});
+        return;
+    }
+    if (rc == 3) {
+        std::filesystem::remove_all(dir, ec);
+        reply_no_structured_content(sock);
         return;
     }
     if (rc != 0) {

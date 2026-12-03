@@ -209,7 +209,8 @@
                             <p class="text-gray-500 text-sm">{{ templateTitle(site.template) }} · {{ site.domain }}</p>
                         </div>
                         <div class="flex gap-3">
-                            <a :href="'#/editor/' + site.domain" class="text-blue-600 hover:underline text-sm">Editar conteúdo</a>
+                            <a v-if="site.customization_mode === 'template'" :href="'#/editor/' + site.domain" class="text-blue-600 hover:underline text-sm">Editar conteúdo</a>
+                            <a v-else :href="'#/site/' + site.domain" class="text-blue-600 hover:underline text-sm" data-testid="site-edit-ai">Editar com IA</a>
                             <a :href="'#/site/' + site.domain" class="text-blue-600 hover:underline text-sm">Abrir</a>
                             <button @click="openTransfer(site)" class="text-blue-600 hover:underline text-sm" data-testid="site-transfer-open">Transferir site</button>
                             <button @click="deleteSite(site)" class="text-red-600 hover:underline text-sm">Excluir</button>
@@ -230,7 +231,12 @@
                         <a v-if="editor" :href="'#/site/' + editor.domain" class="text-gray-600 hover:underline">Voltar ao site</a>
                     </div>
                 </div>
-                <div v-if="!editor" class="text-gray-600">Carregando…</div>
+                <div v-if="editorUnavailable" class="border rounded p-4 text-sm text-gray-700" data-testid="editor-unavailable">
+                    <p class="font-semibold mb-1">Este site não tem conteúdo estruturado.</p>
+                    <p class="mb-2">Ele foi enviado como arquivos, então o editor de campos não se aplica. Para alterá-lo, use a edição por IA na tela do site.</p>
+                    <a :href="'#/site/' + editorUnavailable" class="text-blue-600 hover:underline" data-testid="editor-unavailable-ai">Editar com IA</a>
+                </div>
+                <div v-else-if="!editor" class="text-gray-600">Carregando…</div>
                 <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-6">
                     <form @submit.prevent="saveEditor" class="space-y-6" novalidate>
                         <div v-if="editorDirty" class="text-amber-700 text-sm">Há alterações não salvas.</div>
@@ -483,7 +489,7 @@
                     </div>
                     <div class="flex gap-3 text-sm">
                         <a :href="'/site/' + currentSite.domain + '/index.html'" target="_blank" class="text-blue-600 hover:underline">Abrir em nova aba</a>
-                        <a :href="'#/editor/' + currentSite.domain" class="text-blue-600 hover:underline">Editar conteúdo</a>
+                        <a v-if="currentSite.customization_mode === 'template'" :href="'#/editor/' + currentSite.domain" class="text-blue-600 hover:underline">Editar conteúdo</a>
                         <button @click="openTransfer(currentSite)" class="text-blue-600 hover:underline" data-testid="site-transfer-open">Transferir site</button>
                         <a href="#/sites" class="text-gray-600 hover:underline">Voltar aos sites</a>
                     </div>
@@ -1686,6 +1692,7 @@ const app = createApp({
 
         // ---------------- content editor (add-site-content-editor) ----------------
         const editor = ref(null)
+        const editorUnavailable = ref('')   // domain of an uploaded site opened in the structured editor
         const editorDirty = computed(() => !!editor.value && JSON.stringify(editor.value.model) !== editor.value.original)
         const getByPath = (obj, path) => path.replace(/\[(\d+)\]/g, '.$1').split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj)
         const setByPath = (obj, path, value) => {
@@ -1723,7 +1730,13 @@ const app = createApp({
             return section ? section.fields.filter(f => f.name !== 'id') : []
         }
         const loadEditor = async (domain) => {
+            editorUnavailable.value = ''
             const result = await api('/api/sites/' + encodeURIComponent(domain) + '/content')
+            if (result.status === 409 && result.data && result.data.code === 'no-structured-content') {
+                editor.value = null
+                editorUnavailable.value = domain     // explain instead of showing an error banner
+                return
+            }
             if (!result.ok) { handleFailure(result); if (result.status === 404) view.value = 'sites'; return }
             const model = JSON.parse(JSON.stringify(result.data.content))
             editor.value = { domain, version: result.data.version, descriptor: result.data.descriptor, model,
@@ -2404,7 +2417,7 @@ const app = createApp({
             login, register, requestRecovery, resetPassword, logout, saveProfile, changePassword,
             transfer, openTransfer, closeTransfer, requestTransfer, confirmTransfer, cancelTransfer,
             loadSites, loadDomains, addDomain, removeDomain, createSite, deleteSite, openSite, sendInstruction, exportData, deleteAccount,
-            editor, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
+            editor, editorUnavailable, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
             adminReview, resolveReferral,
             crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,

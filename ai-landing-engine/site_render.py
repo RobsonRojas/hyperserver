@@ -129,10 +129,14 @@ def embed_data(data: dict) -> str:
     return f'<script id="site-data">window.SITE_DATA = {DATA_START}{payload}{DATA_END};</script>'
 
 
+class NoEmbeddedData(ValueError):
+    """The page carries no structured site data (e.g. a site created by uploading static files)."""
+
+
 def extract_data(html_text: str) -> dict:
     match = DATA_RE.search(html_text)
     if not match:
-        raise ValueError("embedded site data not found in page")
+        raise NoEmbeddedData("embedded site data not found in page")
     return json.loads(match.group(1))
 
 

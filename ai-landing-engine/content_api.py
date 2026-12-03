@@ -334,7 +334,7 @@ def apply_content(site_dir: str, payload: dict) -> dict:
     """Validates and writes the editable content. Only affected pages are regenerated."""
     meta = site_render.read_site_meta(site_dir)
     if not meta.get("template"):
-        raise ContentError({"site": "o site não tem metadados de template para renderizar"})
+        raise site_render.NoEmbeddedData("site has no template metadata")
     current = site_render.read_site_data(site_dir)
     updated = _validate_and_merge(current, payload.get("content", payload))
 
@@ -373,6 +373,10 @@ def _cli(argv: list[str]) -> int:
     except (json.JSONDecodeError, jsonschema.ValidationError):
         print(json.dumps({"error": "payload inválido"}, ensure_ascii=False))
         return 2
+    except site_render.NoEmbeddedData:
+        # Not a failure: the site simply has no structured content to edit (the edge answers 409).
+        print(json.dumps({"error": "no-structured-content"}, ensure_ascii=False))
+        return 3
     except Exception:
         # Internal details stay out of the response; the edge logs only the exit code.
         print(json.dumps({"error": "erro interno"}, ensure_ascii=False))

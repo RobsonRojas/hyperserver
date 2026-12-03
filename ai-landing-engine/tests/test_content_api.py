@@ -190,6 +190,30 @@ class CliTests(ContentApiCase):
         self.assertEqual(code, 2)
         self.assertIn('"payload inválido"', out)
 
+    def plain_site(self):
+        import tempfile
+        d = tempfile.mkdtemp(prefix="plain_site_")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with open(os.path.join(d, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write("<!doctype html><html><body><h1>Enviado por upload</h1></body></html>")
+        return d
+
+    def test_site_without_embedded_data_exits_3_not_internal_error(self):
+        # An uploaded static site has no structured data: that is "not applicable", not a failure.
+        site = self.plain_site()
+        for argv, stdin in ((["read", site], ""), (["apply", site], '{"content":{"site":{"title":"x"}}}')):
+            code, out = self.run_cli(argv, stdin)
+            self.assertEqual(code, 3, out)
+            self.assertIn('"no-structured-content"', out)
+            self.assertNotIn("erro interno", out)
+
+    def test_a_real_failure_stays_a_generic_internal_error(self):
+        with mock.patch.object(content_api, "read_content", side_effect=RuntimeError("secret detail /srv/x")):
+            code, out = self.run_cli(["read", self.site])
+        self.assertEqual(code, 1)
+        self.assertIn("erro interno", out)
+        self.assertNotIn("secret detail", out)
+
 
 if __name__ == "__main__":
     unittest.main()
