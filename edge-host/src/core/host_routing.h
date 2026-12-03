@@ -142,7 +142,14 @@ inline bool is_panel_page(const std::string& p) { return p == "/" || p == "/admi
 inline bool is_compliance_route(const std::string& p) {
     return p == "/abuse/report" || p == "/report.js" || p == "/privacy";
 }
-inline bool is_public_site_route(const std::string& p) { return starts(p, "/forms/") || starts(p, "/crm/") || is_compliance_route(p); }
+// The e-signature button of a site calls /api/esign/<domain>/... (token, request, document and upload of the gov.br steps) from the
+// site's own host. The provider webhook (/api/esign/webhook/...) is NOT a site route: it is called on the platform's user host.
+inline bool is_esign_button_route(const std::string& p) {
+    return starts(p, "/api/esign/") && !starts(p, "/api/esign/webhook/") && p.find("..") == std::string::npos;
+}
+inline bool is_public_site_route(const std::string& p) {
+    return starts(p, "/forms/") || starts(p, "/crm/") || is_esign_button_route(p) || is_compliance_route(p);
+}
 
 inline bool route_allowed(Surface s, const std::string& path) {
     switch (s) {

@@ -100,6 +100,15 @@ void routes() {
     EXPECT_TRUE(route_allowed(Surface::Site, "/"));
     EXPECT_TRUE(route_allowed(Surface::Site, "/index.html"));
     EXPECT_TRUE(route_allowed(Surface::Site, "/forms/abc"));
+    // the e-signature button works from a site's own host; the provider webhook and the rest of /api/ do not
+    EXPECT_TRUE(route_allowed(Surface::Site, "/api/esign/meu-site-u1/token"));
+    EXPECT_TRUE(route_allowed(Surface::Site, "/api/esign/meu-site-u1/request"));
+    EXPECT_TRUE(route_allowed(Surface::Site, "/api/esign/meu-site-u1/document.0123"));
+    EXPECT_TRUE(route_allowed(Surface::Site, "/api/esign/meu-site-u1/upload.0123"));
+    EXPECT_FALSE(route_allowed(Surface::Site, "/api/esign/webhook/meu-site-u1/abcd"));
+    EXPECT_FALSE(route_allowed(Surface::Site, "/api/esign"));
+    EXPECT_FALSE(route_allowed(Surface::Site, "/api/esigns/x"));
+    EXPECT_FALSE(route_allowed(Surface::Site, "/api/esign/../me"));
     EXPECT_TRUE(route_allowed(Surface::Site, "/abuse/report"));
     EXPECT_TRUE(route_allowed(Surface::Site, "/privacy"));
 
