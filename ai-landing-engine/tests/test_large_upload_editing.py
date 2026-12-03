@@ -109,6 +109,24 @@ class LargeUploadEditing(unittest.TestCase):
         self.assertIn("2 vezes", str(ctx.exception))
         self.assertEqual(self.read(), before)
 
+    def test_a_repeated_text_keeps_its_specific_message_when_the_ai_finds_nothing_to_do(self):
+        # "troque "Assinar" por "Firmar"" is ambiguous; the AI, consulted next, answers noop. The owner must hear "2 vezes", not "not found".
+        self.write("index.html", page(TITLE + "<p>Assinar</p><p>Assinar</p>"))
+        before = self.read()
+        with mock.patch.object(llm_adapter, "_http_post", return_value=anthropic_tool_use("noop", {"reason": "ambíguo"})):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, 'troque "Assinar" por "Firmar"')
+        self.assertEqual(ctx.exception.code, "not_understood")
+        self.assertIn("2 vezes", str(ctx.exception))
+        self.assertNotIn("Cite o texto exato", str(ctx.exception))
+        self.assertEqual(self.read(), before)
+
+    def test_a_missing_text_still_gets_the_generic_hint_when_the_ai_finds_nothing(self):
+        with mock.patch.object(llm_adapter, "_http_post", return_value=anthropic_tool_use("noop", {"reason": "x"})):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, 'troque "frase que não existe" por "x"')
+        self.assertIn("Cite o texto exato", str(ctx.exception))
+
     def test_a_text_that_is_not_in_the_site_is_not_understood_without_the_models_explanation(self):
         before = self.read()
         leak = "SEGREDO que o modelo repetiu da página"

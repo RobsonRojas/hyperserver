@@ -53,10 +53,14 @@ class CustomizationError(Exception):
     reason = ""   # for llm_unavailable: why the AI could not help (llm_adapter.LLMUnavailable.reason); fixed values only
 
 
-def not_understood(message: str) -> "CustomizationError":
-    """An instruction the agent could not apply for lack of a clear target: 422 with code ``not_understood`` (quota not consumed)."""
+def not_understood(message: str, specific: bool = False) -> "CustomizationError":
+    """An instruction the agent could not apply for lack of a clear target: 422 with code ``not_understood`` (quota not consumed).
+
+    ``specific`` marks a message that says exactly what to fix (e.g. the text occurs 4 times): it is kept when the AI, consulted
+    afterwards, answers only "nothing to do", instead of being replaced by the generic "not found" wording."""
     err = CustomizationError(message)
     err.code = "not_understood"
+    err.specific = specific
     return err
 
 
@@ -433,7 +437,7 @@ def replace_in_uploaded_file(site_dir: str, relpath: str, old: str, new: str, co
     occurrences = text.count(old)
     if occurrences > 1:
         # Replacing "the first one" on a big page can change the wrong place without anyone noticing.
-        raise not_understood(f"esse trecho aparece {occurrences} vezes em {relpath}; inclua mais texto ao redor para indicar qual alterar")
+        raise not_understood(f"esse trecho aparece {occurrences} vezes em {relpath}; inclua mais texto ao redor para indicar qual alterar", specific=True)
 
     updated = text.replace(old, new, count)
     if updated == text:
@@ -455,7 +459,8 @@ def _apply_static_deterministic(site_dir: str, text: str) -> dict:
         matches = [(rel, content) for rel, content in files.items() if old in content]
         if len(matches) != 1:
             raise not_understood(
-                NOT_FOUND_HINT if not matches else "esse texto aparece em mais de um arquivo; indique em qual deles alterar"
+                NOT_FOUND_HINT if not matches else "esse texto aparece em mais de um arquivo; indique em qual deles alterar",
+                specific=bool(matches),
             )
         return replace_in_uploaded_file(site_dir, matches[0][0], old, new)
 
@@ -599,6 +604,13 @@ def apply_instruction(site_dir: str, instruction: str, customization_mode: str |
             raise deterministic_error
         try:
             return _apply_llm(site_dir, text)
+        except CustomizationError as llm_error:
+            # The AI found nothing to do. If the deterministic reading already knew what is wrong (the text occurs several times),
+            # that is the better thing to tell the owner than a generic "not found".
+            if getattr(deterministic_error, "specific", False) and getattr(llm_error, "code", "") == "not_understood" \
+                    and not getattr(llm_error, "specific", False):
+                raise deterministic_error from llm_error
+            raise
         except llm_adapter.LLMUnavailable as unavailable:
             # Disabled, unconfigured, over budget or provider down: behave
             # exactly like the pre-LLM agent.

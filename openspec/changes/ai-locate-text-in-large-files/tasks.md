@@ -19,5 +19,5 @@
 
 - [x] 3.1 Teste com o `Desmultado.html` real (título em 32 726): o contexto montado contém o título e cabe no teto
 - [x] 3.2 Rodar as suítes do engine, do edge e a verificação de navegador do agente; ctest e rastreabilidade
-- [ ] 3.3 Em produção, no site de teste `desmultado-teste-u2`: a instrução do título edita de fato; conferir o custo registrado no log de uso e desfazer a edição
-- [ ] 3.4 Medir o contexto montado em sites de upload reais e ajustar o teto padrão se 24 000 não bastar
+- [x] 3.3 Em produção, no site de teste `desmultado-teste-u2`: a instrução do título editou de fato (`replace_in_file`, `claude-haiku-4-5`, 5 190 tokens de entrada contra 14 062 antes, cerca de US$ 0,006); a edição foi desfeita pelo próprio agente e o título voltou ao original. Texto inexistente respondeu `not_understood`. Texto repetido respondeu "não encontrei" em vez de "aparece N vezes": a IA, consultada depois do erro específico, o sobrescrevia com o texto genérico; corrigido junto (o erro específico prevalece quando a IA só responde `noop`)
+- [x] 3.4 Medir o contexto montado em sites de upload reais e ajustar o teto padrão se 24 000 não bastar (os dois sites de upload reais do servidor têm 2,9 KB e cabem inteiros em 2 756 caracteres; o único grande, o Desmultado de 369 KB, usa 7 905 dos 24 000. Teto mantido em 24 000; amostra de três sites)

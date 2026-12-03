@@ -36,4 +36,4 @@ Sem migração. Entra pelo deploy automático. Reverter é voltar o release. `LL
 
 ## Open Questions
 
-- O teto padrão de 24 000 caracteres basta para sites reais? Medir com os sites de teste (Desmultado e os de upload existentes) antes de fixar.
+- *(resolvida)* O teto padrão de 24 000 caracteres basta? Medido em produção: o maior site de upload real (369 KB) usa 7 905 caracteres, e os outros dois (2,9 KB) cabem inteiros. Mantido. A amostra é de três sites; se aparecer um site com muitas páginas grandes, o teto se ajusta por `LLM_FILE_CONTEXT_CHARS` sem novo deploy.
