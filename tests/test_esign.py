@@ -1095,7 +1095,7 @@ class EsignTests(CrmBase):
         token, domain, record = self.d4_site()
         self.request(token, domain, record)
         D4Stub.docs[self.d4_doc(domain)] = "4"      # finished at the provider, no webhook sent
-        deadline = time.time() + 25
+        deadline = time.time() + 60   # five requests are asked about per round, so a long suite needs a few rounds
         while time.time() < deadline and self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)) != [("signed", 0)]:
             time.sleep(0.5)
         self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
@@ -1249,7 +1249,7 @@ class EsignTests(CrmBase):
         token, domain, record = self.au_site()
         self.request(token, domain, record)
         AuStub.docs[self.au_doc(domain)]["signed"] = True
-        deadline = time.time() + 25
+        deadline = time.time() + 60
         while time.time() < deadline and self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)) != [("signed", 0)]:
             time.sleep(0.5)
         self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
@@ -1402,7 +1402,7 @@ class EsignTests(CrmBase):
         token, domain, record = self.ds_site()
         self.request(token, domain, record)
         DsStub.envelopes[self.ds_envelope(domain)] = "completed"
-        deadline = time.time() + 25
+        deadline = time.time() + 60
         while time.time() < deadline and self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)) != [("signed", 0)]:
             time.sleep(0.5)
         self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
@@ -1680,7 +1680,7 @@ class EsignTests(CrmBase):
         self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)
         self.assertEqual(self.set_document(token, domain)[0], 200)
         out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open", "open_selector": "#sign",
-                                  "page_fields": {"#nome": "  João da Silva ", "#mail": "joao@example.com"}})
+                                  "page_fields": {"#nome": "  João da Silva ", "#mail": "joao@example.com"}, "no_submit": True})
         self.assertEqual(out["steps"]["prefilled"], {"name": "João da Silva", "email": "joao@example.com"})
 
     def test_115_prefill_ignores_a_selector_that_matches_nothing_or_is_invalid(self):
@@ -1688,7 +1688,7 @@ class EsignTests(CrmBase):
         token, domain = self.static_site(html=page)
         self.configure(token, domain, pages=["index.html"])
         self.set_document(token, domain)
-        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open", "open_selector": "#sign", "page_fields": {}})
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open", "open_selector": "#sign", "page_fields": {}, "no_submit": True})
         self.assertEqual(out["steps"]["prefilled"], {"name": "", "email": ""})    # and drive() already asserts no errors in the console
 
     # ---- keys and deletion (1.2, 2.6) ----

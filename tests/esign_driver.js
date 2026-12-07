@@ -108,6 +108,8 @@ function wsUrl() {
   }
   out.steps.expanded = await evaluate(`document.querySelector(${JSON.stringify(OPEN)}).getAttribute('aria-expanded')`);
 
+  if (scenario.no_submit) { out.errors = errors; out.api = api; out.opened = opened; return done(0, out); }   // only looking at the form: no request is left pending
+
   const fill = `(() => { const f = document.querySelector('[data-esign-form]');
     f.elements.name.value = ${JSON.stringify(scenario.name || "")}; f.elements.email.value = ${JSON.stringify(scenario.email || "")};
     f.elements.consent.checked = ${scenario.consent !== false}; return true; })()`;
