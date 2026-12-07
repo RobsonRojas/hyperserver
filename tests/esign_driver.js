@@ -98,8 +98,14 @@ function wsUrl() {
   if (!out.steps.has_button) { out.errors = errors; out.api = api; out.opened = opened; return done(0, out); }
 
   out.steps.form_hidden_at_start = await evaluate("document.querySelector('[data-esign-form]').hidden");
+  if (scenario.page_fields) {
+    for (const [sel, value] of Object.entries(scenario.page_fields)) await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); e.value = ${JSON.stringify(value)}; return true; })()`);
+  }
   await evaluate(`document.querySelector(${JSON.stringify(OPEN)}).click(), true`);
   out.steps.form_visible_after_click = await evaluate("!document.querySelector('[data-esign-form]').hidden");
+  if (scenario.page_fields) {   // values typed in the owner's own form before opening, and what the signature form shows after
+    out.steps.prefilled = await evaluate("({ name: document.querySelector('[data-esign-form]').elements.name.value, email: document.querySelector('[data-esign-form]').elements.email.value })");
+  }
   out.steps.expanded = await evaluate(`document.querySelector(${JSON.stringify(OPEN)}).getAttribute('aria-expanded')`);
 
   const fill = `(() => { const f = document.querySelector('[data-esign-form]');

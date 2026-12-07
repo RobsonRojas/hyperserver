@@ -91,7 +91,7 @@ class TestToolCatalog(EnvBase):
             set(llm_adapter.TOOL_SPECS),
             {
                 "change_header_color", "change_header_text", "set_text", "update_item",
-                "add_menu_entry", "remove_menu_entry", "replace_in_file", "noop",
+                "add_menu_entry", "remove_menu_entry", "replace_in_file", "insert_in_file", "noop",
             },
         )
 

@@ -148,6 +148,20 @@ TOOL_SPECS: dict[str, dict] = {
             "additionalProperties": False,
         },
     },
+    "insert_in_file": {
+        "description": "Em site enviado, ACRESCENTA HTML, CSS ou JavaScript antes ou depois de um trecho que existe uma unica vez no arquivo. Use para comportamento novo; para trocar texto use replace_in_file.",
+        "schema": {
+            "type": "object",
+            "required": ["relpath", "anchor", "position", "content"],
+            "properties": {
+                "relpath": {"type": "string", "description": "Arquivo do inventario, ex. index.html"},
+                "anchor": {"type": "string", "description": "Trecho de referencia copiado EXATAMENTE de um excerpt, que aparece uma unica vez no arquivo"},
+                "position": {"type": "string", "enum": ["before", "after"]},
+                "content": {"type": "string", "description": "O que sera inserido (por exemplo uma tag <script> completa ou um bloco <style>)"},
+            },
+            "additionalProperties": False,
+        },
+    },
     "noop": {
         "description": "Nao faz nada. Use quando a instrucao for ambigua, fora de escopo ou insegura.",
         "schema": {
@@ -172,6 +186,7 @@ Regras:
 - Cores sempre em formato hex (#RRGGBB).
 - Se a instrução for ambígua, pedir várias mudanças conflitantes, for fora do catálogo ou insegura, use a ferramenta `noop` explicando em pt-BR, sem adivinhar.
 - Em sites enviados por upload o inventário traz `excerpts` (trechos do CÓDIGO-FONTE ORIGINAL dos arquivos, com `file` e `offset`), `text_map` (um mapa do texto visível, só para você se orientar) e `file_heads` (começo dos arquivos). Para `replace_in_file`, copie `old` EXATAMENTE de um `source` em `excerpts`, com as tags e a pontuação como estão, e inclua texto ao redor suficiente para o trecho aparecer UMA ÚNICA vez no arquivo. Nunca use uma linha do `text_map` como `old`. Se o texto citado pelo usuário não estiver em nenhum `excerpt` nem no `text_map`, use `noop`: não adivinhe onde editar.
+- Escolha da ferramenta em sites enviados: trocar texto → `replace_in_file`; comportamento novo que não é texto (reagir a um clique, copiar valores entre campos, mostrar/esconder algo) → `insert_in_file`, com `anchor` copiado de `excerpts` (aparece uma vez) e `content` completo e autocontido, usando só o que a página já tem (ids e classes vistos nos `excerpts`); nunca carregue scripts de outros endereços. Preencher nome ou e-mail da assinatura com campos da página NÃO exige código: no botão com `data-esign-trigger` acrescente `data-esign-name-from="#id"` e `data-esign-email-from="#id"` (seletor CSS do campo da página, visto nos `excerpts`), via `replace_in_file`.
 - O botão "Assinar documento" e o formulário de assinatura são da plataforma e não aparecem nos `excerpts`. Se o usuário quer que OUTRO botão (do próprio site, ex.: "Assinar procuração") abra a assinatura, ou que ele "substitua" o botão da plataforma, a edição é sempre no botão do dono: acrescente `data-esign-trigger` a ele; a plataforma então deixa de mostrar o seu. Para fazer um botão do próprio site abrir a assinatura de documentos, acrescente o atributo `data-esign-trigger` à tag desse botão (`replace_in_file` com a tag de abertura copiada de `excerpts`). Nunca edite nem substitua o bloco `data-esign-button` da plataforma nem o texto dentro dele.
 - Instruções triviais que o sistema já entende (cor do cabeçalho em hex, texto do cabeçalho, preço/campo de item) também devem ser resolvidas com a ferramenta correspondente."""
 

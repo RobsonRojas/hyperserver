@@ -1673,6 +1673,24 @@ class EsignTests(CrmBase):
         self.assertEqual(out["api"], ["GET /token", "POST /request"])
         self.assertEqual(len(out["opened"]), 1)
 
+    def test_114_the_signature_form_is_prefilled_from_fields_of_the_page(self):
+        page = self.STATIC_PAGE.replace("</main>", '<input id="nome"><input id="mail"><input id="outro">'
+                                        '<button id="sign" data-esign-trigger data-esign-name-from="#nome" data-esign-email-from="#mail">Assinar procuração</button></main>')
+        token, domain = self.static_site(html=page)
+        self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)
+        self.assertEqual(self.set_document(token, domain)[0], 200)
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open", "open_selector": "#sign",
+                                  "page_fields": {"#nome": "  João da Silva ", "#mail": "joao@example.com"}})
+        self.assertEqual(out["steps"]["prefilled"], {"name": "João da Silva", "email": "joao@example.com"})
+
+    def test_115_prefill_ignores_a_selector_that_matches_nothing_or_is_invalid(self):
+        page = self.STATIC_PAGE.replace("</main>", '<button id="sign" data-esign-trigger data-esign-name-from="#nao-existe" data-esign-email-from="[[[">Assinar</button></main>')
+        token, domain = self.static_site(html=page)
+        self.configure(token, domain, pages=["index.html"])
+        self.set_document(token, domain)
+        out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open", "open_selector": "#sign", "page_fields": {}})
+        self.assertEqual(out["steps"]["prefilled"], {"name": "", "email": ""})    # and drive() already asserts no errors in the console
+
     # ---- keys and deletion (1.2, 2.6) ----
 
     def test_12_credentials_survive_a_key_rotation(self):

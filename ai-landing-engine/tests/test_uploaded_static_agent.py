@@ -72,6 +72,81 @@ class TestUploadedStaticAgent(unittest.TestCase):
         with open(path, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), html)
 
+    def read_index(self):
+        with open(os.path.join(self.site_dir, "index.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def insert(self, anchor, content, position="after", rel="index.html"):
+        return site_agent._execute_tool(self.site_dir, "insert_in_file", {"relpath": rel, "anchor": anchor, "position": position, "content": content})
+
+    def test_insert_after_and_before_an_anchor_publishes_and_reports_what_was_inserted(self):
+        result = self.insert("<h1>Old title</h1>", "<p id=\"novo\">depois</p>")
+        self.assertIn("<h1>Old title</h1><p id=\"novo\">depois</p>", self.read_index())
+        self.assertEqual(result["inserted"]["file"], "index.html")
+        self.assertIn("depois", result["inserted"]["content"])
+        self.assertIn("inserido em index.html", result["summary"])
+        self.insert("<h1>Old title</h1>", "<p>antes</p>", position="before")
+        self.assertIn("<p>antes</p><h1>Old title</h1>", self.read_index())
+
+    def test_insert_a_script_into_the_page(self):
+        self.insert("</body>", "<script>document.title='ok'</script>", position="before")
+        self.assertIn("<script>document.title='ok'</script></body>", self.read_index())
+
+    def test_insert_with_a_missing_or_repeated_anchor_changes_nothing(self):
+        before = self.read_index()
+        with self.assertRaises(site_agent.CustomizationError):
+            self.insert("nao existe", "<p>x</p>")
+        with open(os.path.join(self.site_dir, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write("<html><body><p>a</p><p>a</p></body></html>")
+        repeated = self.read_index()
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.insert("<p>a</p>", "<p>x</p>")
+        self.assertIn("2 vezes", str(ctx.exception))
+        self.assertEqual(self.read_index(), repeated)
+        self.assertNotEqual(before, repeated)
+
+    def test_insert_over_the_size_limit_is_refused(self):
+        os.environ["LLM_INSERT_MAX_CHARS"] = "300"
+        self.addCleanup(os.environ.pop, "LLM_INSERT_MAX_CHARS", None)
+        before = self.read_index()
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.insert("<h1>Old title</h1>", "<p>" + "x" * 400 + "</p>")
+        self.assertIn("limite", str(ctx.exception))
+        self.assertEqual(self.read_index(), before)
+
+    def test_insert_never_pulls_in_code_or_pages_from_elsewhere(self):
+        before = self.read_index()
+        for bad in ('<script src="https://evil.example/x.js"></script>', '<iframe src="https://x.example"></iframe>',
+                    '<link rel="stylesheet" href="//x.example/a.css">', '<style>@import url(https://x.example/a.css);</style>',
+                    "<script>import('https://x.example/m.js')</script>"):
+            with self.assertRaises(site_agent.CustomizationError, msg=bad):
+                self.insert("</body>", bad, position="before")
+        self.assertEqual(self.read_index(), before)
+
+    def test_insert_that_the_upload_validator_rejects_publishes_nothing(self):
+        before = self.read_index()
+        with self.assertRaises(site_agent.CustomizationError):
+            self.insert("</body>", '<meta http-equiv="refresh" content="0; url=https://x.example">', position="before")
+        self.assertEqual(self.read_index(), before)
+
+    def test_insert_inside_or_next_to_the_platform_block_is_refused(self):
+        import esign_button
+        block = esign_button.render_button("d.example", True)
+        with open(os.path.join(self.site_dir, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write("<html><body><main>" + block + "</main></body></html>")
+        before = self.read_index()
+        with self.assertRaises(site_agent.CustomizationError):
+            self.insert("Assinar documento</button>", "<i>x</i>")
+        with self.assertRaises(site_agent.CustomizationError):
+            self.insert('<form id="esign-form"', "<i>x</i>", position="before")
+        self.assertEqual(self.read_index(), before)
+
+    def test_insert_is_not_available_on_template_sites(self):
+        with open(os.path.join(self.site_dir, "site.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        with self.assertRaises(site_agent.CustomizationError):
+            site_agent._execute_tool(self.site_dir, "insert_in_file", {"relpath": "index.html", "anchor": "x", "position": "after", "content": "y"})
+
     def test_replaces_text_and_preserves_other_file(self):
         result = site_agent.apply_instruction(
             self.site_dir,

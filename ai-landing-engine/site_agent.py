@@ -423,6 +423,56 @@ def _publish_static_files(site_dir: str, files: dict[str, str]) -> dict:
     return result
 
 
+# Code the AI writes may use what the page already has; it must not pull in code or pages from elsewhere.
+_INSERT_FORBIDDEN_RE = re.compile(
+    r"<script\b[^>]*\bsrc\s*=|<iframe\b|<object\b|<embed\b|<link\b[^>]*\bhref\s*=\s*['\"]?(?:https?:)?//|@import\s+(?:url\()?['\"]?(?:https?:)?//|\bimport\s*\(\s*['\"]\s*(?:https?:)?//",
+    re.I,
+)
+
+
+def insert_max_chars() -> int:
+    try:
+        return max(200, int(os.environ.get("LLM_INSERT_MAX_CHARS", "6000")))
+    except ValueError:
+        return 6000
+
+
+def insert_in_uploaded_file(site_dir: str, relpath: str, anchor: str, position: str, content: str) -> dict:
+    """Add HTML/CSS/JS before or after a text that exists once in an uploaded file, then validate and publish."""
+    relpath = relpath.replace("\\", "/").lstrip("/")
+    if os.path.splitext(relpath)[1].lower() not in ALLOWED_STATIC_EXTENSIONS:
+        raise CustomizationError(f"unsupported static file: {relpath!r}")
+    if position not in ("before", "after"):
+        raise CustomizationError("position must be before or after")
+    if not content or not content.strip():
+        raise CustomizationError("nothing to insert")
+    if len(content) > insert_max_chars():
+        raise not_understood(f"o trecho a inserir passa do limite de {insert_max_chars()} caracteres; peça uma mudança menor", specific=True)
+    if _INSERT_FORBIDDEN_RE.search(content):
+        raise not_understood("a IA não insere scripts, quadros ou estilos de outros endereços; peça algo que use só o que a página já tem", specific=True)
+    files = _static_allowed_files(site_dir)
+    if relpath not in files:
+        raise CustomizationError(f"file not found: {relpath}")
+    text = files[relpath]
+    if not anchor or anchor not in text:
+        raise not_understood(NOT_FOUND_HINT)
+    occurrences = text.count(anchor)
+    if occurrences > 1:
+        raise not_understood(f"o ponto de referência aparece {occurrences} vezes em {relpath}; indique um trecho mais específico", specific=True)
+    start = text.find(anchor)
+    end = start + len(anchor)
+    point = start if position == "before" else end
+    for block in esign_button._BLOCK_RE.finditer(text):
+        if block.start() <= start < block.end() or block.start() < end <= block.end() or block.start() < point < block.end():
+            raise not_understood("esse ponto faz parte do botão de assinatura, que a plataforma gerencia", specific=True)
+    updated = text[:point] + content + text[point:]
+    result = _publish_static_files(site_dir, {**files, relpath: updated})
+    shown = content.strip()
+    result["summary"] = f"inserido em {relpath} ({len(content)} caracteres, {position} de “{anchor.strip()[:40]}”)"
+    result["inserted"] = {"file": relpath, "position": position, "content": shown[:600], "truncated": len(shown) > 600}
+    return result
+
+
 def replace_in_uploaded_file(site_dir: str, relpath: str, old: str, new: str, count: int = 1) -> dict:
     """Replace text in one uploaded HTML/CSS/JS file, then validate and publish."""
     relpath = relpath.replace("\\", "/").lstrip("/")
@@ -569,8 +619,12 @@ def _execute_tool(site_dir: str, tool: str, args: dict) -> dict:
         if is_uploaded_static_site(site_dir):
             return replace_in_uploaded_file(site_dir, args["relpath"], args["old"], args["new"])
         return replace_in_file(site_dir, args["relpath"], args["old"], args["new"])
+    if tool == "insert_in_file":
+        if not is_uploaded_static_site(site_dir):
+            raise CustomizationError("insert_in_file is only available for uploaded sites")
+        return insert_in_uploaded_file(site_dir, args["relpath"], args["anchor"], args["position"], args["content"])
     if is_uploaded_static_site(site_dir):
-        raise CustomizationError("tool not supported for uploaded static sites; use replace_in_file")
+        raise CustomizationError("tool not supported for uploaded static sites; use replace_in_file or insert_in_file")
     raise CustomizationError(f"tool not executable by agent: {tool!r}")
 
 

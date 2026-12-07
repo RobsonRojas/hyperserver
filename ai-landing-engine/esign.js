@@ -59,11 +59,29 @@
         function say(text) { msg.textContent = text; }
         function base() { return "/api/esign/" + encodeURIComponent(domain); }
 
+        // The owner's button can say where the signer's name and e-mail are already typed on the page
+        // (data-esign-name-from / data-esign-email-from: a CSS selector). Only as field text, and never over what the visitor typed here.
+        function prefill(btn) {
+            [["name", "data-esign-name-from"], ["email", "data-esign-email-from"]].forEach(function (pair) {
+                var selector = btn.getAttribute(pair[1]);
+                var target = form.elements[pair[0]];
+                if (!selector || !target || target.value) return;
+                try {
+                    var source = document.querySelector(selector);
+                    if (!source || form.contains(source)) return;
+                    var value = ("value" in source ? source.value : source.textContent) || "";
+                    value = String(value).trim().slice(0, 254);
+                    if (value) target.value = value;
+                } catch (e) { /* an invalid selector leaves the field empty */ }
+            });
+        }
+
         triggers.forEach(function (open) {
             open.setAttribute("aria-controls", form.id || "esign-form");
             open.addEventListener("click", function (event) {
                 if (!own) event.preventDefault();
                 form.hidden = !form.hidden;
+                if (!form.hidden) prefill(open);
                 triggers.forEach(function (t) { t.setAttribute("aria-expanded", form.hidden ? "false" : "true"); });
                 if (!form.hidden) { var first = form.querySelector("input"); if (first) first.focus(); }
             });
