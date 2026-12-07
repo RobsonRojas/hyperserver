@@ -13,5 +13,5 @@
 
 ## 3. Verificação
 
-- [ ] 3.1 Suíte do motor (376, ok), suíte de assinatura e CI
+- [x] 3.1 Suíte do motor (376, ok), suíte de assinatura e CI (o job postgres falhou uma vez em test_87, reconciliação do DocuSign, alheio a esta mudança, e passou ao rodar de novo)
 - [ ] 3.2 Em produção, com o dono, no `desmultado-teste-u2`: pedir o preenchimento de "Nome completo" a partir do formulário "Atendimento Empresa"/"Atendimento Pessoa Física" e conferir
