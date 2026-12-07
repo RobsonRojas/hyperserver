@@ -138,6 +138,64 @@ class LargeUploadEditing(unittest.TestCase):
         self.assertIn("Cite o texto exato", str(ctx.exception))
         self.assertEqual(self.read(), before)
 
+    def noop_message(self, instruction, reason):
+        with mock.patch.object(llm_adapter, "_http_post", return_value=anthropic_tool_use("noop", {"reason": reason})):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, instruction)
+        self.assertEqual(ctx.exception.code, "not_understood")
+        return str(ctx.exception)
+
+    def test_the_ais_reason_is_shown_when_the_instruction_quotes_nothing_missing(self):
+        message = self.noop_message("deixe o botão mais bonito", "o pedido não diz o que mudar no botão")
+        self.assertIn("o pedido não diz o que mudar no botão", message)
+        self.assertNotIn("Cite o texto exato", message)
+
+    def test_the_ais_reason_is_shown_when_the_quoted_text_exists(self):
+        message = self.noop_message('o botão "Assinar documento" deve virar outra coisa', "não sei o que ele deve virar")
+        self.assertIn("não sei o que ele deve virar", message)
+        self.assertNotIn("Cite o texto exato", message)
+
+    def test_the_reason_is_one_short_line_without_markup(self):
+        message = self.noop_message("faça algo", "<b>Falta</b>\n   informação. " + "x" * 400)
+        self.assertNotIn("<b>", message)
+        self.assertNotIn("\n", message)
+        self.assertLess(len(message), 330)
+        self.assertTrue(message.endswith("…"))
+
+    def test_an_empty_reason_still_says_something_useful(self):
+        message = self.noop_message("faça algo", "")
+        self.assertIn("descreva a alteração", message)
+
+    def test_a_quote_found_only_inside_the_platform_block_does_not_count_as_found(self):
+        import esign_button
+        self.write("index.html", esign_button.inject_static("d.example", {"pages": ["index.html"], "available": True}, {"index.html": page()})["index.html"])
+        message = self.noop_message('o botão "Continuar para a assinatura" está feio', "esse botão é da plataforma")
+        self.assertIn("Cite o texto exato", message)
+        # and the explicit form is answered by the deterministic reading, which knows exactly why
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            site_agent.apply_instruction(self.site, 'troque "Continuar para a assinatura" por "Enviar"')
+        self.assertIn("botão de assinatura", str(ctx.exception))
+
+    def test_the_prompt_for_a_signature_request_carries_the_fields_and_the_ai_can_answer_with_the_prefill_tool(self):
+        import esign_button
+        body = ('<form><h2>Atendimento Empresa</h2><label class="f">Nome completo</label><input id="nome">'
+                '<label class="f">E-mail</label><input id="email"></form><button id="sign">Assinar procuração</button>')
+        self.write("index.html", esign_button.inject_static("d.example", {"pages": ["index.html"], "available": True}, {"index.html": page(body)})["index.html"])
+        seen = {}
+
+        def fake_model(url, *, headers, json_body, timeout):
+            seen["content"] = json.dumps(json_body, ensure_ascii=False)
+            return anthropic_tool_use("set_esign_prefill", {"relpath": "index.html", "button": "#sign", "name_from": "#nome", "email_from": "#email"})
+
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=fake_model):
+            result = site_agent.apply_instruction(self.site, 'O campo "Nome completo", deve ser preenchido com os dados preenchidos no formulário "Atendimento Empresa"')
+        self.assertIn("page_fields", seen["content"])
+        self.assertIn("Nome completo", seen["content"])
+        self.assertIn("set_esign_prefill", seen["content"])
+        self.assertIn("data-esign-name-from=\"#nome\"", self.read())
+        self.assertNotIn("data-esign-open", self.read())
+        self.assertIn("interpretado por IA", result["summary"])
+
     def test_a_guessed_text_that_is_not_in_the_file_is_not_understood(self):
         before = self.read()
         with mock.patch.object(llm_adapter, "_http_post",

@@ -22,6 +22,7 @@ See openspec/changes/add-site-templates-ai-agent (capability: ai-site-customizer
 from __future__ import annotations
 
 import copy
+from html import escape as html_escape
 import os
 import re
 import shutil
@@ -38,6 +39,8 @@ if ENGINE_DIR not in sys.path:
 import release_store  # noqa: E402
 import site_render  # noqa: E402
 import esign_button  # noqa: E402
+import site_fields  # noqa: E402
+import site_locate  # noqa: E402
 import llm_adapter  # noqa: E402
 import site_upload_validator  # noqa: E402
 
@@ -430,6 +433,103 @@ _INSERT_FORBIDDEN_RE = re.compile(
 )
 
 
+def _sync_esign_block(site_dir: str, files: dict[str, str], pages: list[str]) -> dict[str, str]:
+    """After an edit, the platform's signature block is written again for the edited pages that have an active one: the block
+    leaves out its own button when the owner's page marks a button with data-esign-trigger, and brings it back when not.
+    A page with no active block is left alone."""
+    out = dict(files)
+    domain = os.path.basename(os.path.abspath(site_dir))
+    for rel in pages:
+        content = out.get(rel)
+        if not content or not rel.lower().endswith(".html"):
+            continue
+        block = esign_button._BLOCK_RE.search(content)
+        if not block or "data-esign-unavailable" in block.group(0).split(">", 1)[0]:
+            continue
+        redone = esign_button.inject_static(domain, {"pages": [rel], "available": True}, {rel: content})
+        for name, value in redone.items():
+            if name != esign_button.SCRIPT or name not in out:
+                out[name] = value
+    return out
+
+
+_SELECTOR_ID_RE = re.compile(r"^#[A-Za-z][\w-]*$")
+_SELECTOR_NAME_RE = re.compile(r"""^\[name=["']?([\w-]+)["']?\]$""")
+_TAG_RE = re.compile(r"<(button|a)\b([^>]*)>(.*?)</\1\s*>", re.S | re.I)
+
+
+def _prefill_selectors(value: str, visible: str, label: str) -> str:
+    """A list of simple selectors (``#id`` or ``[name=x]``), each of which must exist on the page outside the platform's block."""
+    parts = [p.strip() for p in (value or "").split(",") if p.strip()]
+    if not parts:
+        return ""
+    if len(parts) > 6:
+        raise not_understood(f"indique no máximo 6 campos para {label}", specific=True)
+    for part in parts:
+        by_id = _SELECTOR_ID_RE.match(part)
+        by_name = _SELECTOR_NAME_RE.match(part)
+        if not by_id and not by_name:
+            raise not_understood(f"não consegui usar “{part[:40]}” como campo de {label}; use o id do campo", specific=True)
+        found = (re.search(rf"""\bid\s*=\s*["']{re.escape(part[1:])}["']""", visible) if by_id
+                 else re.search(rf"""\bname\s*=\s*["']{re.escape(by_name.group(1))}["']""", visible))
+        if not found:
+            raise not_understood(f"não achei na página o campo {part[:40]} para {label}", specific=True)
+    return ", ".join(parts)
+
+
+def set_esign_prefill(site_dir: str, relpath: str, button: str, name_from: str = "", email_from: str = "") -> dict:
+    """Make the owner's button open the signature form and tell it which page fields hold the signer's name and e-mail."""
+    relpath = relpath.replace("\\", "/").lstrip("/")
+    files = _static_allowed_files(site_dir)
+    if relpath not in files or not relpath.lower().endswith(".html"):
+        raise CustomizationError(f"file not found: {relpath}")
+    text = files[relpath]
+    block = esign_button._BLOCK_RE.search(text)
+    if not block or "data-esign-unavailable" in block.group(0).split(">", 1)[0]:
+        raise not_understood("a assinatura de documentos ainda não está ativa nesta página; ative-a nas configurações do site", specific=True)
+    if not (name_from or email_from):
+        raise not_understood("diga de quais campos da página vêm o nome e o e-mail", specific=True)
+
+    visible = text[:block.start()] + text[block.end():]
+    name_value = _prefill_selectors(name_from, visible, "o nome")
+    email_value = _prefill_selectors(email_from, visible, "o e-mail")
+
+    want = (button or "").strip()
+    if not want:
+        raise not_understood("diga qual botão da página deve abrir a assinatura", specific=True)
+    wanted_id = want[1:] if want.startswith("#") else ""
+    wanted_text = site_locate.normalize(re.sub(r"\s+", " ", want)).strip()
+    matches = []
+    for m in _TAG_RE.finditer(text):
+        if block.start() <= m.start() < block.end():
+            continue
+        attrs = m.group(2)
+        ident = re.search(r"""\bid\s*=\s*["']([^"']*)["']""", attrs)
+        shown = site_locate.normalize(re.sub(r"\s+", " ", re.sub(r"<[^>]*>", "", m.group(3)))).strip()
+        if (wanted_id and ident and ident.group(1) == wanted_id) or (not wanted_id and shown and wanted_text in shown):
+            matches.append(m)
+    if not matches:
+        raise not_understood(f"não achei na página o botão “{want[:40]}”", specific=True)
+    if len(matches) > 1:
+        raise not_understood(f"há {len(matches)} botões que combinam com “{want[:40]}”; use o id do botão", specific=True)
+
+    m = matches[0]
+    attrs = re.sub(r"""\s+data-esign-(?:name|email)-from\s*=\s*(?:"[^"]*"|'[^']*')""", "", m.group(2))
+    attrs = attrs.rstrip()
+    if "data-esign-trigger" not in attrs:
+        attrs += " data-esign-trigger"
+    if name_value:
+        attrs += f' data-esign-name-from="{html_escape(name_value)}"'
+    if email_value:
+        attrs += f' data-esign-email-from="{html_escape(email_value)}"'
+    opening_end = m.start(3) - 1
+    new_text = text[:m.start(2)] + attrs + text[opening_end:]
+    candidates = _sync_esign_block(site_dir, {**files, relpath: new_text}, [relpath])
+    result = _publish_static_files(site_dir, candidates)
+    result["summary"] = f"botão de assinatura ligado aos campos da página em {relpath}"
+    return result
+
+
 def insert_max_chars() -> int:
     try:
         return max(200, int(os.environ.get("LLM_INSERT_MAX_CHARS", "6000")))
@@ -466,7 +566,7 @@ def insert_in_uploaded_file(site_dir: str, relpath: str, anchor: str, position: 
         if block.start() <= start < block.end() or block.start() < end <= block.end() or block.start() < point < block.end():
             raise not_understood("esse ponto faz parte do botão de assinatura, que a plataforma gerencia", specific=True)
     updated = text[:point] + content + text[point:]
-    result = _publish_static_files(site_dir, {**files, relpath: updated})
+    result = _publish_static_files(site_dir, _sync_esign_block(site_dir, {**files, relpath: updated}, [relpath]))
     shown = content.strip()
     result["summary"] = f"inserido em {relpath} ({len(content)} caracteres, {position} de “{anchor.strip()[:40]}”)"
     result["inserted"] = {"file": relpath, "position": position, "content": shown[:600], "truncated": len(shown) > 600}
@@ -501,8 +601,7 @@ def replace_in_uploaded_file(site_dir: str, relpath: str, old: str, new: str, co
     if updated == text:
         raise CustomizationError("replacement produced no change")
 
-    candidates = dict(files)
-    candidates[relpath] = updated
+    candidates = _sync_esign_block(site_dir, {**files, relpath: updated}, [relpath])
     result = _publish_static_files(site_dir, candidates)
     result["summary"] = f"trecho alterado em {relpath}"
     return result
@@ -619,6 +718,10 @@ def _execute_tool(site_dir: str, tool: str, args: dict) -> dict:
         if is_uploaded_static_site(site_dir):
             return replace_in_uploaded_file(site_dir, args["relpath"], args["old"], args["new"])
         return replace_in_file(site_dir, args["relpath"], args["old"], args["new"])
+    if tool == "set_esign_prefill":
+        if not is_uploaded_static_site(site_dir):
+            raise CustomizationError("set_esign_prefill is only available for uploaded sites")
+        return set_esign_prefill(site_dir, args["relpath"], args["button"], args.get("name_from", ""), args.get("email_from", ""))
     if tool == "insert_in_file":
         if not is_uploaded_static_site(site_dir):
             raise CustomizationError("insert_in_file is only available for uploaded sites")
@@ -628,6 +731,32 @@ def _execute_tool(site_dir: str, tool: str, args: dict) -> dict:
     raise CustomizationError(f"tool not executable by agent: {tool!r}")
 
 
+def _clean_reason(reason: str) -> str:
+    """The AI's own explanation, for the owner to read: no markup, one line, short."""
+    text = re.sub(r"<[^>]*>", " ", reason or "")
+    text = " ".join(text.split()).strip().rstrip(".;: ")
+    return text[:240].rstrip() + ("…" if len(text) > 240 else "")
+
+
+def _uploaded_noop(site_dir: str, instruction: str, args: dict) -> "CustomizationError":
+    """What the owner of an uploaded site is told when the AI chose to do nothing.
+
+    The generic "quote the exact text" is only right when the instruction quotes text that is nowhere on the site. Otherwise the AI
+    knows better why it could not do it (no signature on the page, two equal buttons, a field it cannot see), so its reason is
+    shown. It is the owner's own page, and the reason is cut short and stripped of markup."""
+    quoted = [q for q in re.findall(r'["“](.+?)["”]', instruction) if q.strip()]
+    if quoted:
+        pages = {rel: site_fields.mask_platform_block(text) if rel.lower().endswith(".html") else text
+                 for rel, text in _static_allowed_files(site_dir).items()}
+        haystack = "\n".join(site_locate.normalize(text) for text in pages.values())
+        if not any(site_locate.normalize(q) in haystack for q in quoted):
+            return not_understood(NOT_FOUND_HINT)
+    reason = _clean_reason(str((args or {}).get("reason") or ""))
+    if reason:
+        return not_understood(f"a IA não conseguiu fazer essa alteração: {reason}")
+    return not_understood("a IA não entendeu o pedido; descreva a alteração com mais detalhes")
+
+
 def _apply_llm(site_dir: str, text: str) -> dict:
     inventory = llm_adapter.build_inventory(site_dir, text)
     result = llm_adapter.interpret(text, inventory, site_dir=site_dir)
@@ -635,8 +764,7 @@ def _apply_llm(site_dir: str, text: str) -> dict:
     args = result["args"]
     if tool == "noop":
         if is_uploaded_static_site(site_dir):
-            # The model's reason is not shown: it can quote the owner's page. The panel gets the fixed hint and the usual examples.
-            raise not_understood(NOT_FOUND_HINT)
+            raise _uploaded_noop(site_dir, text, args)
         reason = (args.get("reason") or "").strip()
         raise CustomizationError(
             f"não entendi a instrução: {reason or 'instrução ambígua ou fora de escopo'}"

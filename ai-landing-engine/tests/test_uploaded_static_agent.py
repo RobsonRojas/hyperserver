@@ -147,6 +147,87 @@ class TestUploadedStaticAgent(unittest.TestCase):
         with self.assertRaises(site_agent.CustomizationError):
             site_agent._execute_tool(self.site_dir, "insert_in_file", {"relpath": "index.html", "anchor": "x", "position": "after", "content": "y"})
 
+    # ---- set_esign_prefill (openspec: ai-esign-prefill-tool-and-honest-noop) ----
+
+    PAGE_WITH_FORMS = ('<!doctype html><html><body><main><h2>Atendimento Empresa</h2><input id="nome-pj"><input id="mail">'
+                       '<h2>Atendimento Pessoa Física</h2><input id="nome-pf"><button id="sign">Assinar procuração</button></main></body></html>')
+
+    def esign_site(self, page=None):
+        import esign_button
+        with open(os.path.join(self.site_dir, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write(esign_button.inject_static("d.example", {"pages": ["index.html"], "available": True}, {"index.html": page or self.PAGE_WITH_FORMS})["index.html"])
+
+    def prefill(self, button="#sign", name_from="#nome-pj, #nome-pf", email_from="#mail"):
+        return site_agent._execute_tool(self.site_dir, "set_esign_prefill",
+                                        {"relpath": "index.html", "button": button, "name_from": name_from, "email_from": email_from})
+
+    def test_prefill_marks_the_button_writes_the_attributes_and_drops_the_platform_button(self):
+        self.esign_site()
+        self.assertIn("data-esign-open", self.read_index())
+        result = self.prefill()
+        html = self.read_index()
+        self.assertIn('<button id="sign" data-esign-trigger data-esign-name-from="#nome-pj, #nome-pf" data-esign-email-from="#mail">Assinar procuração</button>', html)
+        self.assertNotIn("data-esign-open", html)                 # the block was written again, without its own button
+        self.assertEqual(html.count("data-esign-button"), 1)
+        self.assertIn("data-esign-form", html)
+        self.assertIn("ligado aos campos", result["summary"])
+
+    def test_prefill_is_repeatable_and_replaces_the_previous_fields(self):
+        self.esign_site()
+        self.prefill()
+        once = self.read_index()
+        self.prefill()
+        self.assertEqual(self.read_index(), once)
+        self.prefill(name_from="#nome-pf", email_from="")
+        html = self.read_index()
+        self.assertEqual(html.count("data-esign-name-from"), 1)
+        self.assertNotIn("data-esign-email-from", html)
+        self.assertEqual(html.count("data-esign-trigger"), 1)
+
+    def test_prefill_finds_the_button_by_its_visible_text(self):
+        self.esign_site()
+        self.prefill(button="assinar PROCURAÇÃO")
+        self.assertIn("data-esign-trigger", self.read_index())
+
+    def test_prefill_refusals_change_nothing(self):
+        self.esign_site()
+        before = self.read_index()
+        for kwargs in ({"name_from": "#nao-existe"}, {"name_from": "div > #nome-pj"}, {"button": "#fantasma"}, {"button": "texto que nao existe"},
+                       {"name_from": "", "email_from": ""}, {"name_from": "#esign-form"}):
+            with self.assertRaises(site_agent.CustomizationError, msg=str(kwargs)):
+                self.prefill(**kwargs)
+        self.assertEqual(self.read_index(), before)
+
+    def test_prefill_needs_an_active_signature_on_the_page(self):
+        with open(os.path.join(self.site_dir, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write(self.PAGE_WITH_FORMS)
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.prefill()
+        self.assertIn("não está ativa", str(ctx.exception))
+
+    def test_prefill_with_two_buttons_of_the_same_text_asks_for_the_id(self):
+        self.esign_site(self.PAGE_WITH_FORMS.replace("</main>", '<button id="outro">Assinar procuração</button></main>'))
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.prefill(button="Assinar procuração")
+        self.assertIn("2 botões", str(ctx.exception))
+        self.prefill(button="#outro")
+
+    def test_marking_a_button_with_replace_also_drops_the_platform_button(self):
+        self.esign_site()
+        site_agent.replace_in_uploaded_file(self.site_dir, "index.html", '<button id="sign">', '<button id="sign" data-esign-trigger>')
+        self.assertNotIn("data-esign-open", self.read_index())
+
+    def test_prefill_on_the_real_desmultado_page(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Desmultado.html")
+        if not os.path.isfile(path):
+            self.skipTest("Desmultado.html is not in the repository root")
+        with open(path, encoding="utf-8") as fh:
+            self.esign_site(fh.read())
+        self.prefill(button="#sign", name_from="#nome", email_from="#email")
+        html = self.read_index()
+        self.assertIn('id="sign" data-esign-trigger data-esign-name-from="#nome" data-esign-email-from="#email"', html)
+        self.assertNotIn("data-esign-open", html)
+
     def test_replaces_text_and_preserves_other_file(self):
         result = site_agent.apply_instruction(
             self.site_dir,

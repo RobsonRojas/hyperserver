@@ -1691,6 +1691,16 @@ class EsignTests(CrmBase):
         out = self.drive(domain, {"name": "Maria Souza", "email": "maria@example.com", "expect": "open", "open_selector": "#sign", "page_fields": {}, "no_submit": True})
         self.assertEqual(out["steps"]["prefilled"], {"name": "", "email": ""})    # and drive() already asserts no errors in the console
 
+    def test_116_prefill_takes_the_first_candidate_field_that_has_a_value(self):
+        page = self.STATIC_PAGE.replace("</main>", '<input id="nome-pj"><input id="nome-pf"><input id="mail">'
+                                        '<button id="sign" data-esign-trigger data-esign-name-from="#nome-pj, #nome-pf" data-esign-email-from="#mail">Assinar procuração</button></main>')
+        token, domain = self.static_site(html=page)
+        self.configure(token, domain, pages=["index.html"])
+        self.set_document(token, domain)
+        out = self.drive(domain, {"name": "x", "email": "x@example.com", "expect": "open", "open_selector": "#sign", "no_submit": True,
+                                  "page_fields": {"#nome-pf": "Ana Pessoa", "#mail": "ana@example.com"}})
+        self.assertEqual(out["steps"]["prefilled"], {"name": "Ana Pessoa", "email": "ana@example.com"})
+
     # ---- keys and deletion (1.2, 2.6) ----
 
     def test_12_credentials_survive_a_key_rotation(self):

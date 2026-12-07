@@ -1,0 +1,150 @@
+"""What the AI is told about the signature of an uploaded site and about the fields of its pages
+(openspec: ai-esign-prefill-tool-and-honest-noop).
+
+Only structure goes out: ids, names, types, labels, the form a field sits in, and the buttons of the owner. Never a typed value, a
+hidden or password field, or anything inside the platform's own signature block."""
+
+from __future__ import annotations
+
+import html.parser
+import re
+
+MAX_FIELDS = 60
+MAX_BUTTONS = 20
+_TEXT = 60
+
+_BLOCK_RE = re.compile(r'<section class="esign" data-esign-button\b.*?</section>', re.S)
+_HEADINGS = ("h1", "h2", "h3")
+_SKIPPED_TYPES = {"hidden", "password", "submit", "button", "reset", "image", "file"}
+
+
+def _short(text: str) -> str:
+    return " ".join((text or "").split())[:_TEXT]
+
+
+def mask_platform_block(source: str) -> str:
+    """The page with the platform's signature block blanked out, same length, so offsets stay true."""
+    return _BLOCK_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), source)
+
+
+class _Collector(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.fields: list[dict] = []
+        self.buttons: list[dict] = []
+        self.triggers: list[dict] = []
+        self.labels_for: dict[str, str] = {}
+        self._form = ""
+        self._heading = ""
+        self._in_heading = ""
+        self._heading_text = ""
+        self._label: dict | None = None
+        self._last_label = ""   # a label with no "for" and no field inside it names the field that comes right after it
+        self._button: dict | None = None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if tag == "form":
+            self._form = a.get("id") or self._heading
+        elif tag in _HEADINGS:
+            self._in_heading = tag
+            self._heading_text = ""
+        elif tag == "label":
+            self._label = {"for": a.get("for", ""), "text": "", "inner": []}
+        elif tag in ("input", "select", "textarea"):
+            kind = a.get("type", "text").lower() if tag == "input" else tag
+            if kind in _SKIPPED_TYPES:
+                return
+            field = {"id": a.get("id", ""), "name": a.get("name", ""), "type": kind,
+                     "label": _short(a.get("aria-label", "")), "_ph": _short(a.get("placeholder", "")), "form": _short(self._form or self._heading)}
+            if not field["id"] and not field["name"]:
+                return
+            if not field["label"] and self._label is None and self._last_label:
+                field["label"] = self._last_label
+            self._last_label = ""
+            self.fields.append(field)
+            if self._label is not None:
+                self._label["inner"].append(field)
+        elif tag in ("button", "a"):
+            self._button = {"tag": tag, "id": a.get("id", ""), "text": "", "trigger": "data-esign-trigger" in a,
+                            "cls": a.get("class", "")}
+
+    def handle_endtag(self, tag):
+        if tag == self._in_heading:
+            self._heading = _short(self._heading_text)
+            self._in_heading = ""
+        elif tag == "label" and self._label is not None:
+            text = _short(self._label["text"])
+            if self._label["for"]:
+                self.labels_for[self._label["for"]] = text
+            elif not self._label["inner"]:
+                self._last_label = text
+            for field in self._label["inner"]:
+                if not field["label"]:
+                    field["label"] = text
+            self._label = None
+        elif tag == "form":
+            self._form = ""
+        elif tag in ("button", "a") and self._button is not None and self._button["tag"] == tag:
+            b = self._button
+            self._button = None
+            text = _short(b["text"])
+            if b["trigger"]:
+                self.triggers.append({"id": b["id"], "text": text})
+            if tag == "button" or "btn" in b["cls"].split():
+                if text or b["id"]:
+                    self.buttons.append({"id": b["id"], "text": text})
+
+    def handle_data(self, data):
+        if self._in_heading:
+            self._heading_text += data
+        if self._label is not None:
+            self._label["text"] += data
+        if self._button is not None:
+            self._button["text"] += data
+
+
+def _collect(source: str) -> _Collector:
+    parser = _Collector()
+    try:
+        parser.feed(source)
+        parser.close()
+    except Exception:   # malformed markup: this is only a hint for the AI
+        pass
+    for field in parser.fields:
+        if not field["label"] and field["id"] in parser.labels_for:
+            field["label"] = parser.labels_for[field["id"]]
+        field["label"] = field["label"] or field.pop("_ph", "")
+        field.pop("_ph", None)
+    return parser
+
+
+def esign_context(files: dict[str, str]) -> dict:
+    """``{"esign": {...}, "page_fields": [...]}`` for the pages of an uploaded site, or ``{}`` when no page has an active signature."""
+    pages: list[str] = []
+    fields: list[dict] = []
+    buttons: list[dict] = []
+    triggers: list[dict] = []
+    platform_button = False
+    for rel in sorted(files):
+        if not rel.lower().endswith(".html"):
+            continue
+        source = files[rel] or ""
+        block = _BLOCK_RE.search(source)
+        if not block or "data-esign-unavailable" in block.group(0).split(">", 1)[0]:
+            continue
+        pages.append(rel)
+        platform_button = platform_button or "data-esign-open" in block.group(0)
+        parsed = _collect(mask_platform_block(source))
+        for f in parsed.fields:
+            fields.append({"page": rel, **f})
+        for b in parsed.buttons:
+            buttons.append({"page": rel, **b})
+        for t in parsed.triggers:
+            triggers.append({"page": rel, **t})
+    if not pages:
+        return {}
+    return {
+        "esign": {"pages": pages, "triggers": triggers[:MAX_BUTTONS], "buttons": buttons[:MAX_BUTTONS], "platform_button": platform_button},
+        "page_fields": fields[:MAX_FIELDS],
+    }

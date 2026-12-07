@@ -35,6 +35,7 @@ if ENGINE_DIR not in sys.path:
 import jsonschema  # noqa: E402
 
 import prompt_compression  # noqa: E402
+import site_fields
 import site_locate  # noqa: E402
 import site_render  # noqa: E402
 
@@ -148,6 +149,20 @@ TOOL_SPECS: dict[str, dict] = {
             "additionalProperties": False,
         },
     },
+    "set_esign_prefill": {
+        "description": "Em site enviado com assinatura ativa: faz um botao do site abrir o formulario de assinatura e preenche Nome completo e E-mail do formulario com campos que o visitante ja digitou na pagina. Use os ids de `page_fields`.",
+        "schema": {
+            "type": "object",
+            "required": ["relpath", "button"],
+            "properties": {
+                "relpath": {"type": "string", "description": "Pagina com a assinatura (`esign.pages`)"},
+                "button": {"type": "string", "description": "Botao do site que abre a assinatura: o id com # (ex. #sign) ou o texto visivel; veja `esign.buttons`"},
+                "name_from": {"type": "string", "description": "Seletores dos campos do nome, separados por virgula (ex. #nome ou #nome-pj, #nome-pf)"},
+                "email_from": {"type": "string", "description": "Seletores dos campos de e-mail, separados por virgula"},
+            },
+            "additionalProperties": False,
+        },
+    },
     "insert_in_file": {
         "description": "Em site enviado, ACRESCENTA HTML, CSS ou JavaScript antes ou depois de um trecho que existe uma unica vez no arquivo. Use para comportamento novo; para trocar texto use replace_in_file.",
         "schema": {
@@ -186,8 +201,10 @@ Regras:
 - Cores sempre em formato hex (#RRGGBB).
 - Se a instrução for ambígua, pedir várias mudanças conflitantes, for fora do catálogo ou insegura, use a ferramenta `noop` explicando em pt-BR, sem adivinhar.
 - Em sites enviados por upload o inventário traz `excerpts` (trechos do CÓDIGO-FONTE ORIGINAL dos arquivos, com `file` e `offset`), `text_map` (um mapa do texto visível, só para você se orientar) e `file_heads` (começo dos arquivos). Para `replace_in_file`, copie `old` EXATAMENTE de um `source` em `excerpts`, com as tags e a pontuação como estão, e inclua texto ao redor suficiente para o trecho aparecer UMA ÚNICA vez no arquivo. Nunca use uma linha do `text_map` como `old`. Se o texto citado pelo usuário não estiver em nenhum `excerpt` nem no `text_map`, use `noop`: não adivinhe onde editar.
+- Pedido sobre o formulário de assinatura ("Nome completo", "e-mail de quem assina", "preencher com os dados do formulário X"): use `set_esign_prefill`. O inventário traz `esign` (páginas com assinatura, botões do site e quais já abrem a assinatura) e `page_fields` (campos da página com `id`, `label`, `type` e `form`). Escolha o botão que o usuário cita ou, se ele não citar, o botão que leva à assinatura (por exemplo um texto como "Assinar procuração"); em `name_from` e `email_from` use só ids de `page_fields`. Se houver campos equivalentes em formulários diferentes, passe todos separados por vírgula. Se `esign` não existir no inventário, a assinatura não está ativa: use `noop` e diga isso.
 - Escolha da ferramenta em sites enviados: trocar texto → `replace_in_file`; comportamento novo que não é texto (reagir a um clique, copiar valores entre campos, mostrar/esconder algo) → `insert_in_file`, com `anchor` copiado de `excerpts` (aparece uma vez) e `content` completo e autocontido, usando só o que a página já tem (ids e classes vistos nos `excerpts`); nunca carregue scripts de outros endereços. Preencher nome ou e-mail da assinatura com campos da página NÃO exige código: no botão com `data-esign-trigger` acrescente `data-esign-name-from="#id"` e `data-esign-email-from="#id"` (seletor CSS do campo da página, visto nos `excerpts`), via `replace_in_file`.
 - O botão "Assinar documento" e o formulário de assinatura são da plataforma e não aparecem nos `excerpts`. Se o usuário quer que OUTRO botão (do próprio site, ex.: "Assinar procuração") abra a assinatura, ou que ele "substitua" o botão da plataforma, a edição é sempre no botão do dono: acrescente `data-esign-trigger` a ele; a plataforma então deixa de mostrar o seu. Para fazer um botão do próprio site abrir a assinatura de documentos, acrescente o atributo `data-esign-trigger` à tag desse botão (`replace_in_file` com a tag de abertura copiada de `excerpts`). Nunca edite nem substitua o bloco `data-esign-button` da plataforma nem o texto dentro dele.
+- Quando usar `noop`, o `reason` é mostrado ao dono: escreva uma frase curta em pt-BR dizendo o que faltou ou o que você não consegue fazer (sem citar trechos longos do site).
 - Instruções triviais que o sistema já entende (cor do cabeçalho em hex, texto do cabeçalho, preço/campo de item) também devem ser resolvidas com a ferramenta correspondente."""
 
 
@@ -358,7 +375,8 @@ def build_inventory(site_dir: str, instruction: str = "") -> dict:
         sources = _read_static_files(site_dir)
         context = site_locate.build_file_context({rel: text for rel, text in sources.items() if text}, instruction)
         return {"template": None, "domain": None, "site": {}, "item_ids": [], "files": sorted(sources),
-                "file_heads": context["file_heads"], "excerpts": context["excerpts"], "text_map": context["text_map"]}
+                "file_heads": context["file_heads"], "excerpts": context["excerpts"], "text_map": context["text_map"],
+                **site_fields.esign_context(sources)}
     meta = meta or {}
     site = data.get("site", {}) or {}
     texts = site.get("texts", {}) or {}

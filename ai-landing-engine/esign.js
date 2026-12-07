@@ -63,16 +63,22 @@
         // (data-esign-name-from / data-esign-email-from: a CSS selector). Only as field text, and never over what the visitor typed here.
         function prefill(btn) {
             [["name", "data-esign-name-from"], ["email", "data-esign-email-from"]].forEach(function (pair) {
-                var selector = btn.getAttribute(pair[1]);
+                var list = btn.getAttribute(pair[1]);
                 var target = form.elements[pair[0]];
-                if (!selector || !target || target.value) return;
-                try {
-                    var source = document.querySelector(selector);
-                    if (!source || form.contains(source)) return;
-                    var value = ("value" in source ? source.value : source.textContent) || "";
-                    value = String(value).trim().slice(0, 254);
-                    if (value) target.value = value;
-                } catch (e) { /* an invalid selector leaves the field empty */ }
+                if (!list || !target || target.value) return;
+                // Several candidate fields (separated by commas): the first one that has something typed wins.
+                list.split(",").forEach(function (selector) {
+                    if (target.value) return;
+                    selector = selector.trim();
+                    if (!selector) return;
+                    try {
+                        var source = document.querySelector(selector);
+                        if (!source || form.contains(source)) return;
+                        var value = ("value" in source ? source.value : source.textContent) || "";
+                        value = String(value).trim().slice(0, 254);
+                        if (value) target.value = value;
+                    } catch (e) { /* an invalid selector is skipped */ }
+                });
             });
         }
 
