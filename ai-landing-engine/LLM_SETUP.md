@@ -92,6 +92,22 @@ result = llm_adapter.interpret("adicione uma entrada Blog no menu", inv)
 # result == {"tool": "add_menu_entry", "args": {...}, "provider": ..., "cost_usd": ...}
 ```
 
+### 2.4 O agente em ciclo (leitura, pergunta, prévia e desfazer)
+
+Para qualquer tipo de site, quando o interpretador simples não entende o pedido e há chave da Anthropic, o agente trabalha em um
+ciclo curto em vez de uma chamada só (openspec: `ai-agent-loop`):
+
+1. **Ler**: `search_in_files` (texto ou regex simples, inclusive dentro de scripts) e `read_range` (até 4000 caracteres). Só leem.
+2. **Perguntar**: `ask_user`, com 2 a 4 opções. O painel mostra botões; a sessão expira em 15 minutos.
+3. **Editar** uma ou mais vezes, **em uma cópia do site**: nada é publicado.
+4. **Prévia**: o painel mostra o antes e o depois de cada trecho. **Aplicar alteração** reaplica as edições no site real (e só então
+   conta na cota); **Descartar** apaga a sessão. Depois de aplicar, **Desfazer** restaura a última alteração (um nível, até 20 MB).
+
+Limites por pedido: `LLM_AGENT_MAX_STEPS` (6), `LLM_AGENT_MAX_USD` (0,15), `LLM_AGENT_MAX_SECONDS` (80). Cada passo entra no
+`llm_usage.jsonl` com `path: "agent-loop"` e no orçamento mensal. Custo típico: US$ 0,02 a 0,10 por pedido que chega à prévia
+(antes, ~US$ 0,006). `LLM_AGENT_STRONG_MODEL` faz uma segunda tentativa com um modelo mais forte quando o simples desiste.
+`LLM_AGENT_LOOP=false` volta ao agente de uma chamada, que aplica direto. Com chave só do Google, o ciclo não é usado.
+
 ## 3. Testar
 
 ### 3.1 Testes unitários (offline, sem chave, sem custo)

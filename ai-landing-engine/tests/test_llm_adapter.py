@@ -72,6 +72,7 @@ class EnvBase(unittest.TestCase):
             "LLM_MODEL_PRIMARY": "claude-haiku-4-5",
             "LLM_PROVIDER_FALLBACK": "google",
             "LLM_MODEL_FALLBACK": "gemini-3.1-flash",
+            "LLM_AGENT_LOOP": "false",   # these tests are about the one-call path (the loop has its own tests)
         }
         patcher = mock.patch.dict(os.environ, self.env)
         patcher.start()

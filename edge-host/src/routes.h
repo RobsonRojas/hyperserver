@@ -2200,14 +2200,11 @@ void handle_incident_create(Storage& db, int sock, const User& user, const json&
     api::send_json(sock, "201 Created", json{{"id", id}, {"severity", severity}});
 }
 
+// Runs `site_agent.py <head...> --site-dir <dir> <tail...>` for a site the user owns and answers the request with what the engine
+// printed. Returns true when the call APPLIED a change (a preview, a question, a discard or an undo do not count against the quota).
 template <class Storage>
-bool handle_agent(Storage& db, int sock, const User& user, const json& payload) {
-    std::string domain = payload.value("domain", "");
-    std::string instruction = payload.value("instruction", "");
-    if (domain.empty() || instruction.empty()) {
-        api::error(sock, 400, "domain and instruction are required");
-        return false;
-    }
+bool run_site_agent(Storage& db, int sock, const User& user, const std::string& domain,
+                    const std::vector<std::string>& head, const std::vector<std::string>& tail, int timeout_seconds) {
     UserSite site{};
     if (!find_site(db, domain, site)) {
         api::error(sock, 404, "site not found");
@@ -2236,11 +2233,13 @@ bool handle_agent(Storage& db, int sock, const User& user, const json& payload) 
         }
     }
     jobs::export_fence(lease);
+    std::vector<std::string> argv = {"python3", engine + "/site_agent.py"};
+    argv.insert(argv.end(), head.begin(), head.end());
+    argv.push_back("--site-dir");
+    argv.push_back(site_dir);
+    argv.insert(argv.end(), tail.begin(), tail.end());
     int rc = -1;
-    std::string out = api::run_process({"python3", engine + "/site_agent.py", "apply",
-                                        "--site-dir", site_dir, "--instruction", instruction,
-                                        "--customization-mode", customization_mode(site)},
-                                       60, rc);
+    std::string out = api::run_process(argv, timeout_seconds, rc);
     jobs::clear_fence();
     if (lease.held) locks::release(lock_conn.db, lease);
     if (out.empty()) {
@@ -2267,7 +2266,46 @@ bool handle_agent(Storage& db, int sock, const User& user, const json& payload) 
     }
     api::ok_json(sock, json{{"result", result},
                             {"view_url", "/site/" + site.domain + "/index.html"}});
-    return true;
+    return result.value("status", "applied") == "applied";
+}
+
+// POST /api/agent: a natural-language instruction. The engine answers with `status`: "applied" (the simple interpreter understood it
+// and it is live), "preview" (the AI prepared changes that wait for the owner's confirmation) or "question".
+template <class Storage>
+bool handle_agent(Storage& db, int sock, const User& user, const json& payload) {
+    std::string domain = payload.value("domain", "");
+    std::string instruction = payload.value("instruction", "");
+    if (domain.empty() || instruction.empty()) {
+        api::error(sock, 400, "domain and instruction are required");
+        return false;
+    }
+    UserSite site{};
+    std::string mode = find_site(db, domain, site) ? customization_mode(site) : "template";
+    return run_site_agent(db, sock, user, domain, {"apply"}, {"--instruction=" + instruction, "--customization-mode", mode}, 120);
+}
+
+// POST /api/agent/{answer,apply,discard,undo}: the next steps of a request that stopped at a question or a preview.
+template <class Storage>
+bool handle_agent_step(Storage& db, int sock, const User& user, const std::string& action, const json& payload) {
+    std::string domain = payload.value("domain", "");
+    std::string session = payload.value("session", "");
+    if (domain.empty() || (action != "undo" && session.empty())) {
+        api::error(sock, 400, action == "undo" ? "domain is required" : "domain and session are required");
+        return false;
+    }
+    std::vector<std::string> tail;
+    if (action != "undo") {
+        tail = {"--session=" + session};
+        if (action == "answer") {
+            std::string answer = payload.value("answer", "");
+            if (answer.empty() || answer.size() > 200) {
+                api::error(sock, 400, "answer is required (up to 200 characters)");
+                return false;
+            }
+            tail.push_back("--answer=" + answer);   // one argument: a value starting with "-" is not taken for an option
+        }
+    }
+    return run_site_agent(db, sock, user, domain, {"agent", action}, tail, 120);
 }
 
 template <class Storage>
@@ -5616,6 +5654,19 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
                 return true;
             }
         }
+    }
+    if (method == "POST" && (path == "/api/agent/answer" || path == "/api/agent/apply" || path == "/api/agent/discard" || path == "/api/agent/undo")) {
+        std::string action = path.substr(11);
+        if (action == "apply") {
+            // Confirming is the moment a change goes live: it is gated and counted like an applied instruction.
+            jobs::Db queue;
+            if (!queue) { api::error(sock, 500, "billing is not available"); return true; }
+            if (!billing_gate(queue.db, sock, user.id, "ai_customizations", billing::counter_value(queue.db, user.id, "ai_customizations"))) return true;
+            if (handle_agent_step(db, sock, user, action, payload)) billing::counter_add(queue.db, user.id, "ai_customizations", 1);
+            return true;
+        }
+        handle_agent_step(db, sock, user, action, payload);
+        return true;
     }
     if (path == "/api/agent" && method == "POST") {
         // AI customisations per cycle (openspec: add-billing-and-reseller, 3.2 and 3.3). Attempts are counted.

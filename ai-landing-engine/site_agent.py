@@ -757,18 +757,25 @@ def _uploaded_noop(site_dir: str, instruction: str, args: dict) -> "Customizatio
     return not_understood("a IA não entendeu o pedido; descreva a alteração com mais detalhes")
 
 
+def noop_error(site_dir: str, text: str, args: dict) -> "CustomizationError":
+    """What the owner is told when the AI chose to do nothing (same wording for the one-call path and the loop)."""
+    if is_uploaded_static_site(site_dir):
+        return _uploaded_noop(site_dir, text, args)
+    reason = (args.get("reason") or "").strip()
+    return CustomizationError(f"não entendi a instrução: {reason or 'instrução ambígua ou fora de escopo'}")
+
+
 def _apply_llm(site_dir: str, text: str) -> dict:
+    import agent_loop
+    kind = "uploaded-static" if is_uploaded_static_site(site_dir) else "template"
+    if agent_loop.available():
+        return agent_loop.start(site_dir, text, kind)
     inventory = llm_adapter.build_inventory(site_dir, text)
     result = llm_adapter.interpret(text, inventory, site_dir=site_dir)
     tool = result["tool"]
     args = result["args"]
     if tool == "noop":
-        if is_uploaded_static_site(site_dir):
-            raise _uploaded_noop(site_dir, text, args)
-        reason = (args.get("reason") or "").strip()
-        raise CustomizationError(
-            f"não entendi a instrução: {reason or 'instrução ambígua ou fora de escopo'}"
-        )
+        raise noop_error(site_dir, text, args)
     applied = _execute_tool(site_dir, tool, args)
     return {
         **applied,
@@ -897,6 +904,13 @@ def _cli(argv: list[str] | None = None) -> int:
     p_apply.add_argument("--customization-mode", choices=("template", "uploaded-static"), default=None)
     p_apply.set_defaults(func=_cmd_apply)
 
+    p_agent = sub.add_parser("agent", help="continue, confirm, discard or undo an AI agent request")
+    p_agent.add_argument("action", choices=["answer", "apply", "discard", "undo"])
+    p_agent.add_argument("--site-dir", required=True)
+    p_agent.add_argument("--session", default="")
+    p_agent.add_argument("--answer", default="")
+    p_agent.set_defaults(func=_cmd_agent)
+
     p_pub = sub.add_parser(
         "publish-static",
         help="read validated files from stdin JSON, write to staging, and swap atomically",
@@ -907,22 +921,41 @@ def _cli(argv: list[str] | None = None) -> int:
     return args.func(args)
 
 
-def _cmd_apply(args) -> int:
+def _emit(call) -> int:
     import json
 
     try:
-        result = apply_instruction(args.site_dir, args.instruction, args.customization_mode)
+        result = call()
     except CustomizationError as exc:
         body = {"error": str(exc), "code": getattr(exc, "code", "invalid")}
         if getattr(exc, "reason", ""):
             body["reason"] = exc.reason
-        print(json.dumps(body))
+        print(json.dumps(body, ensure_ascii=False))
+        return 1
+    except llm_adapter.LLMUnavailable as exc:
+        print(json.dumps({"error": "a IA está indisponível no momento", "code": "llm_unavailable", "reason": exc.reason}, ensure_ascii=False))
         return 1
     except Exception as exc:  # pragma: no cover - defensive
         print(json.dumps({"error": f"{type(exc).__name__}: {exc}", "code": "invalid"}))
         return 1
+    result.setdefault("status", "applied")
     print(json.dumps({"ok": True, **result}, ensure_ascii=False))
     return 0
+
+
+def _cmd_apply(args) -> int:
+    return _emit(lambda: apply_instruction(args.site_dir, args.instruction, args.customization_mode))
+
+
+def _cmd_agent(args) -> int:
+    import agent_loop
+    if args.action == "answer":
+        return _emit(lambda: agent_loop.answer(args.site_dir, args.session, args.answer))
+    if args.action == "apply":
+        return _emit(lambda: agent_loop.apply(args.site_dir, args.session))
+    if args.action == "discard":
+        return _emit(lambda: agent_loop.discard(args.site_dir, args.session))
+    return _emit(lambda: agent_loop.undo(args.site_dir))
 
 
 def _cmd_publish_static(_args) -> int:  # noqa: ANN001

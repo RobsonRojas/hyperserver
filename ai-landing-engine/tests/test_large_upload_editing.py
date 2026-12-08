@@ -38,7 +38,7 @@ class LargeUploadEditing(unittest.TestCase):
         self.env = {"ANTHROPIC_API_KEY": "test-key", "GOOGLE_AI_API_KEY": "", "LLM_ENABLED": "true",
                     "LLM_USAGE_LOG_PATH": os.path.join(self.site + "-logs", "u.jsonl"),
                     "LLM_BUDGET_STATE_PATH": os.path.join(self.site + "-logs", "b.json"),
-                    "LLM_MONTHLY_BUDGET_USD": "20", "RELEASES_ENABLED": "false"}
+                    "LLM_MONTHLY_BUDGET_USD": "20", "RELEASES_ENABLED": "false", "LLM_AGENT_LOOP": "false"}
         os.makedirs(self.site + "-logs")
         self.addCleanup(shutil.rmtree, self.site + "-logs", ignore_errors=True)
         patcher = mock.patch.dict(os.environ, self.env)

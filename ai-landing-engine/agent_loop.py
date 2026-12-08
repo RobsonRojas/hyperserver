@@ -1,0 +1,667 @@
+"""The short agent loop for the AI customizer (openspec: ai-agent-loop).
+
+The one-call agent picks a tool from pre-selected excerpts and stops. This one can look first (``search_in_files``,
+``read_range``), ask the owner a short question (``ask_user``), chain a few edits, and stops at a PREVIEW: nothing is published
+until the owner confirms.
+
+How it stays safe and simple:
+* the loop runs on a COPY of the site (same domain name, releases off), so every edit tool works exactly as it does on the real
+  site; the preview is the difference between the copy and the original;
+* a session on disk keeps the conversation and the chosen edits (never the copy), for 15 minutes;
+* confirming replays the same edits on the real site after checking that it did not change meanwhile, with a copy kept for undo.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import tempfile
+import time
+
+import llm_adapter
+import site_fields
+import site_locate
+
+SESSION_TTL = 900
+UNDO_LIMIT_BYTES = 20 * 1024 * 1024
+MAX_SEARCH_RESULTS = 20
+MAX_READ_CHARS = 4000
+MAX_TOOL_RESULT = 6000
+PREVIEW_CHARS = 600
+MAX_PREVIEW_FILES = 10
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
+
+TEMPLATE_EDITS = ("change_header_color", "change_header_text", "set_text", "update_item", "add_menu_entry", "remove_menu_entry", "replace_in_file")
+UPLOADED_EDITS = ("replace_in_file", "insert_in_file", "set_esign_prefill")
+
+READ_TOOLS = {
+    "search_in_files": {
+        "description": "Procura um texto (sem diferenciar maiusculas e acentos) ou, com regex=true, uma expressao regular simples nos arquivos do site, INCLUSIVE dentro de scripts. So le. Devolve ate 20 resultados com o arquivo, a posicao e um trecho curto.",
+        "schema": {
+            "type": "object", "required": ["query"],
+            "properties": {
+                "query": {"type": "string", "description": "Texto ou expressao a procurar (ate 120 caracteres)"},
+                "regex": {"type": "boolean"},
+                "file": {"type": "string", "description": "Limitar a este arquivo (opcional)"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "read_range": {
+        "description": "Le um trecho de um arquivo do site, inclusive de scripts. So le. Ate 4000 caracteres por chamada; use a posicao devolvida por search_in_files.",
+        "schema": {
+            "type": "object", "required": ["file", "start"],
+            "properties": {
+                "file": {"type": "string"},
+                "start": {"type": "integer", "minimum": 0},
+                "length": {"type": "integer", "minimum": 1, "maximum": MAX_READ_CHARS},
+            },
+            "additionalProperties": False,
+        },
+    },
+}
+
+CONTROL_TOOLS = {
+    "ask_user": {
+        "description": "Faz UMA pergunta curta ao dono do site quando falta uma informacao que so ele sabe, com 2 a 4 opcoes de resposta. Nada e alterado ate ele responder.",
+        "schema": {
+            "type": "object", "required": ["question", "options"],
+            "properties": {
+                "question": {"type": "string", "maxLength": 300},
+                "options": {"type": "array", "minItems": 2, "maxItems": 4, "items": {"type": "string", "maxLength": 80}},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "finish": {
+        "description": "Encerra o pedido depois das edicoes feitas. O dono vera uma previa e decidira se aplica.",
+        "schema": {
+            "type": "object", "required": ["summary"],
+            "properties": {"summary": {"type": "string", "maxLength": 300, "description": "O que foi feito, em pt-BR"}},
+            "additionalProperties": False,
+        },
+    },
+}
+
+LOOP_PROMPT = """
+
+Voce trabalha em um ciclo curto, com poucos passos:
+- Antes de editar, se o texto ou o trecho citado nao estiver nos `excerpts`, use `search_in_files` e `read_range` (eles leem tambem dentro de scripts: rotulos e comportamentos muitas vezes ficam la).
+- Faca as edicoes com as ferramentas de edicao; se uma falhar, leia a mensagem de erro e corrija. Pode encadear poucas edicoes.
+- Quando terminar, chame `finish`. Nada vai ao ar: o dono ve uma previa e confirma.
+- Se faltar uma informacao que so o dono sabe (qual de dois campos, qual texto), use `ask_user` com 2 a 4 opcoes. Nao pergunte o que voce mesmo pode descobrir lendo.
+- Use `noop` com um motivo curto so quando o pedido nao puder ser atendido."""
+
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+def enabled() -> bool:
+    return os.environ.get("LLM_AGENT_LOOP", "true").strip().lower() not in ("false", "0", "off", "no")
+
+
+def max_steps() -> int:
+    try:
+        return max(1, min(20, int(os.environ.get("LLM_AGENT_MAX_STEPS", "6"))))
+    except ValueError:
+        return 6
+
+
+def max_usd() -> float:
+    try:
+        return max(0.001, float(os.environ.get("LLM_AGENT_MAX_USD", "0.15")))
+    except ValueError:
+        return 0.15
+
+
+def max_seconds() -> float:
+    try:
+        return max(5.0, float(os.environ.get("LLM_AGENT_MAX_SECONDS", "80")))
+    except ValueError:
+        return 80.0
+
+
+def _output_root(site_dir: str) -> str:
+    return os.path.dirname(os.path.realpath(site_dir))
+
+
+def _sessions_dir(site_dir: str) -> str:
+    return os.environ.get("AGENT_STATE_DIR") or os.path.join(_output_root(site_dir), ".agent-sessions")
+
+
+def _undo_dir(site_dir: str) -> str:
+    base = os.environ.get("AGENT_STATE_DIR")
+    root = os.path.join(base, ".undo") if base else os.path.join(_output_root(site_dir), ".agent-undo")
+    return os.path.join(root, os.path.basename(os.path.realpath(site_dir)))
+
+
+def _error(message: str, code: str = "not_understood", specific: bool = True):
+    import site_agent
+    if code == "not_understood":
+        return site_agent.not_understood(message, specific=specific)
+    err = site_agent.CustomizationError(message)
+    err.code = code
+    return err
+
+
+# --------------------------------------------------------------------------- #
+# Sessions (on disk, 15 minutes)
+# --------------------------------------------------------------------------- #
+def _session_path(site_dir: str, token: str) -> str:
+    if not _TOKEN_RE.match(token or ""):
+        raise _error("sessão inválida; repita o pedido", code="session")
+    return os.path.join(_sessions_dir(site_dir), token + ".json")
+
+
+def _sweep(site_dir: str) -> None:
+    root = _sessions_dir(site_dir)
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    now = time.time()
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            if now - os.path.getmtime(path) > SESSION_TTL:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+def _save(site_dir: str, session: dict) -> None:
+    root = _sessions_dir(site_dir)
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    path = os.path.join(root, session["token"] + ".json")
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(session, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _load(site_dir: str, token: str, status: str) -> dict:
+    path = _session_path(site_dir, token)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            session = json.load(fh)
+    except (OSError, ValueError):
+        raise _error("a sessão expirou ou não existe; repita o pedido", code="session")
+    if time.time() - session.get("created", 0) > SESSION_TTL:
+        _drop(site_dir, token)
+        raise _error("a sessão expirou; repita o pedido", code="session")
+    if session.get("domain") != os.path.basename(os.path.realpath(site_dir)):
+        raise _error("sessão inválida; repita o pedido", code="session")
+    if session.get("status") != status:
+        raise _error("essa etapa já foi concluída; repita o pedido", code="session")
+    return session
+
+
+def _drop(site_dir: str, token: str) -> None:
+    try:
+        os.unlink(_session_path(site_dir, token))
+    except (OSError, Exception):
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Working copy, hashes, previews
+# --------------------------------------------------------------------------- #
+def _visible_files(root: str) -> dict[str, bytes]:
+    """Every regular file of a site (symlinks and dot-directories skipped), as bytes."""
+    out: dict[str, bytes] = {}
+    root = os.path.realpath(root)
+    for dirpath, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in names:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                continue
+            try:
+                with open(path, "rb") as fh:
+                    out[os.path.relpath(path, root).replace(os.sep, "/")] = fh.read()
+            except OSError:
+                continue
+    return out
+
+
+def site_hash(site_dir: str) -> str:
+    h = hashlib.sha256()
+    for rel, data in sorted(_visible_files(site_dir).items()):
+        h.update(rel.encode() + b"\0" + hashlib.sha256(data).digest())
+    return h.hexdigest()
+
+
+@contextlib.contextmanager
+def _working_copy(site_dir: str):
+    """A copy of the site under a temporary root, with the same directory name (the domain), and no releases while it is used."""
+    tmp_root = tempfile.mkdtemp(prefix="agent-copy-")
+    copy = os.path.join(tmp_root, os.path.basename(os.path.realpath(site_dir)))
+    saved = {k: os.environ.get(k) for k in ("RELEASES_ENABLED", "SS_FENCE_OWNER", "SS_FENCE_KEY", "SS_FENCE_TOKEN")}
+    try:
+        shutil.copytree(os.path.realpath(site_dir), copy, symlinks=False, ignore=shutil.ignore_patterns(".*"))
+        os.environ["RELEASES_ENABLED"] = "false"
+        yield copy
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def _snippet(text: str, start: int, end: int) -> str:
+    return text[start:end][:PREVIEW_CHARS]
+
+
+def preview_changes(original: str, copy: str) -> list[dict]:
+    """Per changed file: the part that changed, before and after (each cut to 600 characters)."""
+    before_files = _visible_files(original)
+    after_files = _visible_files(copy)
+    changes: list[dict] = []
+    for rel in sorted(set(before_files) | set(after_files)):
+        old, new = before_files.get(rel), after_files.get(rel)
+        if old == new:
+            continue
+        if len(changes) >= MAX_PREVIEW_FILES:
+            changes.append({"file": "…", "kind": "more", "before": "", "after": ""})
+            break
+        try:
+            old_t = old.decode("utf-8") if old is not None else ""
+            new_t = new.decode("utf-8") if new is not None else ""
+        except UnicodeDecodeError:
+            changes.append({"file": rel, "kind": "binary", "before": "", "after": ""})
+            continue
+        prefix = 0
+        limit = min(len(old_t), len(new_t))
+        while prefix < limit and old_t[prefix] == new_t[prefix]:
+            prefix += 1
+        suffix = 0
+        while suffix < limit - prefix and old_t[len(old_t) - 1 - suffix] == new_t[len(new_t) - 1 - suffix]:
+            suffix += 1
+        pad = 60
+        a = max(0, prefix - pad)
+        changes.append({
+            "file": rel,
+            "kind": "created" if old is None else "deleted" if new is None else "changed",
+            "before": _snippet(old_t, a, len(old_t) - suffix + pad),
+            "after": _snippet(new_t, a, len(new_t) - suffix + pad),
+        })
+    return changes
+
+
+# --------------------------------------------------------------------------- #
+# Read tools
+# --------------------------------------------------------------------------- #
+def _readable(site_dir: str) -> dict[str, str]:
+    files = llm_adapter._read_static_files(site_dir)
+    return {rel: (site_fields.mask_platform_block(text) if rel.lower().endswith(".html") else text) for rel, text in files.items()}
+
+
+_NESTED_QUANTIFIER = re.compile(r"\([^)]*[+*][^)]*\)\s*[+*{]")
+
+
+def tool_search(site_dir: str, args: dict) -> str:
+    query = str(args.get("query") or "")
+    if not query.strip():
+        return "erro: informe o que procurar"
+    if len(query) > 120:
+        return "erro: a busca passa de 120 caracteres"
+    only = args.get("file")
+    files = _readable(site_dir)
+    if only:
+        files = {rel: text for rel, text in files.items() if rel == only}
+        if not files:
+            return f"erro: arquivo {only!r} não encontrado"
+    results: list[dict] = []
+    more = False
+    if args.get("regex"):
+        if _NESTED_QUANTIFIER.search(query):
+            return "erro: expressão regular complexa demais; simplifique"
+        try:
+            pattern = re.compile(query, re.I)
+        except re.error as exc:
+            return f"erro: expressão regular inválida ({exc})"
+        spans = lambda text: ((m.start(), m.end()) for m in pattern.finditer(text))   # noqa: E731
+        haystack = lambda text: text   # noqa: E731
+    else:
+        needle = site_locate.normalize(query)
+        def spans(text):   # noqa: E306
+            pos = text.find(needle)
+            while pos != -1:
+                yield pos, pos + len(needle)
+                pos = text.find(needle, pos + max(1, len(needle)))
+        haystack = site_locate.normalize
+    started = time.monotonic()
+    for rel in sorted(files):
+        text = files[rel]
+        for start, end in spans(haystack(text)):
+            if len(results) >= MAX_SEARCH_RESULTS:
+                more = True
+                break
+            results.append({"file": rel, "start": start,
+                            "snippet": " ".join(text[max(0, start - 70):end + 70].split())})
+        if more or time.monotonic() - started > 2:
+            more = more or time.monotonic() - started > 2
+            break
+    return json.dumps({"results": results, "more": more, "files": sorted(files)}, ensure_ascii=False)
+
+
+def tool_read(site_dir: str, args: dict) -> str:
+    rel = str(args.get("file") or "")
+    files = _readable(site_dir)
+    if rel not in files:
+        return f"erro: arquivo {rel!r} não encontrado; arquivos: {sorted(files)}"
+    text = files[rel]
+    start = max(0, int(args.get("start") or 0))
+    length = max(1, min(MAX_READ_CHARS, int(args.get("length") or 1500)))
+    return json.dumps({"file": rel, "start": start, "end": min(len(text), start + length), "total": len(text),
+                       "text": text[start:start + length]}, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------- #
+# One model turn (Anthropic, multi-turn tool use)
+# --------------------------------------------------------------------------- #
+def _tools_for(kind: str) -> dict[str, dict]:
+    edits = UPLOADED_EDITS if kind == "uploaded-static" else TEMPLATE_EDITS
+    tools = {name: llm_adapter.TOOL_SPECS[name] for name in edits if name in llm_adapter.TOOL_SPECS}
+    tools.update(READ_TOOLS)
+    tools.update(CONTROL_TOOLS)
+    tools["noop"] = llm_adapter.TOOL_SPECS["noop"]
+    return tools
+
+
+def _turn(pcfg: dict, tools: dict[str, dict], messages: list[dict]) -> tuple[list[dict], int, int]:
+    body = {
+        "model": pcfg["model"],
+        "max_tokens": 1500,
+        "system": llm_adapter.SYSTEM_PROMPT + LOOP_PROMPT,
+        "tools": [{"name": n, "description": s["description"], "input_schema": s["schema"]} for n, s in tools.items()],
+        "messages": messages,
+    }
+    if llm_adapter._prompts_logging_enabled():
+        llm_adapter._log_prompt(pcfg, body)
+    resp = llm_adapter._http_post(
+        os.environ.get("LLM_ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/") + "/v1/messages",   # the override is for tests
+        headers={"x-api-key": pcfg["key"], "anthropic-version": "2023-06-01", "content-type": "application/json"},
+        json_body=body, timeout=llm_adapter._timeout(),
+    )
+    if resp.status_code >= 400:
+        raise llm_adapter._http_failure("anthropic", resp.status_code)
+    data = resp.json()
+    usage = data.get("usage", {}) or {}
+    return data.get("content", []) or [], int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
+
+
+def _provider(strong: bool = False) -> dict | None:
+    for pcfg in llm_adapter._providers():
+        if pcfg["provider"] == "anthropic":
+            if strong:
+                model = os.environ.get("LLM_AGENT_STRONG_MODEL", "").strip()
+                if not model:
+                    return None
+                return {**pcfg, "model": llm_adapter._anthropic_model(model), "role": "strong"}
+            return pcfg
+    return None
+
+
+def available() -> bool:
+    return enabled() and llm_adapter.is_enabled() and _provider() is not None
+
+
+# --------------------------------------------------------------------------- #
+# The loop
+# --------------------------------------------------------------------------- #
+def _tool_result(tool_use_id: str, text: str, is_error: bool = False) -> dict:
+    block = {"type": "tool_result", "tool_use_id": tool_use_id, "content": text[:MAX_TOOL_RESULT]}
+    if is_error:
+        block["is_error"] = True
+    return {"role": "user", "content": [block]}
+
+
+def _finish(site_dir: str, copy: str, session: dict, summary: str) -> dict:
+    changes = preview_changes(site_dir, copy)
+    if not changes:
+        raise _error("a IA terminou sem mudar nada no site; descreva a alteração com mais detalhes")
+    session["status"] = "preview"
+    _save(site_dir, session)
+    return {"status": "preview", "session": session["token"], "changes": changes,
+            "summary": (summary or "alterações prontas para aplicar").strip()[:300],
+            "steps": session["steps"], "cost_usd": round(session["cost"], 5),
+            "expires_in": SESSION_TTL}
+
+
+def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instruction: str) -> dict:
+    import site_agent
+
+    tools = _tools_for(kind)
+    edit_names = set(UPLOADED_EDITS if kind == "uploaded-static" else TEMPLATE_EDITS)
+    limit_usd = max_usd()
+    hash_id = hashlib.sha256(session["domain"].encode()).hexdigest()[:12]
+    steps_here = 0
+    deadline = time.monotonic() + max_seconds()
+    while True:
+        if time.monotonic() > deadline:
+            raise _error("o pedido demorou demais; tente de novo ou divida-o em partes menores")
+        if steps_here >= max_steps():
+            raise _error("o pedido ficou grande demais para uma vez só; divida-o em partes menores")
+        if session["cost"] >= limit_usd:
+            raise _error("o pedido passou do limite de custo por alteração; divida-o em partes menores")
+        over, reason = llm_adapter.budget_exceeded()
+        if over:
+            raise llm_adapter.LLMUnavailable(reason, "budget")
+        started = time.monotonic()
+        content, tokens_in, tokens_out = _turn(pcfg, tools, session["messages"])
+        steps_here += 1
+        session["steps"] += 1
+        cost = llm_adapter.estimate_cost(pcfg["model"], tokens_in, tokens_out)
+        session["cost"] += cost
+        llm_adapter._record_spend(cost)
+        uses = [b for b in content if b.get("type") == "tool_use"]
+        text = " ".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
+        name = uses[0].get("name") if uses else None
+        llm_adapter._log_usage({
+            "ts": time.time(), "site_hash": hash_id, "path": "agent-loop", "provider": "anthropic", "model": pcfg["model"],
+            "tool": name, "ok": True, "error": None, "latency_ms": int((time.monotonic() - started) * 1000),
+            "tokens_in": tokens_in, "tokens_out": tokens_out, "cost_estimate_usd": cost, "retry_count": 0,
+            "schema_reject": False, "step": session["steps"],
+        })
+        if not uses:
+            if session["edits"]:
+                return _finish(site_dir, copy, session, text)
+            raise site_agent.noop_error(copy, instruction, {"reason": text})
+        use = uses[0]
+        args = use.get("input") or {}
+        session["messages"].append({"role": "assistant", "content": [b for b in content if b.get("type") == "text"] + [use]})
+        use_id = use.get("id", "")
+        if name not in tools:
+            session["messages"].append(_tool_result(use_id, f"erro: ferramenta {name!r} não existe", True))
+            continue
+        try:
+            llm_adapter._validate_tool_call(name, args) if name in llm_adapter.TOOL_SPECS else _validate_local(name, args)
+        except llm_adapter.LLMInterpretError as exc:
+            session["messages"].append(_tool_result(use_id, f"erro: argumentos inválidos ({exc})", True))
+            continue
+        if name == "search_in_files":
+            session["messages"].append(_tool_result(use_id, tool_search(copy, args)))
+        elif name == "read_range":
+            session["messages"].append(_tool_result(use_id, tool_read(copy, args)))
+        elif name == "ask_user":
+            session["status"] = "question"
+            session["pending"] = {"tool_use_id": use_id, "question": args["question"], "options": args["options"]}
+            _save(site_dir, session)
+            return {"status": "question", "session": session["token"], "question": args["question"],
+                    "options": args["options"], "expires_in": SESSION_TTL}
+        elif name == "finish":
+            return _finish(site_dir, copy, session, args.get("summary", ""))
+        elif name == "noop":
+            if session["edits"]:
+                return _finish(site_dir, copy, session, args.get("reason", ""))
+            raise site_agent.noop_error(copy, instruction, args)
+        elif name in edit_names:
+            try:
+                applied = site_agent._execute_tool(copy, name, args)
+            except site_agent.CustomizationError as exc:
+                session["messages"].append(_tool_result(use_id, f"erro: {exc}", True))
+                continue
+            session["edits"].append({"tool": name, "args": args})
+            session["messages"].append(_tool_result(use_id, f"ok: {applied.get('summary', 'alterado')}"))
+        else:   # pragma: no cover - the catalog is closed
+            session["messages"].append(_tool_result(use_id, "erro: ferramenta indisponível", True))
+
+
+def _validate_local(name: str, args: dict) -> None:
+    import jsonschema
+    spec = READ_TOOLS.get(name) or CONTROL_TOOLS.get(name)
+    try:
+        jsonschema.validate(instance=args, schema=spec["schema"])
+    except jsonschema.exceptions.ValidationError as exc:
+        raise llm_adapter.LLMInterpretError(exc.message) from exc
+
+
+def _replay(copy: str, edits: list[dict]) -> None:
+    import site_agent
+    for edit in edits:
+        site_agent._execute_tool(copy, edit["tool"], edit["args"])
+
+
+def start(site_dir: str, instruction: str, kind: str) -> dict:
+    """Begin a request: returns a preview or a question, or raises ``CustomizationError`` / ``LLMUnavailable``."""
+    if not llm_adapter.is_enabled():
+        raise llm_adapter.LLMUnavailable("LLM_ENABLED=false", "disabled")
+    pcfg = _provider()
+    if pcfg is None:
+        raise llm_adapter.LLMUnavailable("no anthropic provider configured", "no_key")
+    over, reason = llm_adapter.budget_exceeded()
+    if over:
+        raise llm_adapter.LLMUnavailable(reason, "budget")
+    _sweep(site_dir)
+    inventory = llm_adapter.build_inventory(site_dir, instruction)
+    # The token is hex: it never starts with "-", which argparse would take for an option.
+    session = {
+        "token": secrets.token_hex(24), "domain": os.path.basename(os.path.realpath(site_dir)), "kind": kind,
+        "created": time.time(), "status": "running", "instruction": instruction, "base_hash": site_hash(site_dir),
+        "messages": [{"role": "user", "content": llm_adapter._user_content(instruction, inventory)}],
+        "edits": [], "steps": 0, "cost": 0.0,
+    }
+    return _run_attempts(site_dir, session, kind, instruction)
+
+
+def _run_attempts(site_dir: str, session: dict, kind: str, instruction: str) -> dict:
+    import site_agent
+    pcfg = _provider()
+    try:
+        with _working_copy(site_dir) as copy:
+            _replay(copy, session["edits"])
+            return _drive(site_dir, copy, session, pcfg, kind, instruction)
+    except site_agent.CustomizationError as exc:
+        strong = _provider(strong=True)
+        # Only a plain "could not do it" is worth one more try with the stronger model, inside the same cost ceiling.
+        if strong is None or session["edits"] or getattr(exc, "code", "") != "not_understood" or getattr(exc, "specific", False) \
+                or session["cost"] >= max_usd() or session.get("strong"):
+            raise
+        session["strong"] = True
+        session["messages"] = session["messages"][:1]
+        with _working_copy(site_dir) as copy:
+            return _drive(site_dir, copy, session, strong, kind, instruction)
+
+
+def answer(site_dir: str, token: str, text: str) -> dict:
+    """Continue a session that asked a question."""
+    session = _load(site_dir, token, "question")
+    pending = session.pop("pending", None) or {}
+    text = " ".join(str(text or "").split())[:200]
+    if not text:
+        raise _error("responda a pergunta para continuar", code="session")
+    if pending.get("options") and text not in pending["options"]:
+        raise _error("escolha uma das opções oferecidas", code="session")
+    session["messages"].append(_tool_result(pending.get("tool_use_id", ""), f"o dono respondeu: {text}"))
+    session["status"] = "running"
+    return _run_attempts(site_dir, session, session["kind"], session["instruction"])
+
+
+def discard(site_dir: str, token: str) -> dict:
+    path = _session_path(site_dir, token)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            session = json.load(fh)
+    except (OSError, ValueError):
+        return {"status": "discarded"}
+    if session.get("domain") == os.path.basename(os.path.realpath(site_dir)):
+        _drop(site_dir, token)
+    return {"status": "discarded"}
+
+
+# --------------------------------------------------------------------------- #
+# Apply and undo
+# --------------------------------------------------------------------------- #
+def _dir_size(path: str) -> int:
+    return sum(len(v) for v in _visible_files(path).values())
+
+
+def _save_undo(site_dir: str) -> bool:
+    """A copy of the site before the change; False (and no undo) when the site is too big to keep one."""
+    target = _undo_dir(site_dir)
+    shutil.rmtree(target, ignore_errors=True)
+    if _dir_size(site_dir) > UNDO_LIMIT_BYTES:
+        return False
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    tmp = target + ".new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.copytree(os.path.realpath(site_dir), tmp, symlinks=False, ignore=shutil.ignore_patterns(".*"))
+    os.replace(tmp, target)
+    return True
+
+
+def _restore_from(site_dir: str, source: str) -> dict:
+    import release_store
+    import site_render
+    root = os.path.realpath(site_dir)
+    scratch = os.path.join(_output_root(site_dir), ".staging")
+    os.makedirs(scratch, exist_ok=True)
+    staging = os.path.join(scratch, f"{os.path.basename(root)}-undo-{secrets.token_hex(8)}")
+    shutil.copytree(source, staging, symlinks=False)
+    try:
+        return site_render.publish_static_dir(root, staging, release_store.fence_from_env(), quiet=True)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def apply(site_dir: str, token: str) -> dict:
+    """Confirm a preview: replay its edits on the real site (after checking nothing changed), keeping a copy for undo."""
+    import site_agent
+    session = _load(site_dir, token, "preview")
+    if site_hash(site_dir) != session.get("base_hash"):
+        _drop(site_dir, token)
+        raise _error("o site mudou depois dessa prévia; repita o pedido para ver o que muda agora", code="not_understood")
+    can_undo = _save_undo(site_dir)
+    files: list[str] = []
+    try:
+        for edit in session["edits"]:
+            result = site_agent._execute_tool(site_dir, edit["tool"], edit["args"])
+            files.extend(f for f in result.get("files", []) or [] if f not in files)
+    except Exception as exc:
+        if can_undo:
+            _restore_from(site_dir, _undo_dir(site_dir))
+            shutil.rmtree(_undo_dir(site_dir), ignore_errors=True)
+        _drop(site_dir, token)
+        raise _error(f"nada foi alterado: {exc}", code="invalid", specific=False) from exc
+    _drop(site_dir, token)
+    return {"status": "applied", "files": files, "summary": f"{len(session['edits'])} alteração(ões) aplicada(s) (interpretado por IA)",
+            "undo": can_undo}
+
+
+def undo(site_dir: str) -> dict:
+    source = _undo_dir(site_dir)
+    if not os.path.isdir(source):
+        raise _error("não há alteração da IA para desfazer", code="session")
+    result = _restore_from(site_dir, source)
+    shutil.rmtree(source, ignore_errors=True)
+    return {"status": "undone", "files": result.get("files", []), "summary": "alteração desfeita"}

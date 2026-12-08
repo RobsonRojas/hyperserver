@@ -120,6 +120,56 @@ async function main() {
   check("agente: IA recusada pelo provedor diz 'indisponível no momento'", authMessage.includes("indisponível no momento"), authMessage);
   check("agente: IA recusada não diz que o modo de IA está desligado", !authMessage.includes("desligado"), authMessage);
 
+  // Question, preview, confirm, undo and discard (openspec: ai-agent-loop). The edge is stubbed in the page: what is checked is
+  // what the panel shows, what it sends back, and that text from the AI or the site is never rendered as HTML.
+  await page.evaluate(`(() => {
+    window.__realFetch = window.__realFetch || window.fetch;
+    window.__agentCalls = [];
+    const reply = (body, status = 200) => Promise.resolve(new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }));
+    window.fetch = (url, opts) => {
+      const u = String(url);
+      if (!u.includes('/api/agent')) return window.__realFetch(url, opts);
+      const body = opts && opts.body ? JSON.parse(opts.body) : {};
+      window.__agentCalls.push({ path: u.slice(u.indexOf('/api/agent') + 10) || '/', body });
+      if (u.endsWith('/api/agent')) return reply({ result: { status: 'question', session: 's1', question: 'Qual campo guarda o nome?', options: ['#nome', '#razao'] } });
+      if (u.endsWith('/answer')) return reply({ result: { status: 'preview', session: 's2', summary: 'ligado <b>forte</b>', changes: [{ file: 'index.html', kind: 'changed', before: '<button id="sign">', after: '<button id="sign" data-esign-trigger>' }] } });
+      if (u.endsWith('/apply')) return reply({ result: { status: 'applied', summary: '1 alteração aplicada', files: ['index.html'], undo: true } });
+      if (u.endsWith('/undo')) return reply({ result: { status: 'undone', summary: 'alteração desfeita' } });
+      if (u.endsWith('/discard')) return reply({ result: { status: 'discarded' } });
+      return window.__realFetch(url, opts);
+    };
+    return true; })()`);
+  const ask = async (text) => {
+    await page.evaluate(`(() => { const t = document.querySelector('textarea[placeholder^="Sua instrução"]'); t.value = ${JSON.stringify(text)}; t.dispatchEvent(new Event('input', { bubbles: true })); t.form.querySelector('button[type=submit]').click(); })()`);
+  };
+  const click = (testid) => page.evaluate(`document.querySelector('[data-testid="${testid}"]').click()`);
+  await ask("preencha o nome da assinatura");
+  const sawQuestion = await waitFor(page.evaluate, `!!document.querySelector('[data-testid="agent-question"]')`, 8000);
+  check("agente: a pergunta da IA aparece com um botão por opção", sawQuestion && (await page.evaluate(`document.querySelectorAll('[data-testid="agent-option"]').length`)) === 2);
+  await click("agent-option");
+  const sawPreview = await waitFor(page.evaluate, `!!document.querySelector('[data-testid="agent-preview-summary"]')`, 8000);
+  check("agente: a resposta leva à prévia", sawPreview);
+  check("agente: a resposta enviada leva a sessão e a opção escolhida", JSON.stringify((await page.evaluate(`window.__agentCalls[1]`))) === JSON.stringify({ path: "/answer", body: { domain, session: "s1", answer: "#nome" } }));
+  check("agente: a prévia mostra o antes e o depois", (await page.evaluate(`document.querySelector('[data-testid="agent-before"]').innerText`)) === '<button id="sign">' && (await page.evaluate(`document.querySelector('[data-testid="agent-after"]').innerText`)).includes("data-esign-trigger"));
+  check("agente: texto da IA nunca é interpretado como HTML", !(await page.evaluate(`!!document.querySelector('[data-testid="agent-pending"] b')`)) && (await page.evaluate(`document.querySelector('[data-testid="agent-preview-summary"]').innerText`)).includes("<b>forte</b>"));
+  await click("agent-confirm");
+  const sawUndo = await waitFor(page.evaluate, `!!document.querySelector('[data-testid="agent-undo"]')`, 8000);
+  check("agente: aplicar a prévia mostra o botão Desfazer", sawUndo);
+  check("agente: aplicar envia a sessão da prévia", JSON.stringify(await page.evaluate(`window.__agentCalls[2]`)) === JSON.stringify({ path: "/apply", body: { domain, session: "s2" } }));
+  check("agente: a prévia some depois de aplicada", !(await page.evaluate(`!!document.querySelector('[data-testid="agent-pending"]')`)));
+  await click("agent-undo");
+  const gone = await waitFor(page.evaluate, `!document.querySelector('[data-testid="agent-undo"]')`, 8000);
+  check("agente: desfazer chama a rota e o botão some", gone && (await page.evaluate(`window.__agentCalls[3].path`)) === "/undo");
+  await ask("preencha de novo");
+  await waitFor(page.evaluate, `!!document.querySelector('[data-testid="agent-option"]')`, 8000);
+  await click("agent-option");
+  await waitFor(page.evaluate, `!!document.querySelector('[data-testid="agent-discard"]')`, 8000);
+  await click("agent-discard");
+  const discarded = await waitFor(page.evaluate, `!document.querySelector('[data-testid="agent-pending"]')`, 8000);
+  await sleep(300);
+  check("agente: descartar apaga a prévia e avisa o servidor", discarded && (await page.evaluate(`window.__agentCalls[window.__agentCalls.length - 1]`)).path === "/discard");
+  await page.evaluate(`(() => { window.fetch = window.__realFetch; return true; })()`);
+
   const uploaded = await api("/api/sites/upload", {
     name: "Agent Upload " + USER,
     files: [{ path: "index.html", content: "<html><body><h1>Browser old title</h1></body></html>" }]

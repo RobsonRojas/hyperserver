@@ -1,0 +1,434 @@
+"""The short agent loop: read, ask, edit, preview, apply, discard and undo (openspec: ai-agent-loop).
+
+The provider is mocked at ``llm_adapter._http_post``. A fake model answers from a script, one answer per turn, and the tests also
+look at what the loop sent back to it (tool results), so a loop that did not really read would fail here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ENGINE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ENGINE_DIR not in sys.path:
+    sys.path.insert(0, ENGINE_DIR)
+import agent_loop  # noqa: E402
+import esign_button  # noqa: E402
+import llm_adapter  # noqa: E402
+import site_agent  # noqa: E402
+import site_render  # noqa: E402
+from tests.test_llm_adapter import FakeResponse  # noqa: E402
+
+
+def turn(*blocks, tin=100, tout=40):
+    content = []
+    for b in blocks:
+        if isinstance(b, str):
+            content.append({"type": "text", "text": b})
+        else:
+            name, args = b
+            content.append({"type": "tool_use", "id": "tu_" + name, "name": name, "input": args})
+    return FakeResponse(200, {"content": content, "usage": {"input_tokens": tin, "output_tokens": tout}})
+
+
+class Script:
+    """Answers the model's turns in order and remembers the conversation it was shown."""
+
+    def __init__(self, *turns):
+        self.turns = list(turns)
+        self.calls = []
+
+    def __call__(self, url, *, headers, json_body, timeout):
+        self.calls.append(json.loads(json.dumps(json_body)))
+        if not self.turns:
+            raise AssertionError("the loop asked the model more times than the test expected")
+        return self.turns.pop(0)
+
+    def last_tool_result(self, call=-1):
+        for message in reversed(self.calls[call]["messages"]):
+            if message["role"] == "user" and isinstance(message["content"], list):
+                return message["content"][0]["content"]
+        return None
+
+
+# The label of the name field only exists inside the script, like in the real Desmultado page.
+PAGE = ('<!doctype html><html><head><meta charset="utf-8"><title>Site</title></head><body><main>'
+        '<h1>Multa injusta</h1><label class="f" id="l-nome">Nome completo</label><input id="nome"><input id="email">'
+        '<button id="sign">Assinar procuração</button></main>'
+        '<script>function setMode(m){document.getElementById("l-nome").textContent = m==="pj" ? "Nome do sócio administrador" : "Nome completo";}</script>'
+        '</body></html>')
+
+
+class LoopBase(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="agent-loop-")
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.output = os.path.join(self.root, "output")
+        os.makedirs(self.output)
+        self.site = os.path.join(self.output, "site-u2")
+        os.makedirs(self.site)
+        self.env = {"ANTHROPIC_API_KEY": "k", "GOOGLE_AI_API_KEY": "", "LLM_ENABLED": "true", "LLM_AGENT_LOOP": "true",
+                    "LLM_USAGE_LOG_PATH": os.path.join(self.root, "u.jsonl"), "LLM_BUDGET_STATE_PATH": os.path.join(self.root, "b.json"),
+                    "LLM_MONTHLY_BUDGET_USD": "20", "RELEASES_ENABLED": "false", "LLM_AGENT_MAX_STEPS": "6", "LLM_AGENT_MAX_USD": "0.15"}
+        patcher = mock.patch.dict(os.environ, self.env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.write("index.html", PAGE)
+
+    def write(self, rel, text):
+        with open(os.path.join(self.site, rel), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def read(self, rel="index.html"):
+        with open(os.path.join(self.site, rel), encoding="utf-8") as fh:
+            return fh.read()
+
+    def run_loop(self, script, instruction="faça algo"):
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=script):
+            return site_agent.apply_instruction(self.site, instruction)
+
+    def sessions(self):
+        d = os.path.join(self.output, ".agent-sessions")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+
+class ReadTools(LoopBase):
+    def test_search_finds_text_inside_a_script_and_read_range_returns_the_surroundings(self):
+        found = json.loads(agent_loop.tool_search(self.site, {"query": "sócio administrador"}))
+        self.assertEqual(found["results"][0]["file"], "index.html")
+        self.assertIn("sócio administrador", found["results"][0]["snippet"])
+        start = found["results"][0]["start"]
+        got = json.loads(agent_loop.tool_read(self.site, {"file": "index.html", "start": start - 20, "length": 100}))
+        self.assertIn("sócio administrador", got["text"])
+
+    def test_search_ignores_case_and_accents_and_supports_a_simple_regex(self):
+        self.assertTrue(json.loads(agent_loop.tool_search(self.site, {"query": "SOCIO ADMINISTRADOR"}))["results"])
+        self.assertTrue(json.loads(agent_loop.tool_search(self.site, {"query": r"getElementById\(.l-nome.\)", "regex": True}))["results"])
+        self.assertIn("erro", agent_loop.tool_search(self.site, {"query": "(a+)+", "regex": True}))
+        self.assertIn("erro", agent_loop.tool_search(self.site, {"query": "(", "regex": True}))
+
+    def test_search_is_capped_at_twenty_results(self):
+        self.write("many.html", "<p>x</p>" * 100)
+        found = json.loads(agent_loop.tool_search(self.site, {"query": "<p>x</p>"}))
+        self.assertEqual(len(found["results"]), 20)
+        self.assertTrue(found["more"])
+
+    def test_read_range_is_capped_and_refuses_unknown_files(self):
+        self.write("big.js", "a" * 10000)
+        got = json.loads(agent_loop.tool_read(self.site, {"file": "big.js", "start": 0, "length": 9000}))
+        self.assertEqual(len(got["text"]), 4000)
+        self.assertIn("erro", agent_loop.tool_read(self.site, {"file": "../etc/passwd", "start": 0}))
+
+    def test_the_platform_block_is_not_readable(self):
+        self.write("index.html", esign_button.inject_static("d", {"pages": ["index.html"], "available": True}, {"index.html": PAGE})["index.html"])
+        self.assertEqual(json.loads(agent_loop.tool_search(self.site, {"query": "Continuar para a assinatura"}))["results"], [])
+        self.assertEqual(json.loads(agent_loop.tool_search(self.site, {"query": "data-esign-form"}))["results"], [])
+
+
+class Loop(LoopBase):
+    def test_it_reads_the_script_before_editing_and_ends_in_a_preview_that_publishes_nothing(self):
+        before = self.read()
+        script = Script(
+            turn(("search_in_files", {"query": "sócio administrador"})),
+            turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Multa injusta (teste)</h1>"})),
+            turn(("finish", {"summary": "título alterado"})),
+        )
+        result = self.run_loop(script, "acrescente (teste) ao título")
+        self.assertEqual(result["status"], "preview")
+        self.assertEqual(result["steps"], 3)
+        self.assertEqual(self.read(), before, "a preview must not touch the live site")
+        change = result["changes"][0]
+        self.assertEqual(change["file"], "index.html")
+        self.assertIn("(teste)", change["after"])
+        self.assertNotIn("(teste)", change["before"])
+        # what the model saw after the first turn was the real script text
+        self.assertIn("sócio administrador", script.last_tool_result(1))
+        self.assertTrue(result["session"])
+
+    def test_apply_replays_the_edits_on_the_site_and_discard_removes_the_session(self):
+        script = Script(turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Novo</h1>"})),
+                        turn(("finish", {"summary": "ok"})))
+        result = self.run_loop(script)
+        self.assertEqual(len(self.sessions()), 1)
+        applied = agent_loop.apply(self.site, result["session"])
+        self.assertEqual(applied["status"], "applied")
+        self.assertIn("<h1>Novo</h1>", self.read())
+        self.assertEqual(self.sessions(), [])
+        again = Script(turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Novo</h1>", "new": "<h1>Outro</h1>"})), turn(("finish", {"summary": "ok"})))
+        result = self.run_loop(again)
+        agent_loop.discard(self.site, result["session"])
+        self.assertEqual(self.sessions(), [])
+        self.assertIn("<h1>Novo</h1>", self.read())
+
+    def test_a_refused_edit_goes_back_to_the_model_which_can_correct_itself(self):
+        script = Script(
+            turn(("replace_in_file", {"relpath": "index.html", "old": "texto que não existe", "new": "x"})),
+            turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Certo</h1>"})),
+            turn(("finish", {"summary": "ok"})),
+        )
+        result = self.run_loop(script)
+        self.assertEqual(result["status"], "preview")
+        self.assertIn("erro", script.calls[1]["messages"][-1]["content"][0]["content"])
+        self.assertTrue(script.calls[1]["messages"][-1]["content"][0].get("is_error"))
+
+    def test_the_step_limit_stops_without_applying_anything(self):
+        os.environ["LLM_AGENT_MAX_STEPS"] = "3"
+        script = Script(*[turn(("search_in_files", {"query": "x"})) for _ in range(5)])
+        before = self.read()
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.run_loop(script)
+        self.assertIn("grande demais", str(ctx.exception))
+        self.assertEqual(len(script.calls), 3)
+        self.assertEqual(self.read(), before)
+        self.assertEqual(self.sessions(), [])
+
+    def test_the_cost_limit_stops_the_loop(self):
+        os.environ["LLM_AGENT_MAX_USD"] = "0.001"
+        script = Script(turn(("search_in_files", {"query": "x"}), tin=50000, tout=500), turn(("finish", {"summary": "x"})))
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.run_loop(script)
+        self.assertIn("limite de custo", str(ctx.exception))
+        self.assertEqual(len(script.calls), 1)
+
+    def test_the_time_limit_stops_the_loop(self):
+        os.environ["LLM_AGENT_MAX_SECONDS"] = "5"
+        script = Script(turn(("search_in_files", {"query": "x"})), turn(("finish", {"summary": "x"})))
+        clock = iter([0, 0, 100, 100, 100, 100])
+        with mock.patch("agent_loop.time.monotonic", side_effect=lambda: next(clock, 100)):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                self.run_loop(script)
+        self.assertIn("demorou demais", str(ctx.exception))
+
+    def test_every_step_is_logged_and_spends_the_budget(self):
+        script = Script(turn(("search_in_files", {"query": "x"})), turn(("noop", {"reason": "nada a fazer"})))
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script)
+        with open(self.env["LLM_USAGE_LOG_PATH"], encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh]
+        self.assertEqual([r["path"] for r in rows], ["agent-loop", "agent-loop"])
+        self.assertEqual([r["tool"] for r in rows], ["search_in_files", "noop"])
+        self.assertTrue(all(r["cost_estimate_usd"] > 0 for r in rows))
+
+    def test_a_noop_without_edits_shows_the_ais_reason(self):
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.run_loop(Script(turn(("noop", {"reason": "falta dizer qual campo"}))), "preencha o campo")
+        self.assertIn("falta dizer qual campo", str(ctx.exception))
+
+    def test_the_loop_can_be_turned_off(self):
+        os.environ["LLM_AGENT_LOOP"] = "false"
+        self.assertFalse(agent_loop.available())
+        script = Script(turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Direto</h1>"})))
+        result = self.run_loop(script)
+        self.assertEqual(result.get("status", "applied"), "applied")
+        self.assertIn("<h1>Direto</h1>", self.read())
+
+    def test_a_site_that_is_not_anthropic_configured_keeps_the_one_call_path(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "GOOGLE_AI_API_KEY": "g"}):
+            self.assertFalse(agent_loop.available())
+
+
+class StrongModel(LoopBase):
+    def test_a_plain_refusal_is_tried_once_more_with_the_strong_model(self):
+        os.environ["LLM_AGENT_STRONG_MODEL"] = "claude-opus-5-5"
+        models = []
+
+        def model(url, *, headers, json_body, timeout):
+            models.append(json_body["model"])
+            if len(models) == 1:
+                return turn(("noop", {"reason": "não sei"}))
+            if len(models) == 2:
+                return turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Forte</h1>"}))
+            return turn(("finish", {"summary": "ok"}))
+
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=model):
+            result = site_agent.apply_instruction(self.site, "faça algo difícil")
+        self.assertEqual(result["status"], "preview")
+        self.assertEqual(models, ["claude-haiku-4-5", "claude-opus-5-5", "claude-opus-5-5"])
+
+    def test_without_the_variable_a_refusal_is_final(self):
+        os.environ.pop("LLM_AGENT_STRONG_MODEL", None)
+        script = Script(turn(("noop", {"reason": "não sei"})))
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script)
+        self.assertEqual(len(script.calls), 1)
+
+    def test_a_specific_refusal_is_not_retried(self):
+        os.environ["LLM_AGENT_STRONG_MODEL"] = "claude-opus-5-5"
+        os.environ["LLM_AGENT_MAX_STEPS"] = "1"
+        script = Script(turn(("search_in_files", {"query": "x"})))
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script)
+        self.assertEqual(len(script.calls), 1)
+
+
+class Questions(LoopBase):
+    def test_a_question_waits_and_the_answer_continues_to_a_preview(self):
+        script = Script(turn(("ask_user", {"question": "Qual campo guarda o nome?", "options": ["#nome", "#email"]})))
+        asked = self.run_loop(script)
+        self.assertEqual(asked["status"], "question")
+        self.assertEqual(asked["options"], ["#nome", "#email"])
+        self.assertEqual(len(self.sessions()), 1)
+        follow = Script(turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Com #nome</h1>"})),
+                        turn(("finish", {"summary": "ok"})))
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=follow):
+            result = agent_loop.answer(self.site, asked["session"], "#nome")
+        self.assertEqual(result["status"], "preview")
+        self.assertIn("o dono respondeu: #nome", follow.last_tool_result(0))
+
+    def test_an_answer_outside_the_options_is_refused(self):
+        asked = self.run_loop(Script(turn(("ask_user", {"question": "Qual?", "options": ["a", "b"]}))))
+        with self.assertRaises(site_agent.CustomizationError):
+            agent_loop.answer(self.site, asked["session"], "c")
+
+    def test_an_expired_session_is_refused_and_nothing_is_applied(self):
+        asked = self.run_loop(Script(turn(("ask_user", {"question": "Qual?", "options": ["a", "b"]}))))
+        path = os.path.join(self.output, ".agent-sessions", asked["session"] + ".json")
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["created"] -= 3600
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            agent_loop.answer(self.site, asked["session"], "a")
+        self.assertIn("expirou", str(ctx.exception))
+        self.assertEqual(self.read(), PAGE)
+
+    def test_a_session_belongs_to_one_site_and_tokens_are_validated(self):
+        asked = self.run_loop(Script(turn(("ask_user", {"question": "Qual?", "options": ["a", "b"]}))))
+        other = os.path.join(self.output, "other-u3")
+        os.makedirs(other)
+        with self.assertRaises(site_agent.CustomizationError):
+            agent_loop.answer(other, asked["session"], "a")
+        for bad in ("../x", "", "a" * 10, "../../etc/passwd" + "a" * 20):
+            with self.assertRaises(site_agent.CustomizationError):
+                agent_loop.apply(self.site, bad)
+
+    def test_tokens_never_start_with_a_dash(self):
+        for _ in range(200):
+            token = Script(turn(("ask_user", {"question": "Qual?", "options": ["a", "b"]})))
+            with mock.patch.object(llm_adapter, "_http_post", side_effect=token):
+                asked = site_agent.apply_instruction(self.site, "faça algo")
+            self.assertFalse(asked["session"].startswith("-"))
+            self.assertRegex(asked["session"], r"^[0-9a-f]{48}$")
+            agent_loop.discard(self.site, asked["session"])
+
+    def test_a_preview_cannot_be_answered_and_a_question_cannot_be_applied(self):
+        asked = self.run_loop(Script(turn(("ask_user", {"question": "Qual?", "options": ["a", "b"]}))))
+        with self.assertRaises(site_agent.CustomizationError):
+            agent_loop.apply(self.site, asked["session"])
+
+
+class ApplyAndUndo(LoopBase):
+    def preview(self, new="<h1>Novo</h1>"):
+        return self.run_loop(Script(turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": new})),
+                                    turn(("finish", {"summary": "ok"}))))
+
+    def test_apply_is_refused_when_the_site_changed_meanwhile(self):
+        result = self.preview()
+        self.write("index.html", PAGE + "<!-- alterado por outra via -->")
+        changed = self.read()
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            agent_loop.apply(self.site, result["session"])
+        self.assertIn("mudou", str(ctx.exception))
+        self.assertEqual(self.read(), changed)
+        self.assertEqual(self.sessions(), [])
+
+    def test_undo_restores_the_site_once(self):
+        result = self.preview()
+        applied = agent_loop.apply(self.site, result["session"])
+        self.assertTrue(applied["undo"])
+        self.assertIn("<h1>Novo</h1>", self.read())
+        undone = agent_loop.undo(self.site)
+        self.assertEqual(undone["status"], "undone")
+        self.assertEqual(self.read(), PAGE)
+        with self.assertRaises(site_agent.CustomizationError):
+            agent_loop.undo(self.site)
+        self.assertEqual(self.read(), PAGE)
+
+    def test_a_failure_in_the_middle_of_applying_restores_the_site(self):
+        script = Script(
+            turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Um</h1>"})),
+            turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Um</h1>", "new": "<h1>Dois</h1>"})),
+            turn(("finish", {"summary": "ok"})),
+        )
+        result = self.run_loop(script)
+        real = site_agent._execute_tool
+        calls = {"n": 0}
+
+        def flaky(site_dir, tool, args):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise site_agent.CustomizationError("falha simulada")
+            return real(site_dir, tool, args)
+
+        with mock.patch.object(site_agent, "_execute_tool", side_effect=flaky):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                agent_loop.apply(self.site, result["session"])
+        self.assertIn("nada foi alterado", str(ctx.exception))
+        self.assertEqual(self.read(), PAGE)
+
+    def test_a_site_over_the_undo_limit_is_applied_without_undo(self):
+        self.write("big.js", "a" * 100)
+        result = self.preview()
+        with mock.patch.object(agent_loop, "UNDO_LIMIT_BYTES", 10):
+            applied = agent_loop.apply(self.site, result["session"])
+        self.assertFalse(applied["undo"])
+        self.assertIn("<h1>Novo</h1>", self.read())
+
+
+class SignaturePrefillThroughTheLoop(LoopBase):
+    def test_the_label_in_the_script_is_found_and_the_prefill_is_previewed(self):
+        self.write("index.html", esign_button.inject_static("d", {"pages": ["index.html"], "available": True}, {"index.html": PAGE})["index.html"])
+        script = Script(
+            turn(("search_in_files", {"query": "sócio administrador"})),
+            turn(("set_esign_prefill", {"relpath": "index.html", "button": "#sign", "name_from": "#nome", "email_from": "#email"})),
+            turn(("finish", {"summary": "ligado"})),
+        )
+        result = self.run_loop(script, 'O campo "Nome completo" deve vir do formulário "Atendimento Empresa" (Nome do sócio administrador)')
+        self.assertEqual(result["status"], "preview")
+        after = " ".join(c["after"] for c in result["changes"])
+        self.assertIn('data-esign-name-from="#nome"', after)
+        self.assertIn("sócio administrador", script.last_tool_result(1))
+        self.assertNotIn("data-esign-name-from", self.read())     # still only a preview
+        agent_loop.apply(self.site, result["session"])
+        self.assertIn('data-esign-name-from="#nome"', self.read())
+        self.assertNotIn("data-esign-open", self.read())
+
+
+class TemplateSites(LoopBase):
+    def setUp(self):
+        super().setUp()
+        self.site = site_render.instantiate("real-estate", "tpl.example.com", self.output)
+
+    def test_the_same_flow_works_for_a_template_site(self):
+        before = site_render.read_site_data(self.site)
+        script = Script(
+            turn(("change_header_color", {"color": "#0a7"})),
+            turn(("finish", {"summary": "cor do cabeçalho"})),
+        )
+        result = self.run_loop(script, "deixe o cabeçalho com uma cor mais viva")
+        self.assertEqual(result["status"], "preview")
+        self.assertEqual(site_render.read_site_data(self.site), before, "nothing is published by a preview")
+        self.assertTrue([c for c in result["changes"]])
+        agent_loop.apply(self.site, result["session"])
+        self.assertEqual(site_render.read_site_data(self.site)["site"]["header"]["color"], "#0a7")
+        agent_loop.undo(self.site)
+        self.assertEqual(site_render.read_site_data(self.site), before)
+
+    def test_template_sites_do_not_get_the_uploaded_site_tools(self):
+        names = set(agent_loop._tools_for("template"))
+        self.assertIn("change_header_color", names)
+        self.assertNotIn("insert_in_file", names)
+        self.assertNotIn("set_esign_prefill", names)
+        uploaded = set(agent_loop._tools_for("uploaded-static"))
+        self.assertIn("insert_in_file", uploaded)
+        self.assertNotIn("change_header_color", uploaded)
+
+
+if __name__ == "__main__":
+    unittest.main()

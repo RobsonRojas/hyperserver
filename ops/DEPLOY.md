@@ -526,3 +526,14 @@ depois do `sync` e pode ser servido por qualquer um deles.
    disco) e repita a publicação; a próxima que der certo converge o ponteiro.
 7. **Reversão.** `RELEASES_ENABLED=false` e reinício: upload e edição voltam a gravar só no disco local. Os releases e
    ponteiros existentes ficam no storage e podem ser reativados depois; nada é apagado.
+
+## Agente de IA em ciclo: custo e arquivos
+
+O agente de IA prepara uma prévia que o dono confirma (`LLM_AGENT_LOOP`, ligado por padrão quando há chave da Anthropic). Cada pedido
+gasta mais que antes (US$ 0,02 a 0,10, contra ~US$ 0,006) e é limitado por `LLM_AGENT_MAX_STEPS`, `LLM_AGENT_MAX_USD` e
+`LLM_AGENT_MAX_SECONDS`; o orçamento mensal (`LLM_MONTHLY_BUDGET_USD`) continua valendo. Para voltar ao comportamento de uma chamada
+sem trocar a versão, ponha `LLM_AGENT_LOOP=false` no ambiente e reinicie o serviço.
+
+As sessões (15 minutos) e a cópia do "Desfazer" ficam em diretórios com ponto ao lado dos sites (`.agent-sessions`, `.agent-undo`) ou em
+`AGENT_STATE_DIR`. Podem ser apagados com segurança: só se perde uma prévia em andamento ou a chance de desfazer a última alteração.
+
