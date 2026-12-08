@@ -14,8 +14,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from tests.test_plans import BINARY, OUTPUT, PlanTestBase, call
 
-FAKE_PORT = int(os.environ.get("TEST_AGENT_FAKE_PORT", "18291"))
-EDGE_PORT = int(os.environ.get("TEST_AGENT_EDGE_PORT", "18292"))
+FAKE_PORT = int(os.environ.get("TEST_AGENT_FAKE_PORT", "18710"))
+EDGE_PORT = int(os.environ.get("TEST_AGENT_EDGE_PORT", "18711"))
 
 
 class FakeAnthropic(BaseHTTPRequestHandler):
