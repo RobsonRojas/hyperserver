@@ -377,13 +377,49 @@ def _tools_for(kind: str) -> dict[str, dict]:
     return tools
 
 
-def _turn(pcfg: dict, tools: dict[str, dict], messages: list[dict]) -> tuple[list[dict], int, int]:
+# The conversation is kept in a provider-neutral form (it is what the session file holds) and converted for each call:
+#   {"role": "user", "text": ...}
+#   {"role": "assistant", "text": ..., "call": {"id", "name", "args"}, "raw": <the provider's own parts, kept when it needs them>}
+#   {"role": "result", "id": ..., "name": ..., "text": ..., "error": bool}
+def _anthropic_messages(history: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for m in history:
+        if m["role"] == "user":
+            out.append({"role": "user", "content": m["text"]})
+        elif m["role"] == "assistant":
+            blocks = ([{"type": "text", "text": m["text"]}] if m.get("text") else [])
+            blocks.append({"type": "tool_use", "id": m["call"]["id"], "name": m["call"]["name"], "input": m["call"]["args"]})
+            out.append({"role": "assistant", "content": blocks})
+        else:
+            block = {"type": "tool_result", "tool_use_id": m["id"], "content": m["text"][:MAX_TOOL_RESULT]}
+            if m.get("error"):
+                block["is_error"] = True
+            out.append({"role": "user", "content": [block]})
+    return out
+
+
+def _google_contents(history: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for m in history:
+        if m["role"] == "user":
+            out.append({"role": "user", "parts": [{"text": m["text"]}]})
+        elif m["role"] == "assistant":
+            # Gemini 3 wants its own function-call part back (it carries a thought signature), so the raw parts are replayed.
+            parts = m.get("raw") or ([{"text": m["text"]}] if m.get("text") else []) + [{"functionCall": {"name": m["call"]["name"], "args": m["call"]["args"]}}]
+            out.append({"role": "model", "parts": parts})
+        else:
+            key = "error" if m.get("error") else "result"
+            out.append({"role": "user", "parts": [{"functionResponse": {"name": m["name"], "response": {key: m["text"][:MAX_TOOL_RESULT]}}}]})
+    return out
+
+
+def _turn_anthropic(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> dict:
     body = {
         "model": pcfg["model"],
         "max_tokens": 1500,
         "system": llm_adapter.SYSTEM_PROMPT + LOOP_PROMPT,
         "tools": [{"name": n, "description": s["description"], "input_schema": s["schema"]} for n, s in tools.items()],
-        "messages": messages,
+        "messages": _anthropic_messages(history),
     }
     if llm_adapter._prompts_logging_enabled():
         llm_adapter._log_prompt(pcfg, body)
@@ -396,18 +432,63 @@ def _turn(pcfg: dict, tools: dict[str, dict], messages: list[dict]) -> tuple[lis
         raise llm_adapter._http_failure("anthropic", resp.status_code)
     data = resp.json()
     usage = data.get("usage", {}) or {}
-    return data.get("content", []) or [], int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
+    content = data.get("content", []) or []
+    text = " ".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
+    use = next((b for b in content if b.get("type") == "tool_use"), None)
+    call = {"id": use.get("id", ""), "name": use.get("name"), "args": use.get("input") or {}} if use else None
+    return {"text": text, "call": call, "raw": None, "tokens_in": int(usage.get("input_tokens", 0)), "tokens_out": int(usage.get("output_tokens", 0))}
+
+
+def _turn_google(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> dict:
+    body = {
+        "systemInstruction": {"parts": [{"text": llm_adapter.SYSTEM_PROMPT + LOOP_PROMPT}]},
+        "tools": [{"functionDeclarations": [
+            {"name": n, "description": s["description"], "parameters": llm_adapter.gemini_schema(s["schema"])} for n, s in tools.items()]}],
+        "contents": _google_contents(history),
+        "generationConfig": {"maxOutputTokens": 1500},
+    }
+    if llm_adapter._prompts_logging_enabled():
+        llm_adapter._log_prompt(pcfg, body)
+    base = os.environ.get("LLM_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com").rstrip("/")   # the override is for tests
+    resp = llm_adapter._http_post(
+        f"{base}/v1beta/models/{pcfg['model']}:generateContent",
+        headers={"x-goog-api-key": pcfg["key"], "content-type": "application/json"},   # the key goes in a header, never in the URL
+        json_body=body, timeout=llm_adapter._timeout(),
+    )
+    if resp.status_code >= 400:
+        raise llm_adapter._gemini_failure(resp)
+    data = resp.json()
+    usage = data.get("usageMetadata", {}) or {}
+    candidates = data.get("candidates", []) or []
+    parts = ((candidates[0].get("content", {}) or {}).get("parts", []) or []) if candidates else []
+    text = " ".join(p.get("text", "") for p in parts if "text" in p and not p.get("thought")).strip()
+    fc = next((p for p in parts if p.get("functionCall")), None)
+    call = {"id": "g_" + secrets.token_hex(6), "name": fc["functionCall"].get("name"), "args": fc["functionCall"].get("args") or {}} if fc else None
+    return {"text": text, "call": call, "raw": parts if fc else None,
+            "tokens_in": int(usage.get("promptTokenCount", 0)), "tokens_out": int(usage.get("candidatesTokenCount", 0))}
+
+
+_TURNS = {"anthropic": _turn_anthropic, "google": _turn_google}
+
+
+def _turn(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> dict:
+    return _TURNS[pcfg["provider"]](pcfg, tools, history)
 
 
 def _provider(strong: bool = False) -> dict | None:
+    """The configured primary provider that has a key (Anthropic or Google); with ``strong``, the same provider on the stronger model."""
     for pcfg in llm_adapter._providers():
-        if pcfg["provider"] == "anthropic":
-            if strong:
-                model = os.environ.get("LLM_AGENT_STRONG_MODEL", "").strip()
-                if not model:
-                    return None
-                return {**pcfg, "model": llm_adapter._anthropic_model(model), "role": "strong"}
-            return pcfg
+        if pcfg["provider"] not in _TURNS:
+            continue
+        if strong:
+            model = os.environ.get("LLM_AGENT_STRONG_MODEL", "").strip()
+            if not model:
+                return None
+            model = llm_adapter._model_for(pcfg["provider"], model)
+            if pcfg["provider"] == "anthropic":
+                model = llm_adapter._anthropic_model(model)
+            return {**pcfg, "model": model, "role": "strong"}
+        return pcfg
     return None
 
 
@@ -418,11 +499,8 @@ def available() -> bool:
 # --------------------------------------------------------------------------- #
 # The loop
 # --------------------------------------------------------------------------- #
-def _tool_result(tool_use_id: str, text: str, is_error: bool = False) -> dict:
-    block = {"type": "tool_result", "tool_use_id": tool_use_id, "content": text[:MAX_TOOL_RESULT]}
-    if is_error:
-        block["is_error"] = True
-    return {"role": "user", "content": [block]}
+def _tool_result(call: dict, text: str, is_error: bool = False) -> dict:
+    return {"role": "result", "id": call["id"], "name": call["name"], "text": text[:MAX_TOOL_RESULT], "error": is_error}
 
 
 def _finish(site_dir: str, copy: str, session: dict, summary: str) -> dict:
@@ -457,44 +535,42 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
         if over:
             raise llm_adapter.LLMUnavailable(reason, "budget")
         started = time.monotonic()
-        content, tokens_in, tokens_out = _turn(pcfg, tools, session["messages"])
+        turn = _turn(pcfg, tools, session["messages"])
         steps_here += 1
         session["steps"] += 1
-        cost = llm_adapter.estimate_cost(pcfg["model"], tokens_in, tokens_out)
+        tokens_in, tokens_out = turn["tokens_in"], turn["tokens_out"]
+        cost = llm_adapter.estimate_cost(pcfg["model"], tokens_in, tokens_out, pcfg["provider"])
         session["cost"] += cost
         llm_adapter._record_spend(cost)
-        uses = [b for b in content if b.get("type") == "tool_use"]
-        text = " ".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
-        name = uses[0].get("name") if uses else None
+        text, call = turn["text"], turn["call"]
+        name = call["name"] if call else None
         llm_adapter._log_usage({
-            "ts": time.time(), "site_hash": hash_id, "path": "agent-loop", "provider": "anthropic", "model": pcfg["model"],
+            "ts": time.time(), "site_hash": hash_id, "path": "agent-loop", "provider": pcfg["provider"], "model": pcfg["model"],
             "tool": name, "ok": True, "error": None, "latency_ms": int((time.monotonic() - started) * 1000),
             "tokens_in": tokens_in, "tokens_out": tokens_out, "cost_estimate_usd": cost, "retry_count": 0,
             "schema_reject": False, "step": session["steps"],
         })
-        if not uses:
+        if call is None:
             if session["edits"]:
                 return _finish(site_dir, copy, session, text)
             raise site_agent.noop_error(copy, instruction, {"reason": text})
-        use = uses[0]
-        args = use.get("input") or {}
-        session["messages"].append({"role": "assistant", "content": [b for b in content if b.get("type") == "text"] + [use]})
-        use_id = use.get("id", "")
+        args = call["args"]
+        session["messages"].append({"role": "assistant", "text": text, "call": call, "raw": turn["raw"]})
         if name not in tools:
-            session["messages"].append(_tool_result(use_id, f"erro: ferramenta {name!r} não existe", True))
+            session["messages"].append(_tool_result(call, f"erro: ferramenta {name!r} não existe", True))
             continue
         try:
             llm_adapter._validate_tool_call(name, args) if name in llm_adapter.TOOL_SPECS else _validate_local(name, args)
         except llm_adapter.LLMInterpretError as exc:
-            session["messages"].append(_tool_result(use_id, f"erro: argumentos inválidos ({exc})", True))
+            session["messages"].append(_tool_result(call, f"erro: argumentos inválidos ({exc})", True))
             continue
         if name == "search_in_files":
-            session["messages"].append(_tool_result(use_id, tool_search(copy, args)))
+            session["messages"].append(_tool_result(call, tool_search(copy, args)))
         elif name == "read_range":
-            session["messages"].append(_tool_result(use_id, tool_read(copy, args)))
+            session["messages"].append(_tool_result(call, tool_read(copy, args)))
         elif name == "ask_user":
             session["status"] = "question"
-            session["pending"] = {"tool_use_id": use_id, "question": args["question"], "options": args["options"]}
+            session["pending"] = {"call": call, "question": args["question"], "options": args["options"]}
             _save(site_dir, session)
             return {"status": "question", "session": session["token"], "question": args["question"],
                     "options": args["options"], "expires_in": SESSION_TTL}
@@ -508,12 +584,12 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
             try:
                 applied = site_agent._execute_tool(copy, name, args)
             except site_agent.CustomizationError as exc:
-                session["messages"].append(_tool_result(use_id, f"erro: {exc}", True))
+                session["messages"].append(_tool_result(call, f"erro: {exc}", True))
                 continue
             session["edits"].append({"tool": name, "args": args})
-            session["messages"].append(_tool_result(use_id, f"ok: {applied.get('summary', 'alterado')}"))
+            session["messages"].append(_tool_result(call, f"ok: {applied.get('summary', 'alterado')}"))
         else:   # pragma: no cover - the catalog is closed
-            session["messages"].append(_tool_result(use_id, "erro: ferramenta indisponível", True))
+            session["messages"].append(_tool_result(call, "erro: ferramenta indisponível", True))
 
 
 def _validate_local(name: str, args: dict) -> None:
@@ -537,7 +613,7 @@ def start(site_dir: str, instruction: str, kind: str) -> dict:
         raise llm_adapter.LLMUnavailable("LLM_ENABLED=false", "disabled")
     pcfg = _provider()
     if pcfg is None:
-        raise llm_adapter.LLMUnavailable("no anthropic provider configured", "no_key")
+        raise llm_adapter.LLMUnavailable("no provider configured (missing API key)", "no_key")
     over, reason = llm_adapter.budget_exceeded()
     if over:
         raise llm_adapter.LLMUnavailable(reason, "budget")
@@ -547,7 +623,7 @@ def start(site_dir: str, instruction: str, kind: str) -> dict:
     session = {
         "token": secrets.token_hex(24), "domain": os.path.basename(os.path.realpath(site_dir)), "kind": kind,
         "created": time.time(), "status": "running", "instruction": instruction, "base_hash": site_hash(site_dir),
-        "messages": [{"role": "user", "content": llm_adapter._user_content(instruction, inventory)}],
+        "messages": [{"role": "user", "text": llm_adapter._user_content(instruction, inventory)}],
         "edits": [], "steps": 0, "cost": 0.0,
     }
     return _run_attempts(site_dir, session, kind, instruction)
@@ -581,7 +657,7 @@ def answer(site_dir: str, token: str, text: str) -> dict:
         raise _error("responda a pergunta para continuar", code="session")
     if pending.get("options") and text not in pending["options"]:
         raise _error("escolha uma das opções oferecidas", code="session")
-    session["messages"].append(_tool_result(pending.get("tool_use_id", ""), f"o dono respondeu: {text}"))
+    session["messages"].append(_tool_result(pending["call"], f"o dono respondeu: {text}"))
     session["status"] = "running"
     return _run_attempts(site_dir, session, session["kind"], session["instruction"])
 

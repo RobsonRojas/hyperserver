@@ -47,6 +47,29 @@ Todas as variáveis (com defaults):
 
 **Nunca commite chaves.** `.env` está no `.gitignore`; em produção use o ambiente do systemd ou secret manager.
 
+
+#### Trocar o provedor (Anthropic ou Gemini) só pelo `.env`
+
+Cada provedor tem a **sua própria chave** e o **seu modelo padrão**, em qualquer papel; o papel (primário ou fallback) só define a
+ordem. Nomes aceitos: `anthropic` e `google` (`gemini` vale como `google`). Linha vazia vale como o padrão. Um provedor sem chave é
+ignorado, e um nome desconhecido também (sem aparecer em mensagens).
+
+| Quero | `.env` |
+|---|---|
+| Anthropic, com Gemini de reserva (padrão) | `ANTHROPIC_API_KEY=…` e, opcional, `GOOGLE_AI_API_KEY=…` |
+| **Só Gemini** | `GOOGLE_AI_API_KEY=…`, `ANTHROPIC_API_KEY=` (vazia) e `LLM_PROVIDER_PRIMARY=gemini` |
+| Gemini primeiro, Anthropic de reserva | as duas chaves, `LLM_PROVIDER_PRIMARY=gemini`, `LLM_PROVIDER_FALLBACK=anthropic` |
+
+Um modelo de outro provedor (por exemplo `claude-…` com o provedor Gemini) é ignorado e vale o padrão do provedor. Depois de mudar,
+reinicie o serviço e rode `sudo ops/check-llm.sh`: ele verifica o provedor escolhido (a chave do Gemini vai em cabeçalho, nunca na
+URL). O agente em ciclo (2.4) funciona com os dois provedores.
+
+**Custo:** o orçamento mensal usa o preço do modelo; um modelo do Gemini fora da tabela usa o preço padrão do Gemini
+(US$ 0,30 por milhão de tokens de entrada e US$ 1,20 de saída), e não o da Anthropic.
+
+**Limite conhecido:** o formato das chamadas ao Gemini foi validado contra um servidor simulado, não contra a API real. Se a
+primeira chamada falhar com `config` (HTTP 400), confira o nome do modelo; com `auth`, a chave.
+
 ### 1.2 Pré-requisitos de privacidade (produção)
 
 - Conta Anthropic (ou Google) em modo **zero data retention** / Enterprise API.
@@ -94,7 +117,7 @@ result = llm_adapter.interpret("adicione uma entrada Blog no menu", inv)
 
 ### 2.4 O agente em ciclo (leitura, pergunta, prévia e desfazer)
 
-Para qualquer tipo de site, quando o interpretador simples não entende o pedido e há chave da Anthropic, o agente trabalha em um
+Para qualquer tipo de site, quando o interpretador simples não entende o pedido e há um provedor com chave (Anthropic ou Gemini), o agente trabalha em um
 ciclo curto em vez de uma chamada só (openspec: `ai-agent-loop`):
 
 1. **Ler**: `search_in_files` (texto ou regex simples, inclusive dentro de scripts) e `read_range` (até 4000 caracteres). Só leem.
@@ -106,7 +129,7 @@ ciclo curto em vez de uma chamada só (openspec: `ai-agent-loop`):
 Limites por pedido: `LLM_AGENT_MAX_STEPS` (6), `LLM_AGENT_MAX_USD` (0,15), `LLM_AGENT_MAX_SECONDS` (80). Cada passo entra no
 `llm_usage.jsonl` com `path: "agent-loop"` e no orçamento mensal. Custo típico: US$ 0,02 a 0,10 por pedido que chega à prévia
 (antes, ~US$ 0,006). `LLM_AGENT_STRONG_MODEL` faz uma segunda tentativa com um modelo mais forte quando o simples desiste.
-`LLM_AGENT_LOOP=false` volta ao agente de uma chamada, que aplica direto. Com chave só do Google, o ciclo não é usado.
+`LLM_AGENT_LOOP=false` volta ao agente de uma chamada, que aplica direto. O ciclo usa o provedor primário configurado (Anthropic ou Gemini).
 
 ## 3. Testar
 

@@ -227,9 +227,148 @@ class Loop(LoopBase):
         self.assertEqual(result.get("status", "applied"), "applied")
         self.assertIn("<h1>Direto</h1>", self.read())
 
-    def test_a_site_that_is_not_anthropic_configured_keeps_the_one_call_path(self):
+    def test_the_loop_follows_the_configured_provider(self):
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "GOOGLE_AI_API_KEY": "g"}):
+            self.assertTrue(agent_loop.available())
+            self.assertEqual(agent_loop._provider()["provider"], "google")
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "GOOGLE_AI_API_KEY": ""}):
             self.assertFalse(agent_loop.available())
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "a", "GOOGLE_AI_API_KEY": "g", "LLM_PROVIDER_PRIMARY": "gemini"}):
+            self.assertEqual(agent_loop._provider()["provider"], "google")
+            self.assertEqual(agent_loop._provider()["key"], "g")
+
+
+def gturn(*parts, tin=100, tout=40):
+    """A Gemini answer: parts are text or (name, args) function calls."""
+    out = []
+    for p in parts:
+        if isinstance(p, str):
+            out.append({"text": p})
+        else:
+            name, args = p
+            out.append({"functionCall": {"name": name, "args": args}, "thoughtSignature": "sig-" + name})
+    return FakeResponse(200, {"candidates": [{"content": {"role": "model", "parts": out}}],
+                              "usageMetadata": {"promptTokenCount": tin, "candidatesTokenCount": tout}})
+
+
+class GeminiScript(Script):
+    def __call__(self, url, *, headers, json_body, timeout):
+        self.urls = getattr(self, "urls", []) + [(url, dict(headers))]
+        return super().__call__(url, headers=headers, json_body=json_body, timeout=timeout)
+
+
+class GeminiLoop(LoopBase):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "GOOGLE_AI_API_KEY": "gkey", "LLM_PROVIDER_PRIMARY": "gemini"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_it_reads_edits_and_previews_through_gemini(self):
+        before = self.read()
+        script = GeminiScript(
+            gturn(("search_in_files", {"query": "sócio administrador"})),
+            gturn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Via Gemini</h1>"})),
+            gturn(("finish", {"summary": "ok"})),
+        )
+        result = self.run_loop(script, "mude o título")
+        self.assertEqual(result["status"], "preview")
+        self.assertEqual(self.read(), before)
+        self.assertIn("Via Gemini", result["changes"][0]["after"])
+        url, headers = script.urls[0]
+        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash:generateContent", url)
+        self.assertEqual(headers["x-goog-api-key"], "gkey")
+        self.assertNotIn("gkey", url, "the key must never be in the URL")
+        self.assertNotIn("x-api-key", headers)
+        agent_loop.apply(self.site, result["session"])
+        self.assertIn("<h1>Via Gemini</h1>", self.read())
+
+    def test_the_tool_result_goes_back_as_a_function_response_and_the_call_part_is_replayed_with_its_signature(self):
+        script = GeminiScript(
+            gturn(("search_in_files", {"query": "sócio administrador"})),
+            gturn(("noop", {"reason": "nada a fazer"})),
+        )
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script, "faça algo")
+        second = script.calls[1]["contents"]
+        self.assertEqual([c["role"] for c in second], ["user", "model", "user"])
+        self.assertEqual(second[1]["parts"][0]["thoughtSignature"], "sig-search_in_files")
+        response = second[2]["parts"][0]["functionResponse"]
+        self.assertEqual(response["name"], "search_in_files")
+        self.assertIn("sócio administrador", response["response"]["result"])
+
+    def test_a_refused_edit_is_sent_back_as_an_error_and_the_model_can_correct_itself(self):
+        script = GeminiScript(
+            gturn(("replace_in_file", {"relpath": "index.html", "old": "não existe", "new": "x"})),
+            gturn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Certo</h1>"})),
+            gturn(("finish", {"summary": "ok"})),
+        )
+        self.assertEqual(self.run_loop(script)["status"], "preview")
+        self.assertIn("error", script.calls[1]["contents"][-1]["parts"][0]["functionResponse"]["response"])
+
+    def test_the_function_declarations_carry_no_keyword_gemini_rejects(self):
+        script = GeminiScript(gturn(("noop", {"reason": "x"})))
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script)
+        declarations = script.calls[0]["tools"][0]["functionDeclarations"]
+        self.assertTrue(declarations)
+        self.assertNotIn("additionalProperties", json.dumps(declarations))
+
+    def test_a_question_is_asked_and_answered_through_gemini(self):
+        asked = self.run_loop(GeminiScript(gturn(("ask_user", {"question": "Qual?", "options": ["a", "b"]}))))
+        self.assertEqual(asked["status"], "question")
+        follow = GeminiScript(gturn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>B</h1>"})),
+                              gturn(("finish", {"summary": "ok"})))
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=follow):
+            result = agent_loop.answer(self.site, asked["session"], "a")
+        self.assertEqual(result["status"], "preview")
+        last = follow.calls[0]["contents"][-1]["parts"][0]["functionResponse"]
+        self.assertIn("o dono respondeu: a", last["response"]["result"])
+
+    def test_cost_is_priced_as_gemini_and_logged_with_the_provider(self):
+        os.environ["LLM_MODEL_PRIMARY"] = "gemini-9-pro"        # not in the price table
+        script = GeminiScript(gturn(("noop", {"reason": "x"}), tin=1_000_000, tout=0))
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script)
+        with open(self.env["LLM_USAGE_LOG_PATH"], encoding="utf-8") as fh:
+            row = [json.loads(line) for line in fh][0]
+        self.assertEqual((row["provider"], row["model"]), ("google", "gemini-9-pro"))
+        self.assertAlmostEqual(row["cost_estimate_usd"], 0.30)
+
+    def test_a_provider_failure_gives_a_fixed_reason_without_the_providers_text(self):
+        for status, reason in ((401, "auth"), (403, "auth"), (429, "server"), (503, "server"), (400, "config")):
+            with mock.patch.object(llm_adapter, "_http_post", return_value=FakeResponse(status, {"error": {"message": "SEGREDO do provedor"}})):
+                with self.assertRaises(site_agent.CustomizationError) as ctx:
+                    site_agent.apply_instruction(self.site, "faça algo")
+            self.assertEqual((ctx.exception.code, ctx.exception.reason), ("llm_unavailable", reason), status)
+            self.assertNotIn("SEGREDO", str(ctx.exception))
+
+    def test_gemini_answers_400_to_an_unknown_key_and_that_is_reported_as_auth(self):
+        invalid = FakeResponse(400, {"error": {"code": 400, "message": "API key not valid.", "details": [{"reason": "API_KEY_INVALID"}]}})
+        with mock.patch.object(llm_adapter, "_http_post", return_value=invalid):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, "faça algo")
+        self.assertEqual((ctx.exception.code, ctx.exception.reason), ("llm_unavailable", "auth"))
+        self.assertNotIn("API key not valid", str(ctx.exception))
+
+    def test_an_answer_with_no_candidates_is_a_plain_refusal(self):
+        empty = FakeResponse(200, {"candidates": [], "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 0}})
+        with mock.patch.object(llm_adapter, "_http_post", return_value=empty):
+            with self.assertRaises(site_agent.CustomizationError):
+                site_agent.apply_instruction(self.site, "faça algo")
+
+    def test_the_strong_model_stays_on_the_same_provider(self):
+        os.environ["LLM_AGENT_STRONG_MODEL"] = "gemini-9-pro"
+        models = []
+
+        def model(url, *, headers, json_body, timeout):
+            models.append(url.split("/models/")[1].split(":")[0])
+            return gturn(("noop", {"reason": "não sei"})) if len(models) == 1 else gturn(("noop", {"reason": "ainda não"}))
+
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=model):
+            with self.assertRaises(site_agent.CustomizationError):
+                site_agent.apply_instruction(self.site, "faça algo difícil")
+        self.assertEqual(models, ["gemini-3.1-flash", "gemini-9-pro"])
 
 
 class StrongModel(LoopBase):

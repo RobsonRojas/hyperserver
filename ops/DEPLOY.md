@@ -537,3 +537,11 @@ sem trocar a versão, ponha `LLM_AGENT_LOOP=false` no ambiente e reinicie o serv
 As sessões (15 minutos) e a cópia do "Desfazer" ficam em diretórios com ponto ao lado dos sites (`.agent-sessions`, `.agent-undo`) ou em
 `AGENT_STATE_DIR`. Podem ser apagados com segurança: só se perde uma prévia em andamento ou a chance de desfazer a última alteração.
 
+## Trocar o provedor de IA para o Gemini
+
+Edite `/etc/superserver/edge.env` e reinicie o serviço. Só Gemini: preencha `GOOGLE_AI_API_KEY`, deixe `ANTHROPIC_API_KEY` vazia e ponha
+`LLM_PROVIDER_PRIMARY=gemini`. Cada provedor usa a sua própria chave; linhas vazias valem o padrão. Depois rode
+`sudo ops/check-llm.sh`, que verifica o provedor escolhido e sai com 0 (ok), 1 (recusado ou sem resposta) ou 3 (IA desligada ou sem
+chave). O orçamento mensal (`LLM_MONTHLY_BUDGET_USD`) passa a ser estimado com os preços do Gemini. Para voltar, restaure as linhas
+anteriores do arquivo.
+

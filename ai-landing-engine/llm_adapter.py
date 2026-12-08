@@ -53,6 +53,19 @@ class LLMUnavailable(Exception):
         self.reason = reason
 
 
+def _gemini_failure(resp) -> "LLMUnavailable":
+    """Gemini answers 400 (not 401) to a key it does not know; the body says API_KEY_INVALID. Read here, never repeated."""
+    status = resp.status_code
+    if status == 400:
+        try:
+            body = json.dumps(resp.json())
+        except Exception:   # not JSON: nothing to read
+            body = ""
+        if "API_KEY_INVALID" in body:
+            return LLMUnavailable("provider rejected the credentials (HTTP 400)", "auth")
+    return _http_failure("google", status)
+
+
 def _http_failure(provider: str, status: int) -> "LLMUnavailable":
     if status in (401, 403):
         return LLMUnavailable(f"{provider} http {status} (credentials refused)", "auth")
@@ -257,16 +270,21 @@ def _budget_state_path() -> str:
 
 # USD per 1M tokens (input, output). Confirm at implementation time; override
 # via env PRICES_JSON if a provider changes pricing.
+# USD per million tokens (input, output). A model that is not listed is priced at the default of ITS provider, so a Gemini model is
+# never billed like Haiku (and the other way round).
 _PRICES = {
     "claude-haiku-4-5": (1.00, 5.00),
     "claude-haiku-4.5": (1.00, 5.00),   # old (invalid) spelling, kept so past usage log lines still price
     "gemini-3.1-flash": (0.30, 1.20),
 }
 _DEFAULT_PRICE = (1.00, 5.00)
+_DEFAULT_PRICES = {"anthropic": (1.00, 5.00), "google": (0.30, 1.20)}
 
 
-def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
-    pin, pout = _PRICES.get(model, _DEFAULT_PRICE)
+def estimate_cost(model: str, tokens_in: int, tokens_out: int, provider: str = "") -> float:
+    default = _DEFAULT_PRICES.get(normalize_provider(provider)) or (
+        _DEFAULT_PRICES["google"] if str(model).startswith("gemini") else _DEFAULT_PRICE)
+    pin, pout = _PRICES.get(model, default)
     return round((tokens_in * pin + tokens_out * pout) / 1_000_000.0, 8)
 
 
@@ -275,18 +293,46 @@ def _anthropic_model(model: str) -> str:
     return model.replace(".", "-") if model.startswith("claude-") else model
 
 
+# Each provider has its own key and its own default model, whatever role (primary or fallback) it plays.
+PROVIDER_KEYS = {"anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_AI_API_KEY"}
+DEFAULT_MODELS = {"anthropic": "claude-haiku-4-5", "google": "gemini-3.1-flash"}
+_PROVIDER_ALIASES = {"gemini": "google"}
+
+
+def normalize_provider(name: str) -> str:
+    """``gemini`` is accepted for ``google``; anything else is returned lower-cased (unknown names are dropped by ``_providers``)."""
+    name = (name or "").strip().lower()
+    return _PROVIDER_ALIASES.get(name, name)
+
+
+def _model_for(provider: str, configured: str) -> str:
+    """The configured model, unless it is empty or belongs to another provider (a claude-* id sent to Gemini, or the opposite)."""
+    model = (configured or "").strip()
+    other = "gemini" if provider == "anthropic" else "claude-"
+    if not model or model.startswith(other):
+        return DEFAULT_MODELS[provider]
+    return model
+
+
 def _providers() -> list[dict]:
-    """Configured providers in order: primary, then fallback (skipping keyless)."""
+    """Configured providers in order: primary, then fallback. A provider without its key, with an unknown name, or already listed is skipped."""
+    # An empty value in the .env ("LLM_PROVIDER_PRIMARY=") means "the default", not "no provider".
     plan = [
-        ("primary", _env("LLM_PROVIDER_PRIMARY", "anthropic"), _env("LLM_MODEL_PRIMARY", "claude-haiku-4-5"), _env("ANTHROPIC_API_KEY")),
-        ("fallback", _env("LLM_PROVIDER_FALLBACK", "google"), _env("LLM_MODEL_FALLBACK", "gemini-3.1-flash"), _env("GOOGLE_AI_API_KEY")),
+        ("primary", _env("LLM_PROVIDER_PRIMARY") or "anthropic", _env("LLM_MODEL_PRIMARY")),
+        ("fallback", _env("LLM_PROVIDER_FALLBACK") or "google", _env("LLM_MODEL_FALLBACK")),
     ]
     seen: set[str] = set()
     providers = []
-    for role, provider, model, key in plan:
-        if not key or provider in seen:
+    for role, name, model in plan:
+        provider = normalize_provider(name)
+        key_var = PROVIDER_KEYS.get(provider)
+        if key_var is None or provider in seen:
+            continue
+        key = _env(key_var)
+        if not key:
             continue
         seen.add(provider)
+        model = _model_for(provider, model)
         if provider == "anthropic":
             model = _anthropic_model(model)
         providers.append({"role": role, "provider": provider, "model": model, "key": key})
@@ -482,6 +528,18 @@ def _call_anthropic(pcfg: dict, instruction: str, inventory: dict) -> dict:
     raise LLMInterpretError("model returned no tool call")
 
 
+_GEMINI_UNSUPPORTED = {"additionalProperties", "$schema", "default", "examples", "title"}
+
+
+def gemini_schema(schema):
+    """The tool schema without the JSON Schema keywords Gemini's function declarations do not accept (it answers 400 to them)."""
+    if isinstance(schema, dict):
+        return {k: gemini_schema(v) for k, v in schema.items() if k not in _GEMINI_UNSUPPORTED}
+    if isinstance(schema, list):
+        return [gemini_schema(v) for v in schema]
+    return schema
+
+
 def _call_gemini(pcfg: dict, instruction: str, inventory: dict) -> dict:
     body = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -491,7 +549,7 @@ def _call_gemini(pcfg: dict, instruction: str, inventory: dict) -> dict:
                     {
                         "name": name,
                         "description": spec["description"],
-                        "parameters": spec["schema"],
+                        "parameters": gemini_schema(spec["schema"]),
                     }
                     for name, spec in TOOL_SPECS.items()
                 ]
@@ -513,7 +571,7 @@ def _call_gemini(pcfg: dict, instruction: str, inventory: dict) -> dict:
         timeout=_timeout(),
     )
     if resp.status_code >= 400:
-        raise _http_failure("gemini", resp.status_code)
+        raise _gemini_failure(resp)
 
     data = resp.json()
     usage = data.get("usageMetadata", {}) or {}
@@ -630,7 +688,7 @@ def interpret(instruction: str, inventory: dict, site_dir: str = "") -> dict:
                 raise
 
             cost = estimate_cost(
-                pcfg["model"], result.get("tokens_in", 0), result.get("tokens_out", 0)
+                pcfg["model"], result.get("tokens_in", 0), result.get("tokens_out", 0), pcfg["provider"]
             )
             _record_spend(cost)
             _log_usage({

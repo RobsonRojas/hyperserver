@@ -1,0 +1,9 @@
+## Decisões
+
+- **Chave por provedor.** `_providers()` passa a montar a lista a partir dos nomes: `PROVIDER_KEYS = {"anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_AI_API_KEY"}`, com `gemini -> google` como apelido (`normalize_provider`). O papel (primário, fallback) só define a ordem. Nomes desconhecidos são ignorados.
+- **Modelo padrão por provedor.** `DEFAULT_MODELS = {"anthropic": "claude-haiku-4-5", "google": "gemini-3.1-flash"}`. `LLM_MODEL_PRIMARY` e `LLM_MODEL_FALLBACK` vazios usam o padrão do provedor. Se o nome do modelo é de outro provedor (por exemplo `claude-*` com o provedor `google`), o padrão do provedor é usado, para não mandar um modelo ao lugar errado.
+- **Compatibilidade.** Quem tem só `ANTHROPIC_API_KEY` não muda nada. Quem tem `LLM_PROVIDER_PRIMARY=anthropic`, `LLM_PROVIDER_FALLBACK=google` e as duas chaves segue com a mesma ordem.
+- **Ciclo por provedor.** `agent_loop._turn` vira uma pequena interface com duas implementações: Anthropic (mensagens `tool_use` e `tool_result`) e Google (`functionCall` e `functionResponse`). O histórico da sessão passa a ser guardado em um formato neutro `{role, text, calls, results}` e convertido por provedor a cada chamada, para que uma sessão iniciada em um provedor possa continuar no mesmo (troca no meio da sessão não é suportada). `_provider()` devolve o primeiro provedor configurado com chave.
+- **Preços.** `_PRICES` ganha uma entrada por modelo conhecido e `DEFAULT_PRICE = {"anthropic": (1.00, 5.00), "google": (0.30, 1.20)}`; `estimate_cost` recebe o provedor.
+- **`ops/check-llm.sh`.** Lê o provedor primário efetivo e testa Anthropic (`/v1/messages`) ou Google (`generateContent` com `x-goog-api-key` no cabeçalho, nunca na URL), com a chave por `curl -K -`, como hoje.
+- **Fora de escopo**: outros provedores (OpenAI etc.), troca de provedor por site e escolha de provedor pelo painel.
