@@ -114,3 +114,12 @@ faltar entrada.
 | Abrir o assinador | add-e-signature-providers | `ai-landing-engine/esign.js` | `tests/test_esign.py` (Chrome), `ai-landing-engine/tests/test_esign_button.py` |
 | Botão indisponível sem provedor | add-e-signature-providers | `ai-landing-engine/esign_button.py` | `ai-landing-engine/tests/test_esign_button.py`, `tests/test_esign.py` |
 | Inserção em páginas | add-e-signature-providers | `ai-landing-engine/esign_button.py`, `edge-host/src/esign_routes.h` (`esign_publish`) | `ai-landing-engine/tests/test_esign_button.py`, `tests/test_esign.py` |
+| Password visibility toggle | add-show-password-toggle | `admin-panel/index.html` | `tests/browser/password_toggle_check.mjs` |
+| Locate the Target Text in Large Files | ai-locate-text-in-large-files | `ai-landing-engine/site_locate.py`, `ai-landing-engine/llm_adapter.py` | `ai-landing-engine/tests/test_site_locate.py`, `ai-landing-engine/tests/test_large_upload_editing.py` |
+| Unambiguous Replacement in Uploaded Files | ai-locate-text-in-large-files | `ai-landing-engine/site_agent.py` (`replace_in_uploaded_file`) | `ai-landing-engine/tests/test_large_upload_editing.py`, `ai-landing-engine/tests/test_uploaded_static_agent.py` |
+| Honest Answer When Nothing Is Found | ai-locate-text-in-large-files | `ai-landing-engine/site_agent.py` (`noop_error`, `_uploaded_noop`) | `ai-landing-engine/tests/test_large_upload_editing.py` |
+| Editor Applies Only to Sites With Structured Content | fix-content-editor-on-uploaded-sites | `edge-host/src/routes.h` (`reply_no_structured_content`), `ai-landing-engine/content_api.py` | `tests/test_content_editor.py`, `ai-landing-engine/tests/test_content_api.py` |
+| Panel Offers Only the Edit Paths That Apply | fix-content-editor-on-uploaded-sites | `admin-panel/index.html` | `tests/browser/content_editor_check.mjs` |
+| Accurate Unavailability Reason | fix-site-agent-availability-and-layout | `ai-landing-engine/llm_adapter.py` (`_http_failure`), `admin-panel/index.html` | `ai-landing-engine/tests/test_llm_adapter.py`, `tests/browser/agent_check.mjs` |
+| AI Health Check for Operators | fix-site-agent-availability-and-layout | `ops/check-llm.sh` | `tests/deploy/test_check_llm.py` |
+| Agent Area Beside the Site Preview | fix-site-agent-availability-and-layout | `admin-panel/index.html` | `tests/browser/agent_check.mjs` |
