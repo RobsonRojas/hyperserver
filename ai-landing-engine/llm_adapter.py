@@ -215,7 +215,7 @@ Regras:
 - Se a instrução for ambígua, pedir várias mudanças conflitantes, for fora do catálogo ou insegura, use a ferramenta `noop` explicando em pt-BR, sem adivinhar.
 - Em sites enviados por upload o inventário traz `excerpts` (trechos do CÓDIGO-FONTE ORIGINAL dos arquivos, com `file` e `offset`), `text_map` (um mapa do texto visível, só para você se orientar) e `file_heads` (começo dos arquivos). Para `replace_in_file`, copie `old` EXATAMENTE de um `source` em `excerpts`, com as tags e a pontuação como estão, e inclua texto ao redor suficiente para o trecho aparecer UMA ÚNICA vez no arquivo. Nunca use uma linha do `text_map` como `old`. Se o texto citado pelo usuário não estiver em nenhum `excerpt` nem no `text_map`, use `noop`: não adivinhe onde editar.
 - Pedido sobre o formulário de assinatura ("Nome completo", "e-mail de quem assina", "preencher com os dados do formulário X"): use `set_esign_prefill`. O inventário traz `esign` (páginas com assinatura, botões do site e quais já abrem a assinatura) e `page_fields` (campos da página com `id`, `label`, `type` e `form`). Escolha o botão que o usuário cita ou, se ele não citar, o botão que leva à assinatura (por exemplo um texto como "Assinar procuração"); em `name_from` e `email_from` use só ids de `page_fields`. Se houver campos equivalentes em formulários diferentes, passe todos separados por vírgula. Se `esign` não existir no inventário, a assinatura não está ativa: use `noop` e diga isso.
-- Pedido para um botão "direcionar para a assinatura no provedor" ou "enviar a procuração para assinar": o atributo `data-esign-trigger` só abre o formulário da plataforma (que assina um documento fixo do dono); NÃO envia o documento que a página monta. Se o inventário tem `esign.document_endpoint` e `esign.page_webhook`, o envio é ligado trocando o valor dessa constante pelo endereço (`replace_in_file`; o valor atual está em `page_webhook.value`, normalmente vazio). A página precisa mandar a esse endereço um JSON com `signer` ({name, email}), `consent` (true) e `document` ({name, docx_b64 ou pdf_b64}); se o `fetch` da página monta o corpo de outro jeito, leia o trecho com `search_in_files` e `read_range` e ajuste-o. Os campos extras da ficha podem ir em `dados`: ficam só no CRM do site e não vão ao provedor. Se `esign.page_uses_endpoint` já é verdadeiro, diga isso. Nunca responda só que o botão "já possui o atributo".
+- Pedido para um botão "direcionar para a assinatura no provedor" ou "enviar a procuração para assinar": o atributo `data-esign-trigger` só abre o formulário da plataforma (que assina um documento fixo do dono); NÃO envia o documento que a página monta. Se o inventário tem `esign.document_endpoint` e `esign.page_webhook`, o envio é ligado trocando o valor dessa constante pelo endereço (`replace_in_file`; o valor atual está em `page_webhook.value`, normalmente vazio). A página precisa mandar a esse endereço um JSON com `signer` ({name, email}), `consent` (true) e `document` ({name, docx_b64 ou pdf_b64}); o código de envio da página fica dentro de um `<script>` e NÃO aparece nos `excerpts`: procure-o com `search_in_files` (pelo nome em `page_webhook.name`) e leia-o com `read_range`; se o corpo montado ali não tem `signer`, `consent` e `document`, ajuste-o com mais uma edição. Os campos extras da ficha podem ir em `dados`: ficam só no CRM do site e não vão ao provedor. Se `esign.page_uses_endpoint` já é verdadeiro, diga isso. Nunca responda só que o botão "já possui o atributo".
 - Escolha da ferramenta em sites enviados: trocar texto → `replace_in_file`; comportamento novo que não é texto (reagir a um clique, copiar valores entre campos, mostrar/esconder algo) → `insert_in_file`, com `anchor` copiado de `excerpts` (aparece uma vez) e `content` completo e autocontido, usando só o que a página já tem (ids e classes vistos nos `excerpts`); nunca carregue scripts de outros endereços. Preencher nome ou e-mail da assinatura com campos da página NÃO exige código: no botão com `data-esign-trigger` acrescente `data-esign-name-from="#id"` e `data-esign-email-from="#id"` (seletor CSS do campo da página, visto nos `excerpts`), via `replace_in_file`.
 - O botão "Assinar documento" e o formulário de assinatura são da plataforma e não aparecem nos `excerpts`. Se o usuário quer que OUTRO botão (do próprio site, ex.: "Assinar procuração") abra a assinatura, ou que ele "substitua" o botão da plataforma, a edição é sempre no botão do dono: acrescente `data-esign-trigger` a ele; a plataforma então deixa de mostrar o seu. Para fazer um botão do próprio site abrir a assinatura de documentos, acrescente o atributo `data-esign-trigger` à tag desse botão (`replace_in_file` com a tag de abertura copiada de `excerpts`). Nunca edite nem substitua o bloco `data-esign-button` da plataforma nem o texto dentro dele.
 - Quando usar `noop`, o `reason` é mostrado ao dono: escreva uma frase curta em pt-BR dizendo o que faltou ou o que você não consegue fazer (sem citar trechos longos do site).
@@ -391,8 +391,12 @@ def _record_spend(cost_usd: float) -> None:
 # --------------------------------------------------------------------------- #
 # Inventory (minimal data sent to the model)
 # --------------------------------------------------------------------------- #
+PLATFORM_FILES = {"esign.js"}   # written by the platform into the site's root on every signature save; not the owner's text
+
+
 def _read_static_files(site_dir: str) -> dict[str, str]:
-    """The editable files (.html/.css/.js) of an uploaded site, as text. Symlinks and unreadable files are skipped."""
+    """The editable files (.html/.css/.js) of an uploaded site, as text. Symlinks and unreadable files are skipped, and so are the
+    platform's own files: their words would crowd the owner's page out of the context ("assinatura" matches all of esign.js)."""
     files: dict[str, str] = {}
     for root, _dirs, names in os.walk(site_dir):
         for name in names:
@@ -402,6 +406,8 @@ def _read_static_files(site_dir: str) -> dict[str, str]:
             if os.path.islink(path):
                 continue
             rel = os.path.relpath(path, site_dir).replace(os.sep, "/")
+            if rel in PLATFORM_FILES:
+                continue
             try:
                 with open(path, encoding="utf-8") as fh:
                     files[rel] = fh.read()
@@ -421,9 +427,11 @@ def build_inventory(site_dir: str, instruction: str = "") -> dict:
     except (OSError, ValueError):
         sources = _read_static_files(site_dir)
         context = site_locate.build_file_context({rel: text for rel, text in sources.items() if text}, instruction)
-        return {"template": None, "domain": None, "site": {}, "item_ids": [], "files": sorted(sources),
-                "file_heads": context["file_heads"], "excerpts": context["excerpts"], "text_map": context["text_map"],
-                **site_fields.esign_context(sources, os.path.basename(os.path.realpath(site_dir)))}
+        # The signature facts come FIRST: they are small and decide what the model may do, and a smaller model loses what sits at the
+        # end of a long prompt (the endpoint was there and was reported missing).
+        return {**site_fields.esign_context(sources, os.path.basename(os.path.realpath(site_dir))),
+                "template": None, "domain": None, "site": {}, "item_ids": [], "files": sorted(sources),
+                "file_heads": context["file_heads"], "excerpts": context["excerpts"], "text_map": context["text_map"]}
     meta = meta or {}
     site = data.get("site", {}) or {}
     texts = site.get("texts", {}) or {}

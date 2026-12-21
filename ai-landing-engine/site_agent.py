@@ -540,6 +540,7 @@ def insert_max_chars() -> int:
 def insert_in_uploaded_file(site_dir: str, relpath: str, anchor: str, position: str, content: str) -> dict:
     """Add HTML/CSS/JS before or after a text that exists once in an uploaded file, then validate and publish."""
     relpath = relpath.replace("\\", "/").lstrip("/")
+    _refuse_platform_file(relpath)
     if os.path.splitext(relpath)[1].lower() not in ALLOWED_STATIC_EXTENSIONS:
         raise CustomizationError(f"unsupported static file: {relpath!r}")
     if position not in ("before", "after"):
@@ -573,9 +574,15 @@ def insert_in_uploaded_file(site_dir: str, relpath: str, anchor: str, position: 
     return result
 
 
+def _refuse_platform_file(relpath: str) -> None:
+    if relpath in llm_adapter.PLATFORM_FILES:
+        raise not_understood("esse arquivo é da plataforma (a assinatura) e é regravado a cada salvamento; edite a sua página, não ele", specific=True)
+
+
 def replace_in_uploaded_file(site_dir: str, relpath: str, old: str, new: str, count: int = 1) -> dict:
     """Replace text in one uploaded HTML/CSS/JS file, then validate and publish."""
     relpath = relpath.replace("\\", "/").lstrip("/")
+    _refuse_platform_file(relpath)
     if os.path.splitext(relpath)[1].lower() not in ALLOWED_STATIC_EXTENSIONS:
         raise CustomizationError(f"unsupported static file: {relpath!r}")
 

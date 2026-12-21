@@ -260,13 +260,40 @@ def _snippet(text: str, start: int, end: int) -> str:
     return text[start:end][:PREVIEW_CHARS]
 
 
+_PLATFORM_MARK = "<!--esign-platform-block-->"
+
+
+def _split_platform_block(text: str) -> tuple[str, str]:
+    """(the page without the platform's signature block, the block). The block is rewritten by the platform after an edit (its own button
+    leaves when the owner marks one), often far from the edit; compared whole with the rest it would stretch the changed span across the
+    file and hide the owner's real edit behind a 600-character cut."""
+    found = site_fields._BLOCK_RE.search(text)
+    if not found:
+        return text, ""
+    return text[:found.start()] + _PLATFORM_MARK + text[found.end():], found.group(0)
+
+
 def diff_files(before_files: dict[str, bytes], after_files: dict[str, bytes]) -> list[dict]:
-    """Per changed file: the part that changed, before and after (each cut to 600 characters)."""
+    """Per changed file: the part that changed, before and after (each cut to 600 characters). A change of the platform's own signature
+    block is listed apart (kind "platform") from the change to the owner's page."""
     changes: list[dict] = []
     for rel in sorted(set(before_files) | set(after_files)):
         old, new = before_files.get(rel), after_files.get(rel)
-        if old == new:
+        if old == new or rel in llm_adapter.PLATFORM_FILES:   # the platform's own files are not part of what the owner reviews
             continue
+        if rel.lower().endswith(".html") and old is not None and new is not None:
+            try:
+                old_text, new_text = old.decode("utf-8"), new.decode("utf-8")
+            except UnicodeDecodeError:
+                old_text = new_text = None
+            if old_text is not None:
+                old_page, old_block = _split_platform_block(old_text)
+                new_page, new_block = _split_platform_block(new_text)
+                if (old_block or new_block) and old_block != new_block:
+                    if old_page != new_page:
+                        changes += diff_files({rel: old_page.encode()}, {rel: new_page.encode()})
+                    changes.append({"file": rel, "kind": "platform", "before": old_block[:PREVIEW_CHARS], "after": new_block[:PREVIEW_CHARS]})
+                    continue
         if len(changes) >= MAX_PREVIEW_FILES:
             changes.append({"file": "…", "kind": "more", "before": "", "after": ""})
             break

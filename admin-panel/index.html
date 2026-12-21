@@ -515,7 +515,7 @@
                                 <p class="font-semibold mb-2" data-testid="agent-preview-summary">{{ agentPending.summary }}</p>
                                 <p class="text-gray-500 mb-2">Nada foi publicado ainda. Confira e aplique ou descarte.</p>
                                 <div v-for="change in agentPending.changes" :key="change.file" class="mb-2" data-testid="agent-change">
-                                    <p class="text-gray-600 mb-1">{{ change.file }}<span v-if="change.kind === 'created'"> (novo)</span><span v-if="change.kind === 'deleted'"> (removido)</span></p>
+                                    <p class="text-gray-600 mb-1">{{ change.file }}<span v-if="change.kind === 'created'"> (novo)</span><span v-if="change.kind === 'deleted'"> (removido)</span><span v-if="change.kind === 'platform'"> (bloco de assinatura da plataforma, ajustado sozinho)</span></p>
                                     <pre v-if="change.before" class="overflow-auto rounded p-1 mb-1" style="white-space:pre-wrap;max-height:8rem;background:#fee2e2" data-testid="agent-before">{{ change.before }}</pre>
                                     <pre v-if="change.after" class="overflow-auto rounded p-1" style="white-space:pre-wrap;max-height:8rem;background:#dcfce7" data-testid="agent-after">{{ change.after }}</pre>
                                 </div>

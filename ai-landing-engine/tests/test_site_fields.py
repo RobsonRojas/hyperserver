@@ -145,6 +145,57 @@ class DocumentEndpoint(unittest.TestCase):
         inv = llm_adapter.build_inventory(site, "mande a procuração para assinar")
         self.assertEqual(inv["esign"]["document_endpoint"], "/api/esign/meu-site-u2/document")
 
+class WhatTheModelIsShown(unittest.TestCase):
+    """The AI said the site had no signature endpoint although it was in the inventory: it sat after 15k characters of excerpts, most of
+    them from the platform's own esign.js (the request's words match it). openspec: esign-sign-page-document."""
+
+    def site(self):
+        import shutil
+        import tempfile
+        root = tempfile.mkdtemp(prefix="shown_")
+        self.addCleanup(shutil.rmtree, root, True)
+        site = os.path.join(root, "meu-site-u2")
+        os.makedirs(site)
+        page = PAGE.replace("</body>", '<script>const WEBHOOK_URL=""; async function enviar(){ if(WEBHOOK_URL){ await fetch(WEBHOOK_URL,{method:"POST"}); } }</script></body>')
+        with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write(with_block(page))
+        with open(os.path.join(site, "esign.js"), "w", encoding="utf-8") as fh:
+            fh.write("// platform script\n" + "signer consent document assinatura documento\n" * 400)
+        return site
+
+    ASK = "Aponte o WEBHOOK_URL para o endereço de assinatura do site e faça o envio mandar signer, consent e document"
+
+    def test_the_signature_facts_come_before_the_excerpts_in_what_the_model_reads(self):
+        inv = llm_adapter.build_inventory(self.site(), self.ASK)
+        self.assertEqual(next(iter(inv)), "esign")
+        text = llm_adapter._user_content(self.ASK, inv)
+        self.assertLess(text.index("document_endpoint"), text.index('"excerpts"'))
+        self.assertLess(text.index("document_endpoint"), 3000)
+
+    def test_the_platforms_own_script_is_not_part_of_the_context(self):
+        inv = llm_adapter.build_inventory(self.site(), self.ASK)
+        self.assertEqual(inv["files"], ["index.html"])
+        self.assertLessEqual({e["file"] for e in inv["excerpts"]}, {"index.html"})      # nothing from esign.js, whatever the request says
+        self.assertNotIn("esign.js", json.dumps(inv["file_heads"]))
+        self.assertNotIn("platform script", json.dumps(inv, ensure_ascii=False))
+
+    def test_the_agent_cannot_edit_or_read_the_platforms_script(self):
+        import agent_loop
+        import site_agent
+        site = self.site()
+        before = open(os.path.join(site, "esign.js"), encoding="utf-8").read()
+        with self.assertRaises(site_agent.CustomizationError):
+            site_agent.replace_in_uploaded_file(site, "esign.js", "signer", "x")
+        with self.assertRaises(site_agent.CustomizationError):
+            site_agent.insert_in_uploaded_file(site, "esign.js", "// platform script", "after", "// x")
+        self.assertEqual(open(os.path.join(site, "esign.js"), encoding="utf-8").read(), before)
+        self.assertEqual(json.loads(agent_loop.tool_search(site, {"query": "signer consent"}))["results"], [])
+        self.assertIn("erro", agent_loop.tool_read(site, {"file": "esign.js", "start": 0}))
+
+    def test_the_prompt_tells_the_model_where_the_page_script_is_read(self):
+        self.assertIn("search_in_files", llm_adapter.SYSTEM_PROMPT.split("document_endpoint")[1][:1800])
+        self.assertIn("page_webhook.name", llm_adapter.SYSTEM_PROMPT)
+
 
 if __name__ == "__main__":
     unittest.main()

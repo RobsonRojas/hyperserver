@@ -580,6 +580,36 @@ class PreviewShowsEveryEdit(LoopBase):
         self.assertEqual(sum(1 for h in session["hunks"] if h["kind"] == "more"), 1)
 
 
+class PlatformBlockDoesNotHideTheEdit(LoopBase):
+    """Found with the real model: one edit also rewrites the platform's block far away (the platform button leaves when the owner marks
+    one), and the preview showed the block and hid the edit. The block is listed apart."""
+
+    PAGE = ('<!doctype html><html><body><main><button id="sign" data-esign-trigger>Assinar procuração</button></main>'
+            + "<p>enchimento sem importancia</p>" * 300 + '<script>const WEBHOOK_URL="";</script></body></html>')
+
+    def test_the_edit_is_shown_and_the_platform_block_change_is_listed_apart(self):
+        # the platform button is still in the block, so the first edit's resync removes it, far from the edit
+        html = esign_button.inject_static("site-u2", {"pages": ["index.html"], "available": True}, {"index.html": self.PAGE.replace(" data-esign-trigger", "")})["index.html"]
+        self.write("index.html", html.replace('<button id="sign">', '<button id="sign" data-esign-trigger>'))
+        self.assertIn("data-esign-open", self.read())
+        script = Script(
+            turn(("replace_in_file", {"relpath": "index.html", "old": 'const WEBHOOK_URL="";', "new": 'const WEBHOOK_URL="/api/esign/site-u2/document";'})),
+            turn(("finish", {"summary": "ok"})),
+        )
+        result = self.run_loop(script)
+        by_kind = {c["kind"]: c for c in result["changes"]}
+        self.assertIn("/api/esign/site-u2/document", by_kind["changed"]["after"], "the owner's edit must be in the preview")
+        self.assertNotIn("data-esign-open", by_kind["changed"]["after"])
+        self.assertIn("data-esign-open", by_kind["platform"]["before"])
+        self.assertNotIn("data-esign-open", by_kind["platform"]["after"])
+        self.assertEqual(len(result["changes"]), 2)
+
+    def test_a_page_without_the_platform_block_is_diffed_as_before(self):
+        self.write("index.html", "<html><body><h1>A</h1></body></html>")
+        result = self.run_loop(Script(turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>A</h1>", "new": "<h1>B</h1>"})), turn(("finish", {"summary": "x"}))))
+        self.assertEqual([c["kind"] for c in result["changes"]], ["changed"])
+
+
 class DocumentEndpointThroughTheLoop(LoopBase):
     """openspec: esign-sign-page-document, 3.3 (the page's WEBHOOK_URL is pointed at the platform's signature address)."""
 
