@@ -539,6 +539,73 @@ class SignaturePrefillThroughTheLoop(LoopBase):
         self.assertNotIn("data-esign-open", self.read())
 
 
+class PreviewShowsEveryEdit(LoopBase):
+    """The preview must show each edit, also two far apart in one file (found while testing the signature endpoint)."""
+
+    def test_two_far_apart_edits_in_one_file_are_both_in_the_preview(self):
+        self.write("index.html", "<html><body><h1>Primeiro</h1>" + "<p>enchimento sem importancia aqui</p>" * 400 + "<h2>Ultimo</h2></body></html>")
+        script = Script(
+            turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Primeiro</h1>", "new": "<h1>Primeiro NOVO</h1>"})),
+            turn(("replace_in_file", {"relpath": "index.html", "old": "<h2>Ultimo</h2>", "new": "<h2>Ultimo NOVO</h2>"})),
+            turn(("finish", {"summary": "duas edicoes"})),
+        )
+        result = self.run_loop(script)
+        shown = " ".join(c["after"] for c in result["changes"])
+        self.assertIn("Primeiro NOVO", shown)
+        self.assertIn("Ultimo NOVO", shown, "the second, distant edit must not be hidden")
+        self.assertEqual(len(result["changes"]), 2)
+        agent_loop.apply(self.site, result["session"])
+        self.assertIn("Primeiro NOVO", self.read())
+        self.assertIn("Ultimo NOVO", self.read())
+
+    def test_the_hunks_survive_a_question_in_the_middle(self):
+        script = Script(
+            turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Antes da pergunta</h1>"})),
+            turn(("ask_user", {"question": "Continuar?", "options": ["sim", "nao"]})),
+        )
+        asked = self.run_loop(script)
+        follow = Script(turn(("replace_in_file", {"relpath": "index.html", "old": "Assinar procuração", "new": "Assinar agora"})), turn(("finish", {"summary": "ok"})))
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=follow):
+            result = agent_loop.answer(self.site, asked["session"], "sim")
+        shown = " ".join(c["after"] for c in result["changes"])
+        self.assertIn("Antes da pergunta", shown)
+        self.assertIn("Assinar agora", shown)
+
+    def test_the_number_of_entries_is_capped_and_says_there_is_more(self):
+        session = {}
+        agent_loop._add_hunks(session, [{"file": f"f{i}.html", "kind": "changed", "before": "a", "after": "b"} for i in range(50)])
+        self.assertEqual(len(session["hunks"]), agent_loop.MAX_PREVIEW_HUNKS + 1)
+        self.assertEqual(session["hunks"][-1]["kind"], "more")
+        agent_loop._add_hunks(session, [{"file": "x", "kind": "changed", "before": "a", "after": "b"}])
+        self.assertEqual(sum(1 for h in session["hunks"] if h["kind"] == "more"), 1)
+
+
+class DocumentEndpointThroughTheLoop(LoopBase):
+    """openspec: esign-sign-page-document, 3.3 (the page's WEBHOOK_URL is pointed at the platform's signature address)."""
+
+    PAGE_WITH_WEBHOOK = ('<!doctype html><html><body><main><button id="sign" data-esign-trigger>Assinar procuração</button></main>'
+                         '<script>const WEBHOOK_URL=""; async function enviar(){ if(WEBHOOK_URL){ await fetch(WEBHOOK_URL,{method:"POST"}); } }</script></body></html>')
+
+    def test_the_inventory_names_the_endpoint_and_the_model_points_the_constant_at_it(self):
+        self.write("index.html", esign_button.inject_static("site-u2", {"pages": ["index.html"], "available": True}, {"index.html": self.PAGE_WITH_WEBHOOK})["index.html"])
+        endpoint = "/api/esign/site-u2/document"
+        script = Script(
+            turn(("search_in_files", {"query": "WEBHOOK_URL"})),
+            turn(("replace_in_file", {"relpath": "index.html", "old": 'const WEBHOOK_URL="";', "new": f'const WEBHOOK_URL="{endpoint}";'})),
+            turn(("finish", {"summary": "WEBHOOK_URL aponta para a assinatura da plataforma"})),
+        )
+        result = self.run_loop(script, 'O botão "Assinar procuração" deve direcionar para a assinatura no provedor')
+        first_prompt = json.dumps(script.calls[0]["messages"][0], ensure_ascii=False)
+        self.assertIn(endpoint, first_prompt)                       # the model is told where the page can send its document
+        self.assertIn("page_webhook", first_prompt)
+        self.assertEqual(result["status"], "preview")
+        self.assertIn(endpoint, " ".join(c["after"] for c in result["changes"]))
+        self.assertNotIn(endpoint, self.read())                     # still only a preview
+        agent_loop.apply(self.site, result["session"])
+        self.assertIn(f'const WEBHOOK_URL="{endpoint}";', self.read())
+        self.assertNotIn("data-esign-open", self.read())            # the marker already on the button keeps the platform's own button out
+
+
 class TemplateSites(LoopBase):
     def setUp(self):
         super().setUp()

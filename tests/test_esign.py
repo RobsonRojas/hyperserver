@@ -1701,6 +1701,244 @@ class EsignTests(CrmBase):
                                   "page_fields": {"#nome-pf": "Ana Pessoa", "#mail": "ana@example.com"}})
         self.assertEqual(out["steps"]["prefilled"], {"name": "Ana Pessoa", "email": "ana@example.com"})
 
+    # ---- the document the PAGE sends (openspec: esign-sign-page-document) ----
+
+    @staticmethod
+    def docx_bytes(text="Procuracao de teste", with_document=True):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", "<Types/>")
+            if with_document:
+                z.writestr("word/document.xml", f"<w:document><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>")
+        return buf.getvalue()
+
+    def page_site(self, provider=True):
+        token, domain = self.static_site()
+        if provider:
+            self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)     # NO fixed document is registered on purpose
+        return token, domain
+
+    def page_body(self, kind="docx", **over):
+        data = self.docx_bytes() if kind == "docx" else PDF
+        body = {"signer": {"name": "Maria Souza", "email": "maria@example.com"}, "consent": True,
+                "document": {"name": "Procuração - Maria", ("docx_b64" if kind == "docx" else "pdf_b64"): base64.b64encode(data).decode()}}
+        body.update(over)
+        return body
+
+    def test_117_the_page_document_is_signed_without_a_fixed_document_and_goes_to_zapsign_as_word(self):
+        token, domain = self.page_site()
+        body = self.page_body(dados={"nome": "Maria Souza", "cnh": "CNH-12345-SECRETA", "nested": {"x": 1}})
+        status, data = self.visitor(domain, "POST", "document", body)
+        self.assertEqual(status, 201, data)
+        self.assertRegex(data["sign_url"], r"^https://app\.zapsign\.example/sign/doc\d+$")
+        self.assertEqual(data["state"], "pending")
+        sent = Stub.last_body
+        self.assertEqual(sent["base64_docx"], body["document"]["docx_b64"])                 # the exact bytes the page sent
+        self.assertNotIn("base64_pdf", sent)                                                   # Word never goes in the PDF field
+        self.assertEqual(sent["name"], "Procuração - Maria")
+        self.assertEqual(sent["signers"][0]["email"], "maria@example.com")
+        blob = json.dumps(sent)
+        self.assertNotIn("CNH-12345-SECRETA", blob)                                            # the page's own data never reaches the provider
+        self.assertNotIn("dados", blob)
+        self.assertEqual(len(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,))), 1)
+
+    def test_118_a_pdf_goes_in_the_pdf_field(self):
+        token, domain = self.page_site()
+        status, data = self.visitor(domain, "POST", "document", self.page_body("pdf"))
+        self.assertEqual(status, 201, data)
+        self.assertIn("base64_pdf", Stub.last_body)
+        self.assertNotIn("base64_docx", Stub.last_body)
+
+    def test_119_the_page_data_is_kept_sealed_in_the_crm_and_readable_by_the_owner(self):
+        token, domain = self.page_site()
+        self.visitor(domain, "POST", "document", self.page_body(dados={"nome": "Maria", "cnh": "CNH-77777-SECRETA", "obj": {"a": 1}, "n": 5}))
+        record = self.rows("SELECT id, data FROM crm_records WHERE site_domain = ? AND form_id = 'esign'", (domain,))[0]
+        self.assertNotIn(b"CNH-77777-SECRETA", record[1])                                      # sealed with the site key
+        status, body = call("GET", f"/api/sites/{domain}/crm/records/{record[0]}", token=token, port=PORT)
+        self.assertEqual(status, 200, body)
+        row = body["record"]
+        self.assertIn("cnh: CNH-77777-SECRETA", row["values"]["dados"])
+        self.assertNotIn("obj", row["values"]["dados"])                                         # nested values are not kept
+        self.assertIn("dados", [f["key"] for f in row["form"]["fields"]])
+        self.assertEqual(row["meta"]["source"], "esign-page")
+
+    def test_120_the_signed_copy_comes_back_to_the_record_like_any_other_request(self):
+        token, domain = self.page_site()
+        status, data = self.visitor(domain, "POST", "document", self.page_body())
+        doc = data["sign_url"].rsplit("/", 1)[1]
+        Stub.docs[doc] = "signed"
+        self.assertEqual(self.webhook(domain, doc)[0], 200)
+        deadline = time.time() + 15
+        while time.time() < deadline and self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)) != [("signed", 0)]:
+            time.sleep(0.3)
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,)), [("signed", 0)])
+        self.assertEqual(len(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ?", (domain,))), 1)
+
+    def test_121_a_token_is_optional_but_when_sent_it_is_single_use(self):
+        token, domain = self.page_site()
+        status, issued = self.visitor(domain, "GET", "token")
+        self.assertEqual(status, 409 if issued.get("code") == "esign_document_missing" else 200, issued)
+        if status == 409:       # the button's token route still wants a fixed document; the page route needs none, so mint one by hand
+            self.assertEqual(self.set_document(token, domain)[0], 200)
+            issued = self.visitor(domain, "GET", "token")[1]
+        t = issued["t"]
+        self.assertEqual(self.visitor(domain, "POST", "document", self.page_body(t=t))[0], 201)
+        status, data = self.visitor(domain, "POST", "document", self.page_body(t=t))
+        self.assertEqual((status, data["code"]), (409, "esign_token_used"))
+        status, data = self.visitor(domain, "POST", "document", self.page_body(t="1.2.3"))
+        self.assertEqual((status, data["code"]), (403, "esign_token_invalid"))
+
+    def test_122_what_is_not_a_document_is_refused_before_the_provider(self):
+        token, domain = self.page_site()
+        import zipfile
+        b64 = lambda b: base64.b64encode(b).decode()                                            # noqa: E731
+        before = Stub.counter
+        cases = {
+            "a PDF that is not": {"pdf_b64": b64(b"MZ not a pdf")},
+            "a Word that is really a PDF": {"docx_b64": b64(PDF)},
+            "a zip without word/document.xml": {"docx_b64": b64(self.docx_bytes(with_document=False))},
+            "plain text as Word": {"docx_b64": b64(b"PK\x03\x04 but nothing else")},
+            "both fields": {"docx_b64": b64(self.docx_bytes()), "pdf_b64": b64(PDF)},
+            "neither field": {},
+            "empty": {"pdf_b64": ""},
+            "not base64": {"pdf_b64": "!!!not base64!!!"},
+            "a number": {"docx_b64": 5},
+        }
+        for label, document in cases.items():
+            status, data = self.visitor(domain, "POST", "document", self.page_body(document={"name": "x", **document}))
+            self.assertEqual((status, data.get("code")), (422, "esign_file_invalid"), label)
+        status, data = self.visitor(domain, "POST", "document", self.page_body(document="not an object"))
+        self.assertEqual((status, data.get("code")), (422, "esign_file_invalid"))
+        self.assertEqual(Stub.counter, before, "nothing may be sent to the provider")
+        self.assertEqual(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,)), [])
+
+    def test_123_a_big_document_within_the_limits_works_and_one_over_them_is_refused(self):
+        token, domain = self.page_site()
+        ok = b"%PDF-" + b"x" * (5 * 1024 * 1024)                   # 5 MB: about 6.7 MB in base64, still inside the 8 MB body limit
+        status, data = self.visitor(domain, "POST", "document", self.page_body(document={"name": "grande", "pdf_b64": base64.b64encode(ok).decode()}))
+        self.assertEqual(status, 201, str(data)[:200])
+        self.assertEqual(len(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,))), 1)
+        big = b"%PDF-" + b"x" * (8 * 1024 * 1024)                  # over the body limit: refused by the edge itself, whichever way it says so
+        try:
+            status, _ = self.visitor(domain, "POST", "document", self.page_body(document={"name": "x", "pdf_b64": base64.b64encode(big).decode()}))
+            self.assertIn(status, (400, 413, 422))
+        except OSError:
+            pass                                                    # the connection was closed before the body was read
+        self.assertEqual(len(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,))), 1)
+
+    def test_124_signer_and_consent_are_required(self):
+        token, domain = self.page_site()
+        status, data = self.visitor(domain, "POST", "document", self.page_body(consent=False))
+        self.assertEqual((status, data["code"]), (422, "consent_required"))
+        body = self.page_body()
+        del body["consent"]
+        self.assertEqual(self.visitor(domain, "POST", "document", body)[1]["code"], "consent_required")
+        for signer in ({}, {"name": "", "email": "a@b.co"}, {"name": "A", "email": "sem-arroba"}, {"name": "A" * 201, "email": "a@b.co"}):
+            status, data = self.visitor(domain, "POST", "document", self.page_body(signer=signer))
+            self.assertEqual((status, data["code"]), (422, "invalid_signer"), signer)
+        self.assertEqual(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,)), [])
+
+    def test_125_another_origin_gets_the_same_404_as_the_other_public_routes(self):
+        token, domain = self.page_site()
+        status, _, _ = raw_call("POST", f"/api/esign/{domain}/document", raw=json.dumps(self.page_body()),
+                                headers={"Content-Type": "application/json", "Origin": "http://outro.example"}, port=PORT)
+        self.assertEqual(status, 404)
+        self.assertEqual(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,)), [])
+
+    def test_126_the_hourly_cap_of_the_site_applies_to_page_documents(self):
+        token, domain = self.page_site()
+        statuses = [self.visitor(domain, "POST", "document", self.page_body())[0] for _ in range(6)]      # the suite sets ESIGN_SITE_HOURLY=5
+        self.assertEqual(statuses, [201] * 5 + [429])
+        self.assertEqual(self.visitor(domain, "POST", "document", self.page_body())[1]["code"], "esign_rate_limited")
+
+    def test_127_without_a_provider_the_answer_is_409(self):
+        token, domain = self.page_site(provider=False)
+        status, data = self.visitor(domain, "POST", "document", self.page_body())
+        self.assertEqual((status, data["code"]), (409, "esign_provider_missing"))
+
+    def test_128_govbr_and_the_providers_without_word_refuse_what_they_cannot_take(self):
+        token, domain = self.static_site()
+        self.assertEqual(self.configure(token, domain, provider="govbr", credentials={}, pages=["index.html"])[0], 200)
+        status, data = self.visitor(domain, "POST", "document", self.page_body("pdf"))
+        self.assertEqual((status, data["code"]), (409, "esign_document_type_unsupported"))
+        token, domain = self.static_site()
+        self.assertEqual(self.configure(token, domain, provider="clicksign", credentials={"api_token": CLICK_TOKEN}, pages=["index.html"])[0], 200)
+        calls_before = len(ClickStub.calls)
+        status, data = self.visitor(domain, "POST", "document", self.page_body("docx"))
+        self.assertEqual((status, data["code"]), (422, "esign_document_type_unsupported"))
+        self.assertEqual(len(ClickStub.calls), calls_before, "nothing may be sent to a provider that cannot take the document")
+        self.assertEqual(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,)), [])
+
+    def test_129_a_provider_failure_gives_a_generic_answer_and_keeps_the_request_as_error(self):
+        token, domain = self.page_site()
+        Stub.fail_create = True
+        try:
+            status, data = self.visitor(domain, "POST", "document", self.page_body())
+        finally:
+            Stub.fail_create = False
+        self.assertEqual((status, data["code"]), (502, "esign_unavailable"))
+        self.assertNotIn(TOKEN, json.dumps(data))
+        self.assertNotIn("boom", json.dumps(data))
+        self.assertEqual([r[0] for r in self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))], ["error"])
+
+    def test_130_the_fixed_document_button_still_works_next_to_the_page_route(self):
+        token, domain = self.page_site()
+        self.assertEqual(self.set_document(token, domain)[0], 200)
+        status, data = self.click(domain)
+        self.assertEqual(status, 201, data)
+        self.assertIn("base64_pdf", Stub.last_body)
+        status, data = self.visitor(domain, "POST", "document", self.page_body())
+        self.assertEqual(status, 201, data)
+        self.assertIn("base64_docx", Stub.last_body)
+
+    def desmultado_with_the_signature_address(self, domain):
+        """The real page, edited the way the AI agent would edit it: WEBHOOK_URL points at the platform and the payload carries what it needs."""
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Desmultado.html")
+        if not os.path.isfile(path):
+            self.skipTest("Desmultado.html is not in the repository root")
+        with open(path, encoding="utf-8") as fh:
+            page = fh.read()
+        old_url = 'const WEBHOOK_URL="";'
+        old_payload = 'const payload={tipo:mode,dados:rowData()};\n    payload.procuracao_docx_base64=await b64(await buildDocx());'
+        self.assertIn(old_url, page)
+        self.assertIn(old_payload, page, "the page's own sending code changed: update this test with it")
+        page = page.replace(old_url, f'const WEBHOOK_URL="/api/esign/{domain}/document";', 1)
+        page = page.replace(old_payload, 'const payload={tipo:mode,dados:rowData(),signer:{name:$("nome").value.trim(),email:$("email").value.trim()},consent:true};\n'
+                                         '    payload.document={name:"Procuração",docx_b64:await b64(await buildDocx())};', 1)
+        return page
+
+    def test_131_the_real_desmultado_page_sends_its_word_file_and_shows_the_signing_link(self):
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        token, domain = self.static_site()                                                      # the site exists, so its address is known
+        self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)           # a provider, and NO fixed document
+        page = self.desmultado_with_the_signature_address(domain)
+        with open(os.path.join(OUTPUT, domain, "index.html"), "w", encoding="utf-8") as fh:     # what the owner (or the AI agent) puts in the site
+            fh.write(page)
+        docx = self.docx_bytes("Procuracao do Desmultado")
+        scenario = {"expect": "page_document", "cdn_stubs": True, "docx_b64": base64.b64encode(docx).decode(),
+                    "page_values": {"nome": "Maria Souza", "civil": "solteira", "prof": "analista", "cpf": "123.456.789-09", "rua": "Rua das Flores",
+                                    "num": "10", "bairro": "Centro", "mun": "Palhoça", "cep": "88130-000", "tel": "48999093233", "email": "maria@example.com"}}
+        before = Stub.counter
+        out = self.drive(domain, scenario)
+        steps = out["steps"]
+        self.assertTrue(steps["done_visible"], steps)
+        self.assertTrue(steps["link_visible"], steps)
+        self.assertRegex(steps["link_href"], r"^https://app\.zapsign\.example/sign/doc\d+$")
+        self.assertFalse(steps["demo_note_visible"], "the page must not fall back to its test mode")
+        self.assertEqual([a for a in out["api"] if "/document" in a], ["POST /document"])
+        self.assertEqual(Stub.counter, before + 1)
+        self.assertEqual(base64.b64decode(Stub.last_body["base64_docx"]), docx)               # the Word file the page built, byte for byte
+        blob = json.dumps(Stub.last_body)
+        self.assertNotIn("123.456.789-09", blob)                                              # the CPF is in the document, not sent as data
+        self.assertNotIn("Rua das Flores", blob)
+        self.assertEqual(Stub.last_body["signers"][0]["email"], "maria@example.com")
+        record = self.rows("SELECT id FROM crm_records WHERE site_domain = ? AND form_id = 'esign'", (domain,))[0][0]
+        body = call("GET", f"/api/sites/{domain}/crm/records/{record}", token=token, port=PORT)[1]["record"]
+        self.assertIn("cpf: 123.456.789-09", body["values"]["dados"])                         # kept sealed in the site's CRM for the owner
+
     # ---- keys and deletion (1.2, 2.6) ----
 
     def test_12_credentials_survive_a_key_rotation(self):

@@ -95,13 +95,14 @@ struct EsignReply {
 // "error" (no document data, no provider body) and the answer is 502. `actor` is who is asked for in the audit.
 inline EsignReply esign_start(store::Handle main, const crm::SiteKeys& keys, const std::string& domain, const crm::Rec& rec,
                               const std::string& pdf, const std::string& name, const json& signer,
-                              const std::string& actor, const std::string& role, const std::string& ip) {
+                              const std::string& actor, const std::string& role, const std::string& ip,
+                              const std::string& doc_type = "pdf") {   // `pdf` holds the document's bytes, whatever its type
     esign::Provider prov = esign::get_provider(main, domain);
     if (!prov.configured) return {"409 Conflict", json{{"error", "no signature provider is configured for this site"}, {"code", "esign_provider_missing"}}};
     json creds;
     if (!esign::load_credentials(main, keys, domain, creds)) return {"500 Internal Server Error", json{{"error", "the provider credentials could not be read"}}};
     std::string error;
-    json out = esign::call("create", json{{"provider", prov.provider}, {"env", prov.env}, {"creds", creds}, {"pdf_b64", core::base64::encode(pdf)}, {"name", name}, {"signer", signer}, {"site_url", "https://" + domain + "/"}}, error);
+    json out = esign::call("create", json{{"provider", prov.provider}, {"env", prov.env}, {"creds", creds}, {"pdf_b64", core::base64::encode(pdf)}, {"doc_type", doc_type}, {"name", name}, {"signer", signer}, {"site_url", "https://" + domain + "/"}}, error);
     std::string id;
     if (out.empty()) {
         if (esign::create_request(main, keys, domain, rec.id, rec.form_id, prov.provider, "", signer, id)) esign::set_state(main, domain, id, "error");
@@ -258,6 +259,154 @@ inline void esign_govbr_step(int sock, store::Handle main, const crm::SiteKeys& 
     crm_json(sock, "200 OK", json{{"state", "signed"}});
 }
 
+// ---- shared by the button's /request and the page's /document (openspec: esign-sign-page-document) ----
+
+// A page token is "<ts>.<nonce>.<mac>", valid for ESIGN_TOKEN_SECONDS.
+inline bool esign_token_ok(const std::string& domain, const std::string& token, long long now) {
+    size_t d1 = token.find('.'), d2 = d1 == std::string::npos ? d1 : token.find('.', d1 + 1);
+    bool valid = d2 != std::string::npos && d1 > 0 && d1 <= 12 && token.find_first_not_of("0123456789", 0) == d1;
+    if (!valid) return false;
+    std::string ts = token.substr(0, d1), nonce = token.substr(d1 + 1, d2 - d1 - 1), given = token.substr(d2 + 1), want = esign_token_mac(domain, ts, nonce);
+    long long issued = std::atoll(ts.c_str());
+    return !want.empty() && given.size() == want.size() && CRYPTO_memcmp(given.data(), want.data(), want.size()) == 0 &&
+           now - issued <= esign_env_int("ESIGN_TOKEN_SECONDS", 600) && issued - now <= 5;
+}
+
+// Answers 429 and returns true when the site already reached its hourly cap, so a visitor cannot spend the owner's provider quota.
+inline bool esign_hourly_capped(int sock, store::Handle main, const std::string& domain, const std::string& client_ip, long long now) {
+    crm::Stmt c(main, "SELECT COUNT(*) FROM esign_requests WHERE site_domain = ? AND created_epoch > ?");
+    if (!c) return false;
+    c.text(1, domain); c.i64(2, now - 3600);
+    if (c.row() && c.col_i64(0) >= esign_env_int("ESIGN_SITE_HOURLY", 30)) {
+        crm::audit(main, "visitor", "visitor", "esign_request", domain, "", "denied", client_ip, "hourly limit");
+        crm_json(sock, "429 Too Many Requests", json{{"error", "too many signature requests, try again later"}, {"code", "esign_rate_limited"}});
+        return true;
+    }
+    return false;
+}
+
+// Single use: the token digest is remembered until it would have expired anyway. Answers 409 and returns false when it was used.
+inline bool esign_token_spend(int sock, store::Handle main, const std::string& domain, const std::string& token, long long now) {
+    crm::Stmt rec(main, store::sql::insert_ignore("crm_recent (digest, expires_at) VALUES (?, ?)"));
+    if (!rec) return true;
+    rec.text(1, "esign|" + domain + "|" + token); rec.i64(2, now + esign_env_int("ESIGN_TOKEN_SECONDS", 600) + 10);
+    rec.step();
+    if (store::changes(main) == 0) { crm_json(sock, "409 Conflict", json{{"error", "this request was already sent"}, {"code", "esign_token_used"}}); return false; }
+    return true;
+}
+
+// A Word file is a zip with word/document.xml and [Content_Types].xml. This reads only the zip's central directory (the list of
+// names and sizes at the end of the file): nothing is decompressed, so a zip bomb costs nothing here. The declared sizes are capped.
+inline bool esign_docx_looks_valid(const std::string& b) {
+    auto u16 = [&](size_t o) { return static_cast<size_t>(static_cast<unsigned char>(b[o])) | (static_cast<size_t>(static_cast<unsigned char>(b[o + 1])) << 8); };
+    auto u32 = [&](size_t o) { return u16(o) | (u16(o + 2) << 16); };
+    if (b.size() < 22 || b.compare(0, 4, std::string("PK\x03\x04", 4)) != 0) return false;
+    size_t lowest = b.size() > 22 + 65535 ? b.size() - 22 - 65535 : 0, eocd = std::string::npos;
+    for (size_t i = b.size() - 22 + 1; i-- > lowest;) {
+        if (b.compare(i, 4, std::string("PK\x05\x06", 4)) == 0) { eocd = i; break; }
+    }
+    if (eocd == std::string::npos) return false;
+    size_t entries = u16(eocd + 10), dir_size = u32(eocd + 12), dir_at = u32(eocd + 16);
+    if (entries == 0 || entries == 0xFFFF || dir_at == 0xFFFFFFFFu || dir_at > b.size() || dir_size > b.size() - dir_at || entries > 5000) return false;
+    size_t pos = dir_at, end = dir_at + dir_size, declared = 0;
+    bool has_document = false, has_types = false;
+    for (size_t n = 0; n < entries; ++n) {
+        if (pos + 46 > end || b.compare(pos, 4, std::string("PK\x01\x02", 4)) != 0) return false;
+        size_t name_len = u16(pos + 28), extra_len = u16(pos + 30), comment_len = u16(pos + 32);
+        if (pos + 46 + name_len + extra_len + comment_len > end) return false;
+        std::string name = b.substr(pos + 46, name_len);
+        if (name == "word/document.xml") has_document = true;
+        if (name == "[Content_Types].xml") has_types = true;
+        declared += u32(pos + 24);
+        if (declared > 256u * 1024u * 1024u) return false;
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    return has_document && has_types;
+}
+
+// The fields of the page's own form, as lines of text for the owner to read in the CRM ("chave: valor"). Only flat text values; limited.
+inline std::string esign_page_data_text(const json& dados) {
+    if (!dados.is_object()) return "";
+    std::string out;
+    size_t count = 0;
+    for (auto it = dados.begin(); it != dados.end() && count < 200; ++it, ++count) {
+        std::string value;
+        if (it.value().is_string()) value = it.value().get<std::string>();
+        else if (it.value().is_number() || it.value().is_boolean()) value = it.value().dump();
+        else continue;
+        std::string key = it.key().substr(0, 60);
+        for (char& c : key) if (static_cast<unsigned char>(c) < 32) c = ' ';
+        for (char& c : value) if (static_cast<unsigned char>(c) < 32 && c != '\n') c = ' ';
+        out += key + ": " + value.substr(0, 500) + "\n";
+        if (out.size() > 32 * 1024) { out.resize(32 * 1024); break; }
+    }
+    return out;
+}
+
+// POST /api/esign/<domain>/document: the page sends the document it built ({document:{name, docx_b64|pdf_b64}, signer, consent,
+// dados?, t?}); it is signed at the provider; the answer is {sign_url, state} (or embed). Needs no fixed document on the site.
+// The `dados` of the page stay in the site's CRM record and are never sent to the provider.
+inline void esign_page_document(int sock, store::Handle main, const crm::SiteKeys& keys, const std::string& domain, const json& p,
+                                const std::string& client_ip, const std::string& user_agent) {
+    auto reject = [&](const char* status, const char* code, const char* msg) { crm_json(sock, status, json{{"error", msg}, {"code", code}}); };
+    if (!p.is_object()) { reject("422 Unprocessable Entity", "esign_file_invalid", "a JSON body is required"); return; }
+    long long now = api::now_epoch();
+    std::string token = p.value("t", json()).is_string() ? p["t"].get<std::string>() : "";
+    if (!token.empty() && !esign_token_ok(domain, token, now)) { reject("403 Forbidden", "esign_token_invalid", "the page expired, reload it and try again"); return; }
+    json signer;
+    if (!esign_signer(p, signer)) { reject("422 Unprocessable Entity", "invalid_signer", "signer name and e-mail are required"); return; }
+    if (!(p.value("consent", json()).is_boolean() && p["consent"].get<bool>())) { reject("422 Unprocessable Entity", "consent_required", "consent is required"); return; }
+
+    json docj = p.value("document", json());
+    if (!docj.is_object()) { reject("422 Unprocessable Entity", "esign_file_invalid", "document is required"); return; }
+    bool has_docx = docj.value("docx_b64", json()).is_string(), has_pdf = docj.value("pdf_b64", json()).is_string();
+    if (has_docx == has_pdf) { reject("422 Unprocessable Entity", "esign_file_invalid", "send exactly one of docx_b64 or pdf_b64"); return; }
+    const std::string doc_type = has_docx ? "docx" : "pdf";
+    const std::string& b64 = docj[has_docx ? "docx_b64" : "pdf_b64"].get_ref<const std::string&>();
+    std::string bytes;
+    if (b64.empty() || b64.size() > crm::max_upload_bytes() * 4 / 3 + 8 || !core::base64::decode(b64, bytes) || bytes.empty() || bytes.size() > crm::max_upload_bytes()) {
+        reject("422 Unprocessable Entity", "esign_file_invalid", "the document is not valid or is too large");
+        return;
+    }
+    // The first bytes must say what the document claims to be; nothing is sent to the provider otherwise.
+    bool genuine = doc_type == "pdf" ? bytes.compare(0, 5, "%PDF-") == 0 : esign_docx_looks_valid(bytes);
+    if (!genuine) { reject("422 Unprocessable Entity", "esign_file_invalid", doc_type == "pdf" ? "the document is not a PDF" : "the document is not a Word file"); return; }
+
+    esign::Provider prov = esign::get_provider(main, domain);
+    // gov.br signs the site's fixed document by download; Word is only accepted where the provider's API takes it.
+    if (prov.provider == "govbr" || (doc_type == "docx" && prov.provider != "zapsign")) {
+        crm_json(sock, prov.provider == "govbr" ? "409 Conflict" : "422 Unprocessable Entity",
+                 json{{"error", "this signature provider does not accept that kind of document from the page"}, {"code", "esign_document_type_unsupported"}});
+        return;
+    }
+    if (esign_hourly_capped(sock, main, domain, client_ip, now)) return;
+    if (!token.empty() && !esign_token_spend(sock, main, domain, token, now)) return;
+
+    std::string name = docj.value("name", json()).is_string() ? docj["name"].get<std::string>() : "";
+    for (char& c : name) if (static_cast<unsigned char>(c) < 32) c = ' ';
+    if (name.size() > 120) name.resize(120);
+    if (name.find_first_not_of(' ') == std::string::npos) name = "Documento - " + signer["name"].get<std::string>().substr(0, 80);
+
+    json values = {{"name", signer["name"]}, {"email", signer["email"]}, {"documento", name}};
+    std::string dados = esign_page_data_text(p.value("dados", json()));
+    if (!dados.empty()) values["dados"] = dados;
+    json consent = {{"text", "Autorizo o uso dos meus dados para assinar o documento."}, {"version", "esign-v1"}, {"at", api::now_string()}};
+    json meta = {{"source", "esign-page"}, {"user_agent", user_agent.substr(0, 120)}};
+    std::string record_id;
+    int rc = 0;
+    if (!crm::insert_record(main, keys, domain, "esign", 1, values, consent, meta, {}, 365, record_id, rc)) { api::error(sock, 503, "storage is busy, try again"); return; }
+    crm::Rec rec;
+    bool found = false;
+    if (!crm::read_record(main, keys, domain, record_id, rec, found, false) || !found) { api::error(sock, 500, "could not store the request"); return; }
+    EsignReply r = esign_start(main, keys, domain, rec, bytes, name, signer, "visitor", "visitor", client_ip, doc_type);
+    if (r.status.rfind("201", 0) == 0) {
+        json reply = {{"sign_url", r.body.value("sign_url", "")}, {"state", "pending"}};
+        if (r.body.contains("embed")) reply["embed"] = r.body["embed"];
+        crm_json(sock, r.status, reply);
+    }
+    else crm_json(sock, r.status == "502 Bad Gateway" ? r.status : "503 Service Unavailable", json{{"error", "signing is not available right now, try again later"}, {"code", "esign_unavailable"}});
+}
+
 inline void handle_esign_public(int sock, const std::string& raw_domain, const std::string& action, const std::string& method, const json& p,
                                 const std::string& client_ip, const std::string& origin, const std::string& referer, const std::string& user_agent) {
     std::string domain = lowercase(raw_domain);
@@ -272,6 +421,7 @@ inline void handle_esign_public(int sock, const std::string& raw_domain, const s
         crm_json(sock, "409 Conflict", json{{"error", "signing is not available on this site"}, {"code", code}});
     };
     if (!esign::get_provider(main, domain).configured) { unavailable("esign_provider_missing"); return; }
+    if (method == "POST" && action == "document") { esign_page_document(sock, main, keys, domain, p, client_ip, user_agent); return; }
     if (!esign::load_document(main, keys, domain, false).found) { unavailable("esign_document_missing"); return; }
     if (download || (method == "POST" && action.rfind("upload.", 0) == 0)) {
         esign_govbr_step(sock, main, keys, domain, download, action.substr(download ? 9 : 7), p, client_ip);
@@ -285,15 +435,8 @@ inline void handle_esign_public(int sock, const std::string& raw_domain, const s
     }
     if (action != "request" || method != "POST") { crm_not_found(sock); return; }
     std::string token = p.is_object() && p.value("t", json()).is_string() ? p["t"].get<std::string>() : "";
-    size_t d1 = token.find('.'), d2 = d1 == std::string::npos ? d1 : token.find('.', d1 + 1);
-    bool valid = d2 != std::string::npos && d1 > 0 && d1 <= 12 && token.find_first_not_of("0123456789", 0) == d1;
     long long now = api::now_epoch();
-    if (valid) {
-        std::string ts = token.substr(0, d1), nonce = token.substr(d1 + 1, d2 - d1 - 1), given = token.substr(d2 + 1), want = esign_token_mac(domain, ts, nonce);
-        long long issued = std::atoll(ts.c_str());
-        valid = !want.empty() && given.size() == want.size() && CRYPTO_memcmp(given.data(), want.data(), want.size()) == 0 &&
-                now - issued <= esign_env_int("ESIGN_TOKEN_SECONDS", 600) && issued - now <= 5;
-    }
+    bool valid = esign_token_ok(domain, token, now);
     if (!valid) { crm_json(sock, "403 Forbidden", json{{"error", "the page expired, reload it and try again"}, {"code", "esign_token_invalid"}}); return; }
     json signer;
     if (!esign_signer(p, signer)) { crm_json(sock, "422 Unprocessable Entity", json{{"error", "signer name and e-mail are required"}, {"code", "invalid_signer"}}); return; }
@@ -301,25 +444,9 @@ inline void handle_esign_public(int sock, const std::string& raw_domain, const s
         crm_json(sock, "422 Unprocessable Entity", json{{"error", "consent is required"}, {"code", "consent_required"}});
         return;
     }
-    {
-        crm::Stmt c(main, "SELECT COUNT(*) FROM esign_requests WHERE site_domain = ? AND created_epoch > ?");
-        if (c) {
-            c.text(1, domain); c.i64(2, now - 3600);
-            if (c.row() && c.col_i64(0) >= esign_env_int("ESIGN_SITE_HOURLY", 30)) {
-                crm::audit(main, "visitor", "visitor", "esign_request", domain, "", "denied", client_ip, "hourly limit");
-                crm_json(sock, "429 Too Many Requests", json{{"error", "too many signature requests, try again later"}, {"code", "esign_rate_limited"}});
-                return;
-            }
-        }
-    }
-    {   // single use: the token digest is remembered until it would have expired anyway
-        crm::Stmt rec(main, store::sql::insert_ignore("crm_recent (digest, expires_at) VALUES (?, ?)"));
-        if (rec) {
-            rec.text(1, "esign|" + domain + "|" + token); rec.i64(2, now + esign_env_int("ESIGN_TOKEN_SECONDS", 600) + 10);
-            rec.step();
-            if (store::changes(main) == 0) { crm_json(sock, "409 Conflict", json{{"error", "this request was already sent"}, {"code", "esign_token_used"}}); return; }
-        }
-    }
+    if (esign_hourly_capped(sock, main, domain, client_ip, now)) return;
+    if (!esign_token_spend(sock, main, domain, token, now)) return;
+
     esign::Document doc = esign::load_document(main, keys, domain, true);
     if (!doc.found) { unavailable("esign_document_missing"); return; }
     json values = {{"name", signer["name"]}, {"email", signer["email"]}, {"documento", doc.name}};

@@ -86,6 +86,65 @@ class Context(unittest.TestCase):
         self.assertEqual(ids["email"]["label"], "E-mail")
         self.assertLess(len(json.dumps(ctx, ensure_ascii=False)), 6000)
 
+class DocumentEndpoint(unittest.TestCase):
+    """openspec: esign-sign-page-document (the AI is told where the page can send its own document)."""
+
+    SCRIPT = '<script>const WEBHOOK_URL=""; /* preencher */ async function enviar(){ await fetch(WEBHOOK_URL,{method:"POST"}); }</script>'
+
+    def ctx(self, extra=""):
+        page = PAGE.replace("</body>", self.SCRIPT + extra + "</body>")
+        return site_fields.esign_context({"index.html": with_block(page)}, "meu-site-u2")["esign"]
+
+    def test_the_endpoint_and_the_empty_constant_are_reported(self):
+        info = self.ctx()
+        self.assertEqual(info["document_endpoint"], "/api/esign/meu-site-u2/document")
+        self.assertFalse(info["page_uses_endpoint"])
+        self.assertEqual(info["page_webhook"], {"page": "index.html", "name": "WEBHOOK_URL", "value": ""})
+
+    def test_a_page_that_already_uses_the_endpoint_is_reported_as_such(self):
+        page = PAGE.replace("</body>", '<script>const WEBHOOK_URL="/api/esign/meu-site-u2/document";</script></body>')
+        info = site_fields.esign_context({"index.html": with_block(page)}, "meu-site-u2")["esign"]
+        self.assertTrue(info["page_uses_endpoint"])
+        self.assertEqual(info["page_webhook"]["value"], "/api/esign/meu-site-u2/document")
+
+    def test_other_endpoint_like_names_and_a_long_value_are_handled(self):
+        page = PAGE.replace("</body>", "<script>var MAKE_ENDPOINT='https://hook.example/" + "x" * 300 + "';</script></body>")
+        info = site_fields.esign_context({"index.html": with_block(page)}, "meu-site-u2")["esign"]
+        self.assertEqual(info["page_webhook"]["name"], "MAKE_ENDPOINT")
+
+    def test_without_a_domain_nothing_about_the_endpoint_is_said(self):
+        info = site_fields.esign_context({"index.html": with_block()})["esign"]
+        self.assertNotIn("document_endpoint", info)
+
+    def test_the_real_desmultado_page_has_its_empty_webhook_constant(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Desmultado.html")
+        if not os.path.isfile(path):
+            self.skipTest("Desmultado.html is not in the repository root")
+        with open(path, encoding="utf-8") as fh:
+            info = site_fields.esign_context({"index.html": with_block(fh.read())}, "desmultado-teste-u2")["esign"]
+        self.assertEqual(info["page_webhook"]["name"], "WEBHOOK_URL")
+        self.assertEqual(info["page_webhook"]["value"], "")
+        self.assertEqual(info["document_endpoint"], "/api/esign/desmultado-teste-u2/document")
+
+    def test_the_prompt_explains_the_trigger_marker_and_names_the_endpoint(self):
+        text = llm_adapter.SYSTEM_PROMPT
+        self.assertIn("document_endpoint", text)
+        self.assertIn("page_webhook", text)
+        self.assertIn("só abre o formulário da plataforma", text)
+        self.assertIn("já possui o atributo", text)
+
+    def test_it_reaches_the_inventory_with_the_site_domain(self):
+        import shutil
+        import tempfile
+        root = tempfile.mkdtemp(prefix="doc_endpoint_")
+        self.addCleanup(shutil.rmtree, root, True)
+        site = os.path.join(root, "meu-site-u2")
+        os.makedirs(site)
+        with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write(with_block(PAGE.replace("</body>", self.SCRIPT + "</body>")))
+        inv = llm_adapter.build_inventory(site, "mande a procuração para assinar")
+        self.assertEqual(inv["esign"]["document_endpoint"], "/api/esign/meu-site-u2/document")
+
 
 if __name__ == "__main__":
     unittest.main()

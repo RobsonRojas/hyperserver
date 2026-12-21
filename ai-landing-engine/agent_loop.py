@@ -260,10 +260,8 @@ def _snippet(text: str, start: int, end: int) -> str:
     return text[start:end][:PREVIEW_CHARS]
 
 
-def preview_changes(original: str, copy: str) -> list[dict]:
+def diff_files(before_files: dict[str, bytes], after_files: dict[str, bytes]) -> list[dict]:
     """Per changed file: the part that changed, before and after (each cut to 600 characters)."""
-    before_files = _visible_files(original)
-    after_files = _visible_files(copy)
     changes: list[dict] = []
     for rel in sorted(set(before_files) | set(after_files)):
         old, new = before_files.get(rel), after_files.get(rel)
@@ -294,6 +292,26 @@ def preview_changes(original: str, copy: str) -> list[dict]:
             "after": _snippet(new_t, a, len(new_t) - suffix + pad),
         })
     return changes
+
+
+def preview_changes(original: str, copy: str) -> list[dict]:
+    """The net difference between the original site and the working copy."""
+    return diff_files(_visible_files(original), _visible_files(copy))
+
+
+MAX_PREVIEW_HUNKS = 30
+
+
+def _add_hunks(session: dict, hunks: list[dict]) -> None:
+    """What ONE edit changed, kept in the session. A file edited in two far apart places must show both: diffing the whole copy against
+    the original would show a single span, cut at 600 characters, and the owner could confirm something never shown."""
+    kept = session.setdefault("hunks", [])
+    for hunk in hunks:
+        if len(kept) >= MAX_PREVIEW_HUNKS:
+            if not kept or kept[-1].get("kind") != "more":
+                kept.append({"file": "…", "kind": "more", "before": "", "after": ""})
+            return
+        kept.append(hunk)
 
 
 # --------------------------------------------------------------------------- #
@@ -504,8 +522,10 @@ def _tool_result(call: dict, text: str, is_error: bool = False) -> dict:
 
 
 def _finish(site_dir: str, copy: str, session: dict, summary: str) -> dict:
-    changes = preview_changes(site_dir, copy)
-    if not changes:
+    net = preview_changes(site_dir, copy)
+    # One entry per edit (see _add_hunks); the net difference is the fallback and tells whether anything changed at all.
+    changes = session.get("hunks") or net
+    if not net:
         raise _error("a IA terminou sem mudar nada no site; descreva a alteração com mais detalhes")
     session["status"] = "preview"
     _save(site_dir, session)
@@ -581,11 +601,13 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
                 return _finish(site_dir, copy, session, args.get("reason", ""))
             raise site_agent.noop_error(copy, instruction, args)
         elif name in edit_names:
+            before_files = _visible_files(copy)
             try:
                 applied = site_agent._execute_tool(copy, name, args)
             except site_agent.CustomizationError as exc:
                 session["messages"].append(_tool_result(call, f"erro: {exc}", True))
                 continue
+            _add_hunks(session, diff_files(before_files, _visible_files(copy)))
             session["edits"].append({"tool": name, "args": args})
             session["messages"].append(_tool_result(call, f"ok: {applied.get('summary', 'alterado')}"))
         else:   # pragma: no cover - the catalog is closed

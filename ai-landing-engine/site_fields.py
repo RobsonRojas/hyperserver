@@ -119,13 +119,23 @@ def _collect(source: str) -> _Collector:
     return parser
 
 
-def esign_context(files: dict[str, str]) -> dict:
-    """``{"esign": {...}, "page_fields": [...]}`` for the pages of an uploaded site, or ``{}`` when no page has an active signature."""
+# A page that sends its own document names the address in a constant (WEBHOOK_URL in the Desmultado page).
+_ENDPOINT_VAR_RE = re.compile(r"""\b([A-Z0-9_]*(?:WEBHOOK|ENDPOINT)[A-Z0-9_]*)\s*=\s*(["'])(.{0,2000}?)\2""")
+
+
+def esign_context(files: dict[str, str], domain: str = "") -> dict:
+    """``{"esign": {...}, "page_fields": [...]}`` for the pages of an uploaded site, or ``{}`` when no page has an active signature.
+
+    With ``domain`` it also says where the page can send its own document (``document_endpoint``), whether a page already uses it, and
+    what the page's WEBHOOK-like constant holds now (openspec: esign-sign-page-document)."""
     pages: list[str] = []
     fields: list[dict] = []
     buttons: list[dict] = []
     triggers: list[dict] = []
     platform_button = False
+    endpoint = f"/api/esign/{domain}/document" if domain else ""
+    page_webhook: dict | None = None
+    uses_endpoint = False
     for rel in sorted(files):
         if not rel.lower().endswith(".html"):
             continue
@@ -142,9 +152,19 @@ def esign_context(files: dict[str, str]) -> dict:
             buttons.append({"page": rel, **b})
         for t in parsed.triggers:
             triggers.append({"page": rel, **t})
+        masked = mask_platform_block(source)
+        if endpoint and endpoint in masked:
+            uses_endpoint = True
+        if page_webhook is None:
+            found = _ENDPOINT_VAR_RE.search(masked)
+            if found:
+                page_webhook = {"page": rel, "name": found.group(1), "value": found.group(3)[:120]}
     if not pages:
         return {}
-    return {
-        "esign": {"pages": pages, "triggers": triggers[:MAX_BUTTONS], "buttons": buttons[:MAX_BUTTONS], "platform_button": platform_button},
-        "page_fields": fields[:MAX_FIELDS],
-    }
+    info = {"pages": pages, "triggers": triggers[:MAX_BUTTONS], "buttons": buttons[:MAX_BUTTONS], "platform_button": platform_button}
+    if endpoint:
+        info["document_endpoint"] = endpoint
+        info["page_uses_endpoint"] = uses_endpoint
+        if page_webhook:
+            info["page_webhook"] = page_webhook
+    return {"esign": info, "page_fields": fields[:MAX_FIELDS]}

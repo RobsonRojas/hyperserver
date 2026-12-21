@@ -545,3 +545,25 @@ Edite `/etc/superserver/edge.env` e reinicie o serviço. Só Gemini: preencha `G
 chave). O orçamento mensal (`LLM_MONTHLY_BUDGET_USD`) passa a ser estimado com os preços do Gemini. Para voltar, restaure as linhas
 anteriores do arquivo.
 
+## Assinatura: documento enviado pela página do site
+
+Além do documento fixo que o dono cadastra, a página do site pode mandar o **seu próprio documento** (por exemplo, uma procuração
+montada no navegador) para assinatura. O endereço é `POST /api/esign/<domínio>/document`, no mesmo domínio da página (caminho relativo):
+
+```json
+{ "signer": {"name": "Maria Souza", "email": "maria@example.com"}, "consent": true,
+  "document": {"name": "Procuração", "docx_b64": "<Word em base64>"},     // ou "pdf_b64"
+  "dados": {"cpf": "…", "veiculo": "…"} }                                   // opcional
+```
+
+Resposta `201`: `{"sign_url": "https://…", "state": "pending"}` (ou `embed`, para provedores sem link). Erros: `403 esign_token_invalid`,
+`409 esign_provider_missing | esign_token_used | esign_document_type_unsupported`, `422 esign_file_invalid | invalid_signer |
+consent_required`, `429 esign_rate_limited`, `502 esign_unavailable`.
+
+- **Só o documento e o nome e e-mail do signatário vão ao provedor.** `dados` fica no registro do CRM do site, cifrado, e o dono o
+  vê no campo "Dados da ficha". Só valores simples (texto, número, sim/não) são guardados.
+- **Tipos**: PDF em todos os provedores que recebem PDF; **Word só no ZapSign** (que o converte). O gov.br manual não aceita.
+- **Limites**: mesma origem do site, `ESIGN_SITE_HOURLY` pedidos por hora por site (padrão 30, vale também para o documento fixo),
+  limite por IP, e tamanho pelo menor entre `CRM_MAX_UPLOAD_BYTES` e `EDGE_MAX_BODY_BYTES` (8 MB; com o base64, um arquivo de uns 6 MB).
+- O token de uso único (`GET /api/esign/<domínio>/token`) é opcional aqui; quando enviado em `t`, vale como no botão da plataforma.
+

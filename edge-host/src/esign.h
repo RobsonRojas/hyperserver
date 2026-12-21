@@ -278,7 +278,10 @@ inline json zapsign_call(const std::string& command, const json& p, std::string&
         json signer = p.value("signer", json::object());
         // allow_refuse_signature: without it the signing page has no way to refuse (seen in the real sandbox), and a visitor who does
         // not want to sign could only leave the request pending forever.
-        json body = {{"name", p.value("name", "Documento")}, {"base64_pdf", p.value("pdf_b64", "")}, {"lang", "pt-br"}, {"allow_refuse_signature", true},
+        // A Word file goes in base64_docx and ZapSign converts it to PDF (checked in the real sandbox). Never in base64_pdf: that is accepted
+        // too, but the stored file is the raw Word with a .pdf name.
+        const bool docx = p.value("doc_type", "pdf") == "docx";
+        json body = {{"name", p.value("name", "Documento")}, {docx ? "base64_docx" : "base64_pdf", p.value("pdf_b64", "")}, {"lang", "pt-br"}, {"allow_refuse_signature", true},
                      {"signers", json::array({json{{"name", signer.value("name", "")}, {"email", signer.value("email", "")}, {"auth_mode", "assinaturaTela"}}})}};
         esign_http::Headers h = auth;
         h.push_back({"Content-Type", "application/json"});
@@ -807,6 +810,8 @@ inline json call(const std::string& command, const json& payload, std::string& e
     error.clear();
     std::string provider = payload.value("provider", "");
     if (!valid_provider(provider)) return fail(error, "unknown provider");
+    // Only ZapSign takes a Word file; the others would be handed Word bytes as if they were a PDF.
+    if (command == "create" && payload.value("doc_type", "pdf") != "pdf" && provider != "zapsign") return fail(error, "this provider does not accept that document type");
     if (provider == "zapsign") return zapsign_call(command, payload, error);
     if (provider == "clicksign") return clicksign_call(command, payload, error);
     if (provider == "d4sign") return d4sign_call(command, payload, error);

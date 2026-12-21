@@ -54,6 +54,13 @@ function wsUrl() {
         if (msg.params.resourceType === "Document") opened.push(url);  // not the favicon the browser asks for next
         send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "text/html" }],
                                        body: Buffer.from("<html><body id=signer>signer opened</body></html>").toString("base64") });
+      } else if (url.startsWith("https://cdnjs.cloudflare.com/") && scenario.cdn_stubs) {
+        // The real page loads JSZip and pdf.js from a CDN. Offline, JSZip is replaced by one that hands back a real Word file the test built.
+        const js = url.includes("jszip")
+          ? "window.JSZip={loadAsync:async function(){var x='<w:t>{{NOME}}</w:t>';return{file:function(n,d){if(d===undefined)return{async:async function(){return x}};x=d},generateAsync:async function(o){var b=atob(" + JSON.stringify(scenario.docx_b64) + "),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return new Blob([a],{type:o.mimeType})}}}};"
+          : "window.pdfjsLib={GlobalWorkerOptions:{},getDocument:function(){throw new Error('not in this test')}};";
+        send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/javascript" }],
+                                       body: Buffer.from(js).toString("base64") });
       } else if (url.startsWith("https://sandbox.d4sign.com.br/")) {
         // D4Sign's signing page, replaced by one that tells its parent "signed" (what the real page posts when the signer finishes).
         const page = "<html><body>d4sign<script>setTimeout(function () { parent.postMessage('signed', '*'); }, 300);</script></body></html>";
@@ -86,11 +93,27 @@ function wsUrl() {
   await send("Runtime.enable");
   await send("Page.enable");
   await send("Network.enable");
-  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }, { urlPattern: "https://assina.ae/*" }, { urlPattern: "https://demo.docusign.net/*" }, { urlPattern: "https://cdn-public-library.clicksign.com/*" }, { urlPattern: "https://sandbox.d4sign.com.br/*" }] });
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }, { urlPattern: "https://assina.ae/*" }, { urlPattern: "https://demo.docusign.net/*" }, { urlPattern: "https://cdn-public-library.clicksign.com/*" }, { urlPattern: "https://sandbox.d4sign.com.br/*" }, { urlPattern: "https://cdnjs.cloudflare.com/*" }] });
   await send("Page.navigate", { url: pageUrl });
   await waitFor("document.readyState === 'complete'", "page load");
   const out = { steps: {} };
 
+  if (scenario.expect === "page_document") {
+    // The site's OWN button and form (the real Desmultado page): the page builds its Word file and posts it to the platform's address.
+    await evaluate("document.getElementById('mpf').click(), true");
+    for (const [id, value] of Object.entries(scenario.page_values)) {
+      await evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    }
+    await evaluate("document.getElementById('sign').click(), true");
+    await waitFor("!document.getElementById('done').hidden || /Faltam|Não foi possível/.test(document.getElementById('sst').textContent)", "the page's answer", 20000);
+    out.steps.done_visible = await evaluate("!document.getElementById('done').hidden");
+    out.steps.status_text = await evaluate("document.getElementById('sst').textContent");
+    out.steps.link_visible = await evaluate("!document.getElementById('slink').hidden");
+    out.steps.link_href = await evaluate("document.getElementById('slink').href");
+    out.steps.demo_note_visible = await evaluate("!document.getElementById('demo').hidden");
+    out.errors = errors; out.api = api; out.opened = opened;
+    return done(0, out);
+  }
   const OPEN = scenario.open_selector || "[data-esign-open]";   // an owner's own button (data-esign-trigger) can be the one that opens it
   out.steps.has_button = await evaluate(`!!document.querySelector(${JSON.stringify(OPEN)})`);
   out.steps.platform_button = await evaluate("!!document.querySelector('[data-esign-open]')");

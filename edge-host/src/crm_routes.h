@@ -881,7 +881,7 @@ void crm_get_record(Storage& db, int sock, store::Handle main, const CrmActor& w
     if (crm_load_form(main, r.form_id, cf)) form = json{{"id", cf.id}, {"name", cf.name}, {"fields", cf.def.value("fields", json::array())}};
     else if (r.form_id == "esign")  // records made by the signature button have no form definition of their own
         form = json{{"id", "esign"}, {"name", "Assinatura"}, {"fields", json::array({json{{"key", "name"}, {"label", "Nome"}}, json{{"key", "email"}, {"label", "E-mail"}},
-                                                                                     json{{"key", "documento"}, {"label", "Documento"}}})}};
+                                                                                     json{{"key", "documento"}, {"label", "Documento"}}, json{{"key", "dados"}, {"label", "Dados da ficha"}}})}};
     json row = crm_rec_row(domain, r);
     row.erase("preview");
     row["values"] = r.values; row["consent"] = r.consent; row["meta"] = r.meta; row["notes"] = r.notes; row["form"] = form;
