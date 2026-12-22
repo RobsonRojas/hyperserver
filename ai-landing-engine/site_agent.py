@@ -738,11 +738,32 @@ def _execute_tool(site_dir: str, tool: str, args: dict) -> dict:
     raise CustomizationError(f"tool not executable by agent: {tool!r}")
 
 
+_ESIGN_NOT_CONFIGURED = (
+    "A assinatura eletrônica ainda não está configurada neste site. "
+    "No menu CRM, abra este site na tabela e vá na aba Assinatura. "
+    "Lá, escolha o provedor e o ambiente, informe as credenciais, defina a página (ex.: index.html) e clique em Salvar provedor. "
+    "Se for usar o botão de assinatura da plataforma, envie também o documento PDF. "
+    "Depois de salvar, volte aqui e peça de novo para apontar o WEBHOOK_URL para o endereço de assinatura do site."
+)
+
+
 def _clean_reason(reason: str) -> str:
     """The AI's own explanation, for the owner to read: no markup, one line, short."""
     text = re.sub(r"<[^>]*>", " ", reason or "")
     text = " ".join(text.split()).strip().rstrip(".;: ")
     return text[:240].rstrip() + ("…" if len(text) > 240 else "")
+
+
+def _friendly_noop_reason(reason: str) -> str:
+    """Turn a technical model reason into guidance the site owner can act on."""
+    low = (reason or "").lower()
+    if "esign" in low and ("invent" in low or "ausente" in low or "não possui" in low or "nao possui" in low
+                           or "não está configur" in low or "nao esta configur" in low or "não configurad" in low):
+        return _ESIGN_NOT_CONFIGURED
+    if "webhook" in low and ("não há chave" in low or "nao ha chave" in low or "não configurad" in low or "nao configurad" in low
+                             or "inventário" in low or "inventario" in low):
+        return _ESIGN_NOT_CONFIGURED
+    return ""
 
 
 def _uploaded_noop(site_dir: str, instruction: str, args: dict) -> "CustomizationError":
@@ -760,6 +781,9 @@ def _uploaded_noop(site_dir: str, instruction: str, args: dict) -> "Customizatio
             return not_understood(NOT_FOUND_HINT)
     reason = _clean_reason(str((args or {}).get("reason") or ""))
     if reason:
+        friendly = _friendly_noop_reason(reason)
+        if friendly:
+            return not_understood(friendly)
         return not_understood(f"a IA não conseguiu fazer essa alteração: {reason}")
     return not_understood("a IA não entendeu o pedido; descreva a alteração com mais detalhes")
 
@@ -768,7 +792,10 @@ def noop_error(site_dir: str, text: str, args: dict) -> "CustomizationError":
     """What the owner is told when the AI chose to do nothing (same wording for the one-call path and the loop)."""
     if is_uploaded_static_site(site_dir):
         return _uploaded_noop(site_dir, text, args)
-    reason = (args.get("reason") or "").strip()
+    reason = _clean_reason(str((args or {}).get("reason") or ""))
+    friendly = _friendly_noop_reason(reason)
+    if friendly:
+        return not_understood(friendly)
     return CustomizationError(f"não entendi a instrução: {reason or 'instrução ambígua ou fora de escopo'}")
 
 
