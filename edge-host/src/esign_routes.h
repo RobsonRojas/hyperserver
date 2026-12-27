@@ -109,7 +109,8 @@ inline EsignReply esign_start(store::Handle main, const crm::SiteKeys& keys, con
     std::string id;
     if (out.empty()) {
         if (esign::create_request(main, keys, domain, rec.id, rec.form_id, prov.provider, "", signer, id)) esign::set_state(main, domain, id, "error");
-        crm::audit(main, actor, role, "esign_request", domain, id, "failed", ip, "provider=" + prov.provider);
+        crm::audit(main, actor, role, "esign_request", domain, id, "failed", ip, "provider=" + prov.provider + " reason=" + error.substr(0, 120));
+        std::cerr << "esign: provider " << prov.provider << " create failed: " << error.substr(0, 120) << std::endl;  // fixed phrases only, never a token or a body
         return {"502 Bad Gateway", json{{"error", "the signature provider could not create the document"}, {"code", "esign_provider_failed"}, {"request_id", id}}};
     }
     std::string external = out.value("external_id", ""), url = out.value("sign_url", "");
