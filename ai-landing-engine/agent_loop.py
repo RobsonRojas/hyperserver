@@ -30,6 +30,9 @@ import site_locate
 SESSION_TTL = 900
 UNDO_LIMIT_BYTES = 20 * 1024 * 1024
 MAX_SEARCH_RESULTS = 20
+WIDE_RESULTS = 4        # the first results come with enough code around them to edit from, saving a read_range each
+WIDE_SNIPPET = 220
+NARROW_SNIPPET = 70
 MAX_READ_CHARS = 4000
 MAX_TOOL_RESULT = 6000
 PREVIEW_CHARS = 600
@@ -95,6 +98,10 @@ Voce trabalha em um ciclo curto, com poucos passos:
 - Faca as edicoes com as ferramentas de edicao; se uma falhar, leia a mensagem de erro e corrija. Pode encadear poucas edicoes.
 - Quando terminar, chame `finish`. Nada vai ao ar: o dono ve uma previa e confirma.
 - Se faltar uma informacao que so o dono sabe (qual de dois campos, qual texto), use `ask_user` com 2 a 4 opcoes. Nao pergunte o que voce mesmo pode descobrir lendo.
+- Para trocar um trecho de codigo, copie `old` EXATAMENTE do resultado de `search_in_files` ou `read_range` (espacos, recuos e quebras de linha inclusos). Nao procure texto que voce apenas imagina que existe: busque pelo NOME que o usuario citou (por exemplo `WEBHOOK_URL`) e leia em volta.
+- Prefira trocas CURTAS, de uma linha so (por exemplo `payload.x=await f();`), a copiar um bloco de varias linhas: quebras de linha e recuos sao a principal causa de `old` que nao confere. Para acrescentar campos a um objeto ou a uma sequencia de comandos, troque a linha que voce ja leu por ela mesma seguida do que falta.
+- Leia trechos grandes de uma vez (1500 caracteres ou mais) em vez de varios pequenos que se sobrepoem: voce tem poucos passos. Uma busca ja devolve o codigo em volta dos primeiros resultados; nao leia de novo o que ela mostrou.
+- Nomes de variaveis, constantes, ids e funcoes citados pelo usuario ficam no codigo, muitas vezes dentro de `<script>`: procure-os com `search_in_files` ANTES de concluir que nao existem. Nunca diga que nao tem acesso ao codigo: voce tem, com `search_in_files` e `read_range`.
 - Use `noop` com um motivo curto so quando o pedido nao puder ser atendido."""
 
 
@@ -107,9 +114,9 @@ def enabled() -> bool:
 
 def max_steps() -> int:
     try:
-        return max(1, min(20, int(os.environ.get("LLM_AGENT_MAX_STEPS", "6"))))
+        return max(1, min(20, int(os.environ.get("LLM_AGENT_MAX_STEPS", "12"))))
     except ValueError:
-        return 6
+        return 12
 
 
 def max_usd() -> float:
@@ -121,9 +128,9 @@ def max_usd() -> float:
 
 def max_seconds() -> float:
     try:
-        return max(5.0, float(os.environ.get("LLM_AGENT_MAX_SECONDS", "80")))
+        return max(5.0, float(os.environ.get("LLM_AGENT_MAX_SECONDS", "100")))
     except ValueError:
-        return 80.0
+        return 100.0
 
 
 def _output_root(site_dir: str) -> str:
@@ -390,8 +397,9 @@ def tool_search(site_dir: str, args: dict) -> str:
             if len(results) >= MAX_SEARCH_RESULTS:
                 more = True
                 break
+            around = WIDE_SNIPPET if len(results) < WIDE_RESULTS else NARROW_SNIPPET
             results.append({"file": rel, "start": start,
-                            "snippet": " ".join(text[max(0, start - 70):end + 70].split())})
+                            "snippet": " ".join(text[max(0, start - around):end + around].split())})
         if more or time.monotonic() - started > 2:
             more = more or time.monotonic() - started > 2
             break
@@ -516,8 +524,72 @@ def _turn_google(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> dic
 _TURNS = {"anthropic": _turn_anthropic, "google": _turn_google}
 
 
-def _turn(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> dict:
-    return _TURNS[pcfg["provider"]](pcfg, tools, history)
+def _retry_delays() -> list[float]:
+    """Seconds to wait before each retry of a transient provider failure (429, 5xx, network)."""
+    raw = os.environ.get("LLM_AGENT_RETRY_SECONDS", "3,8,15")
+    try:
+        return [max(0.0, float(x)) for x in raw.split(",") if x.strip() != ""]
+    except ValueError:
+        return [3.0, 8.0, 15.0]
+
+
+def _turn(pcfg: dict, tools: dict[str, dict], history: list[dict], deadline: float | None = None) -> dict:
+    """One model turn. A provider that answers 429 or 5xx (or is unreachable) is asked again after a short wait, as long as the request's
+    time budget allows: the loop makes several calls in a row, which is exactly when a per-minute limit bites. Bad keys or settings are
+    not retried."""
+    delays = _retry_delays()
+    attempt = 0
+    while True:
+        try:
+            return _TURNS[pcfg["provider"]](pcfg, tools, history)
+        except llm_adapter.LLMUnavailable as exc:
+            if exc.reason not in ("server", "unreachable") or attempt >= len(delays):
+                raise
+            wait = delays[attempt]
+            if deadline is not None and time.monotonic() + wait > deadline:
+                raise
+            attempt += 1
+            time.sleep(wait)
+
+
+def _whitespace_insensitive_match(text: str, old: str) -> list[str]:
+    """The pieces of ``text`` that equal ``old`` when every run of white space counts as one."""
+    words = old.split()
+    if len(words) < 2:
+        return []
+    pattern = r"\s+".join(re.escape(w) for w in words)
+    return [m.group(0) for m in re.finditer(pattern, text)][:3]
+
+
+def _edit_failure_for_the_model(copy: str, name: str, args: dict, exc: Exception) -> str:
+    """What the model is told when an edit is refused. The message meant for the owner ("quote the exact text") does not help a model:
+    it needs to know WHY the text was not found, and, when only the spaces differ, the exact text to use."""
+    base = f"erro: {exc}"
+    if name != "replace_in_file" or getattr(exc, "code", "") != "not_understood":
+        return base
+    import site_agent
+    old = str(args.get("old") or "")
+    text = site_agent._static_allowed_files(copy).get(str(args.get("relpath") or ""))
+    if text is None:
+        return f"erro: o arquivo {args.get('relpath')!r} nao existe; arquivos: {sorted(site_agent._static_allowed_files(copy))}"
+    if old and old in text:
+        return base   # it exists: the problem is something else (it appears more than once, or is in the platform's block)
+    found = _whitespace_insensitive_match(text, old)
+    if len(found) == 1:
+        return ("erro: o trecho existe, mas com espacos, recuos ou quebras de linha diferentes dos que voce escreveu. "
+                f"Use EXATAMENTE este texto como `old`:\n<<<\n{found[0][:1500]}\n>>>")
+    if len(found) > 1:
+        return "erro: o trecho aparece mais de uma vez com espacos diferentes; inclua mais texto em volta para ele ser unico."
+    return ("erro: esse trecho nao existe no arquivo. Nao adivinhe: use `read_range` na posicao que `search_in_files` mostrou "
+            "e copie `old` exatamente do que ele devolver.")
+
+
+_SEARCHABLE_NAME = re.compile(r"""["'`“”‘’]|\b[A-Za-z]+_[A-Za-z0-9_]+|\b[A-Z][A-Z0-9]{2,}\b|\b[a-z]+[A-Z][A-Za-z]+\b|#[\w-]+|\w+\(\)""")
+
+
+def _names_to_look_for(instruction: str) -> bool:
+    """Does the request cite something that can be looked up in the code (a quoted text, CONSTANT_NAME, camelCase, #id, name())?"""
+    return bool(_SEARCHABLE_NAME.search(instruction or ""))
 
 
 def _provider(strong: bool = False) -> dict | None:
@@ -582,7 +654,7 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
         if over:
             raise llm_adapter.LLMUnavailable(reason, "budget")
         started = time.monotonic()
-        turn = _turn(pcfg, tools, session["messages"])
+        turn = _turn(pcfg, tools, session["messages"], deadline)
         steps_here += 1
         session["steps"] += 1
         tokens_in, tokens_out = turn["tokens_in"], turn["tokens_out"]
@@ -611,6 +683,8 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
         except llm_adapter.LLMInterpretError as exc:
             session["messages"].append(_tool_result(call, f"erro: argumentos inválidos ({exc})", True))
             continue
+        if name in ("search_in_files", "read_range"):
+            session["explored"] = True
         if name == "search_in_files":
             session["messages"].append(_tool_result(call, tool_search(copy, args)))
         elif name == "read_range":
@@ -626,13 +700,20 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
         elif name == "noop":
             if session["edits"]:
                 return _finish(site_dir, copy, session, args.get("reason", ""))
+            if not session.get("explored") and not session.get("nudged") and _names_to_look_for(instruction):
+                # A small model gives up on "WEBHOOK_URL is not in the inventory" without ever looking at the code. Once, send it to look.
+                session["nudged"] = True
+                session["messages"].append(_tool_result(call, "Voce ainda nao olhou o codigo do site. O pedido cita nomes que podem estar nos arquivos, "
+                                                              "inclusive dentro de <script>. Procure-os com `search_in_files` e leia em volta com `read_range` "
+                                                              "antes de desistir."))
+                continue
             raise site_agent.noop_error(copy, instruction, args)
         elif name in edit_names:
             before_files = _visible_files(copy)
             try:
                 applied = site_agent._execute_tool(copy, name, args)
             except site_agent.CustomizationError as exc:
-                session["messages"].append(_tool_result(call, f"erro: {exc}", True))
+                session["messages"].append(_tool_result(call, _edit_failure_for_the_model(copy, name, args, exc), True))
                 continue
             _add_hunks(session, diff_files(before_files, _visible_files(copy)))
             session["edits"].append({"tool": name, "args": args})

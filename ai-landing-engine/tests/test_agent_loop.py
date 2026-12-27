@@ -74,7 +74,8 @@ class LoopBase(unittest.TestCase):
         os.makedirs(self.site)
         self.env = {"ANTHROPIC_API_KEY": "k", "GOOGLE_AI_API_KEY": "", "LLM_ENABLED": "true", "LLM_AGENT_LOOP": "true",
                     "LLM_USAGE_LOG_PATH": os.path.join(self.root, "u.jsonl"), "LLM_BUDGET_STATE_PATH": os.path.join(self.root, "b.json"),
-                    "LLM_MONTHLY_BUDGET_USD": "20", "RELEASES_ENABLED": "false", "LLM_AGENT_MAX_STEPS": "6", "LLM_AGENT_MAX_USD": "0.15"}
+                    "LLM_MONTHLY_BUDGET_USD": "20", "RELEASES_ENABLED": "false", "LLM_AGENT_MAX_STEPS": "6", "LLM_AGENT_MAX_USD": "0.15",
+                    "LLM_AGENT_RETRY_SECONDS": "0,0,0"}
         patcher = mock.patch.dict(os.environ, self.env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -369,6 +370,167 @@ class GeminiLoop(LoopBase):
             with self.assertRaises(site_agent.CustomizationError):
                 site_agent.apply_instruction(self.site, "faça algo difícil")
         self.assertEqual(models, ["gemini-3.1-flash", "gemini-9-pro"])
+
+
+class TransientFailures(LoopBase):
+    """A per-minute limit (429) or a hiccup (5xx) in the middle of the loop must not throw the whole request away."""
+
+    def test_a_429_in_the_middle_is_retried_and_the_request_goes_on(self):
+        answers = [turn(("search_in_files", {"query": "sócio"})), FakeResponse(429, {}), FakeResponse(503, {}),
+                   turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Depois</h1>"})),
+                   turn(("finish", {"summary": "ok"}))]
+        calls = []
+
+        def model(url, *, headers, json_body, timeout):
+            calls.append(json_body)
+            return answers.pop(0)
+
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=model):
+            result = site_agent.apply_instruction(self.site, "mude o título")
+        self.assertEqual(result["status"], "preview")
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(result["steps"], 3, "failed attempts are not steps")
+
+    def test_retries_stop_and_the_reason_stays_fixed_when_the_provider_keeps_failing(self):
+        calls = []
+
+        def model(url, *, headers, json_body, timeout):
+            calls.append(1)
+            return FakeResponse(429, {"error": {"message": "SEGREDO do provedor"}})
+
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=model):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, "mude o título")
+        self.assertEqual((ctx.exception.code, ctx.exception.reason), ("llm_unavailable", "server"))
+        self.assertEqual(len(calls), 4, "the first try and three retries")
+        self.assertNotIn("SEGREDO", str(ctx.exception))
+
+    def test_a_refused_key_or_bad_settings_are_not_retried(self):
+        for status in (401, 403, 404):
+            calls = []
+
+            def model(url, *, headers, json_body, timeout):
+                calls.append(1)
+                return FakeResponse(status, {})
+
+            with mock.patch.object(llm_adapter, "_http_post", side_effect=model):
+                with self.assertRaises(site_agent.CustomizationError):
+                    site_agent.apply_instruction(self.site, "mude o título")
+            self.assertEqual(len(calls), 1, status)
+
+    def test_the_wait_never_goes_past_the_time_limit_of_the_request(self):
+        os.environ["LLM_AGENT_RETRY_SECONDS"] = "60"
+        os.environ["LLM_AGENT_MAX_SECONDS"] = "5"
+        calls = []
+
+        def model(url, *, headers, json_body, timeout):
+            calls.append(1)
+            return FakeResponse(429, {})
+
+        slept = []
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=model), mock.patch("agent_loop.time.sleep", side_effect=slept.append):
+            with self.assertRaises(site_agent.CustomizationError):
+                site_agent.apply_instruction(self.site, "mude o título")
+        self.assertEqual((len(calls), slept), (1, []), "a 60 s wait does not fit in a 5 s budget, so it is not even started")
+
+    def test_a_network_failure_is_retried_too(self):
+        answers = [llm_adapter.LLMUnavailable("provider unreachable", "unreachable"),
+                   turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Rede</h1>"})), turn(("finish", {"summary": "ok"}))]
+
+        def model(url, *, headers, json_body, timeout):
+            a = answers.pop(0)
+            if isinstance(a, Exception):
+                raise a
+            return a
+
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=model):
+            self.assertEqual(site_agent.apply_instruction(self.site, "mude o título")["status"], "preview")
+
+
+class HelpingTheModelRecover(LoopBase):
+    """What the model is told when it goes wrong (found with a small model on the real Desmultado page)."""
+
+    CODE = "<html><body><script>\n    try{\n      const payload={tipo:mode,dados:rowData()};\n      payload.x=1;\n    }catch(e){}\n</script></body></html>"
+
+    def setUp(self):
+        super().setUp()
+        self.write("index.html", self.CODE)
+
+    def test_when_only_the_spaces_differ_the_model_gets_the_exact_text_and_can_finish_the_edit(self):
+        wrong_spaces = "try{ const payload={tipo:mode,dados:rowData()}; payload.x=1; }"
+        script = Script(
+            turn(("replace_in_file", {"relpath": "index.html", "old": wrong_spaces, "new": "try{ const payload={a:1}; }"})),
+            turn(("replace_in_file", {"relpath": "index.html", "old": "const payload={tipo:mode,dados:rowData()};", "new": "const payload={a:1};"})),
+            turn(("finish", {"summary": "ok"})),
+        )
+        result = self.run_loop(script)
+        self.assertEqual(result["status"], "preview")
+        told = script.calls[1]["messages"][-1]["content"][0]["content"]
+        self.assertIn("EXATAMENTE este texto", told)
+        self.assertIn("try{\n      const payload={tipo:mode,dados:rowData()};\n      payload.x=1;\n    }", told)   # the real text, with its real line breaks
+        self.assertNotIn("Cite o texto exato", told, "the message for the owner is not what a model needs")
+
+    def test_a_text_that_does_not_exist_tells_the_model_to_read_the_code(self):
+        script = Script(turn(("replace_in_file", {"relpath": "index.html", "old": "let payload = nothing here", "new": "x"})), turn(("noop", {"reason": "x"})))
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script, "mude o código")
+        told = json.dumps(script.calls[1]["messages"][-1]["content"], ensure_ascii=False)
+        self.assertIn("read_range", told)
+        self.assertIn("nao existe", told)
+
+    def test_the_first_noop_on_a_request_that_names_something_sends_the_model_to_look_once(self):
+        script = Script(
+            turn(("noop", {"reason": "WEBHOOK_URL nao esta no inventario"})),
+            turn(("search_in_files", {"query": "payload"})),
+            turn(("replace_in_file", {"relpath": "index.html", "old": "payload.x=1;", "new": "payload.x=2;"})),
+            turn(("finish", {"summary": "ok"})),
+        )
+        result = self.run_loop(script, "Aponte o WEBHOOK_URL para o endereço")
+        self.assertEqual(result["status"], "preview")
+        self.assertIn("ainda nao olhou o codigo", json.dumps(script.calls[1]["messages"][-1]["content"], ensure_ascii=False))
+
+    def test_the_nudge_happens_only_once_and_only_when_a_name_is_cited(self):
+        script = Script(turn(("noop", {"reason": "a"})), turn(("noop", {"reason": "b de novo"})))
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.run_loop(script, 'mude o WEBHOOK_URL por favor')
+        self.assertEqual(len(script.calls), 2)
+        self.assertIn("b de novo", str(ctx.exception))
+        quiet = Script(turn(("noop", {"reason": "sem nome"})))
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(quiet, "deixe tudo mais bonito")
+        self.assertEqual(len(quiet.calls), 1, "nothing to look up: no extra step")
+
+    def test_having_looked_already_there_is_no_nudge(self):
+        script = Script(turn(("search_in_files", {"query": "payload"})), turn(("noop", {"reason": "nao ha como"})))
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script, "mude o WEBHOOK_URL")
+        self.assertEqual(len(script.calls), 2)
+
+    def test_the_defaults_leave_room_to_read_the_code_and_the_prompt_teaches_the_habits_above(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("LLM_AGENT_MAX_STEPS", None)
+            os.environ.pop("LLM_AGENT_MAX_SECONDS", None)
+            self.assertEqual((agent_loop.max_steps(), agent_loop.max_seconds()), (12, 100.0))
+        self.assertLess(agent_loop.max_seconds() + 15, 120, "the edge cuts the engine at 120 s")
+        for phrase in ("EXATAMENTE do resultado de `search_in_files` ou `read_range`", "ANTES de concluir que nao existem", "Nunca diga que nao tem acesso ao codigo",
+                       "trocas CURTAS, de uma linha so", "Leia trechos grandes de uma vez"):
+            self.assertIn(phrase, agent_loop.LOOP_PROMPT)
+
+    def test_the_first_search_results_come_with_enough_code_around_them_to_edit_from(self):
+        self.write("index.html", "<html><body><script>" + "var a=1;\n" * 30 + 'const WEBHOOK_URL="";\n' + "var b=2;\n" * 30 + "</script></body></html>")
+        results = json.loads(agent_loop.tool_search(self.site, {"query": "WEBHOOK_URL"}))["results"]
+        self.assertGreater(len(results[0]["snippet"]), 300)
+        self.assertIn("var a=1;", results[0]["snippet"])
+        self.assertIn("var b=2;", results[0]["snippet"])
+        self.write("index.html", "<html><body>" + "".join(f"<p>item{i} WEBHOOK_URL {'x' * 400}</p>" for i in range(10)) + "</body></html>")
+        results = json.loads(agent_loop.tool_search(self.site, {"query": "WEBHOOK_URL"}))["results"]
+        self.assertGreater(len(results[0]["snippet"]), len(results[9]["snippet"]) + 100, "the later results stay short")
+
+    def test_which_requests_cite_something_that_can_be_looked_up(self):
+        for yes in ("Aponte o WEBHOOK_URL", 'troque "Assinar" por "Firmar"', "mude o #sign", "chame enviar()", "o campo nomeCompleto", "use `abc`"):
+            self.assertTrue(agent_loop._names_to_look_for(yes), yes)
+        for no in ("deixe mais bonito", "mude a cor do cabeçalho", "faça algo"):
+            self.assertFalse(agent_loop._names_to_look_for(no), no)
 
 
 class StrongModel(LoopBase):
