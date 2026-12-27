@@ -210,7 +210,7 @@ class PageReadyBlock(unittest.TestCase):
 
     def test_provider_ready_without_a_fixed_document_leaves_a_hidden_marker_and_no_visible_button(self):
         out = self.run_static(available=False, provider_ready=True)
-        self.assertIn("data-esign-unavailable data-esign-page-ready hidden", out)
+        self.assertIn('data-esign-domain="a.example" data-esign-unavailable data-esign-page-ready hidden', out)
         self.assertNotIn("Assinar documento", out)
         self.assertNotIn("ainda não está disponível", out)
         self.assertNotIn("esign.js", out)                      # nothing to run: the page does its own thing

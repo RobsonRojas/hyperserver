@@ -567,3 +567,19 @@ consent_required`, `429 esign_rate_limited`, `502 esign_unavailable`.
   limite por IP, e tamanho pelo menor entre `CRM_MAX_UPLOAD_BYTES` e `EDGE_MAX_BODY_BYTES` (8 MB; com o base64, um arquivo de uns 6 MB).
 - O token de uso único (`GET /api/esign/<domínio>/token`) é opcional aqui; quando enviado em `t`, vale como no botão da plataforma.
 
+## Trocar a página de um site publicado (ferramenta do operador)
+
+O painel só cria sites novos a partir de um envio; não há tela para substituir um arquivo de um site que já está no ar. Quem altera
+uma página existente é o agente de IA. Para publicar um arquivo pronto (por exemplo uma página revisada por você), use a ferramenta do
+motor, que passa pelo mesmo caminho do agente: validador de envios, troca atômica e release, de modo que o histórico do site fica certo.
+
+```
+# no servidor, como o usuário dono dos sites (deploy)
+python3 /opt/superserver/current/ai-landing-engine/site_agent.py put-file \
+    --site-dir /opt/superserver/shared/output/<dominio-do-site> --file index.html --from /tmp/pagina-nova.html --esign-ready
+```
+
+`--esign-ready` diz que o site tem um provedor de assinatura: a plataforma coloca na página o seu bloco de assinatura (escondido, com o
+domínio do site) ou atualiza um bloco antigo, e a página consegue achar o endereço `/api/esign/<domínio>/document` sozinha. Sem a opção,
+o arquivo é publicado como está. A saída é JSON; um arquivo recusado (tipo, tamanho, validador) não muda nada.
+

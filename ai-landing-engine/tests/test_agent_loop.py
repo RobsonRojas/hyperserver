@@ -487,7 +487,7 @@ class HelpingTheModelRecover(LoopBase):
         )
         result = self.run_loop(script, "Aponte o WEBHOOK_URL para o endereço")
         self.assertEqual(result["status"], "preview")
-        self.assertIn("ainda nao olhou o codigo", json.dumps(script.calls[1]["messages"][-1]["content"], ensure_ascii=False))
+        self.assertIn("Procure-os com `search_in_files`", json.dumps(script.calls[1]["messages"][-1]["content"], ensure_ascii=False))
 
     def test_the_nudge_happens_only_once_and_only_when_a_name_is_cited(self):
         script = Script(turn(("noop", {"reason": "a"})), turn(("noop", {"reason": "b de novo"})))
@@ -499,6 +499,32 @@ class HelpingTheModelRecover(LoopBase):
         with self.assertRaises(site_agent.CustomizationError):
             self.run_loop(quiet, "deixe tudo mais bonito")
         self.assertEqual(len(quiet.calls), 1, "nothing to look up: no extra step")
+
+    def test_finishing_at_once_with_nothing_read_and_nothing_edited_is_a_guess_and_sends_the_model_to_look(self):
+        script = Script(
+            turn(("finish", {"summary": "O WEBHOOK_URL já está configurado"})),
+            turn(("search_in_files", {"query": "payload"})),
+            turn(("replace_in_file", {"relpath": "index.html", "old": "payload.x=1;", "new": "payload.x=2;"})),
+            turn(("finish", {"summary": "ok"})),
+        )
+        result = self.run_loop(script, "Aponte o WEBHOOK_URL para o endereço")
+        self.assertEqual(result["status"], "preview")
+        told = script.calls[1]["messages"][-1]["content"][0]["content"]
+        self.assertIn("sem editar nada e sem ter olhado", told)
+        self.assertIn("search_in_files", told)
+
+    def test_finishing_without_edits_after_reading_is_accepted_as_the_models_conclusion(self):
+        script = Script(turn(("search_in_files", {"query": "payload"})), turn(("finish", {"summary": "ja esta assim"})))
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.run_loop(script, "mude o WEBHOOK_URL")
+        self.assertIn("e disse: ja esta assim", str(ctx.exception))
+        self.assertEqual(len(script.calls), 2)
+
+    def test_a_request_that_names_nothing_is_not_nudged_on_finish(self):
+        script = Script(turn(("finish", {"summary": "nada a fazer"})))
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script, "deixe tudo mais bonito")
+        self.assertEqual(len(script.calls), 1)
 
     def test_having_looked_already_there_is_no_nudge(self):
         script = Script(turn(("search_in_files", {"query": "payload"})), turn(("noop", {"reason": "nao ha como"})))
@@ -594,6 +620,45 @@ class NoInventedAddresses(LoopBase):
 
     def test_a_template_site_is_not_touched_by_the_guard(self):
         site_agent.check_no_invented_address(self.site, "change_header_text", {"text": "https://qualquer.coisa/x"}, "mude")
+
+
+class NotConfiguredAndTheNudge(LoopBase):
+    """The first noop of 'a assinatura não está configurada' was right; sending the model to look at the code made it invent an address."""
+
+    PAGE_WEBHOOK = '<html><body><script>const WEBHOOK_URL="";</script></body></html>'
+
+    def test_when_the_inventory_already_says_not_configured_the_refusal_is_not_nudged(self):
+        self.write("index.html", esign_button.inject_static("site-u2", {"pages": ["index.html"], "available": False}, {"index.html": self.PAGE_WEBHOOK})["index.html"])
+        script = Script(turn(("noop", {"reason": "A assinatura não está configurada neste site"})))
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=script):
+            with self.assertRaises(site_agent.CustomizationError) as ctx:
+                site_agent.apply_instruction(self.site, "Aponte o WEBHOOK_URL para o endereço de assinatura", esign_ready=False)
+        self.assertEqual(len(script.calls), 1, "no extra step: the model was right")
+        self.assertIn("não está configurada", str(ctx.exception))
+
+    def test_with_a_provider_in_the_database_the_model_gets_the_endpoint_even_when_the_page_block_is_stale(self):
+        self.write("index.html", esign_button.inject_static("site-u2", {"pages": ["index.html"], "available": False}, {"index.html": self.PAGE_WEBHOOK})["index.html"])
+        endpoint = "/api/esign/site-u2/document"
+        script = Script(
+            turn(("replace_in_file", {"relpath": "index.html", "old": 'const WEBHOOK_URL="";', "new": f'const WEBHOOK_URL="{endpoint}";'})),
+            turn(("finish", {"summary": "ok"})),
+        )
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=script):
+            result = site_agent.apply_instruction(self.site, "Aponte o WEBHOOK_URL para o endereço de assinatura", esign_ready=True)
+        first = json.dumps(script.calls[0]["messages"][0], ensure_ascii=False)
+        self.assertIn(endpoint, first)
+        self.assertIn('\\"provider_ready\\": true', first.replace("true", "true"))
+        self.assertEqual(result["status"], "preview")
+
+    def test_finishing_without_a_change_repeats_what_the_model_said(self):
+        script = Script(turn(("finish", {"summary": "O WEBHOOK_URL já aponta para o endereço certo"})))
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.run_loop(script, "mude algo")
+        self.assertIn("e disse: O WEBHOOK_URL já aponta para o endereço certo", str(ctx.exception))
+        quiet = Script(turn(("finish", {"summary": ""})))
+        with self.assertRaises(site_agent.CustomizationError) as ctx:
+            self.run_loop(quiet, "mude algo")
+        self.assertNotIn("e disse", str(ctx.exception))
 
 
 class StrongModel(LoopBase):

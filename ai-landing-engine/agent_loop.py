@@ -587,6 +587,14 @@ def _edit_failure_for_the_model(copy: str, name: str, args: dict, exc: Exception
 _SEARCHABLE_NAME = re.compile(r"""["'`“”‘’]|\b[A-Za-z]+_[A-Za-z0-9_]+|\b[A-Z][A-Z0-9]{2,}\b|\b[a-z]+[A-Z][A-Za-z]+\b|#[\w-]+|\w+\(\)""")
 
 
+_LOOK_FIRST = ("O pedido cita nomes que podem estar nos arquivos, inclusive dentro de <script>. Procure-os com `search_in_files` "
+               "e leia em volta com `read_range` antes de concluir.")
+
+
+def _should_look_first(session: dict, instruction: str) -> bool:
+    return not session.get("explored") and not session.get("nudged") and _names_to_look_for(instruction)
+
+
 def _names_to_look_for(instruction: str) -> bool:
     """Does the request cite something that can be looked up in the code (a quoted text, CONSTANT_NAME, camelCase, #id, name())?"""
     return bool(_SEARCHABLE_NAME.search(instruction or ""))
@@ -625,7 +633,8 @@ def _finish(site_dir: str, copy: str, session: dict, summary: str) -> dict:
     # One entry per edit (see _add_hunks); the net difference is the fallback and tells whether anything changed at all.
     changes = session.get("hunks") or net
     if not net:
-        raise _error("a IA terminou sem mudar nada no site; descreva a alteração com mais detalhes")
+        said = " ".join((summary or "").split())[:240]
+        raise _error("a IA terminou sem mudar nada no site" + (f" e disse: {said}" if said else "") + "; descreva a alteração com mais detalhes")
     session["status"] = "preview"
     _save(site_dir, session)
     return {"status": "preview", "session": session["token"], "changes": changes,
@@ -696,16 +705,21 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
             return {"status": "question", "session": session["token"], "question": args["question"],
                     "options": args["options"], "expires_in": SESSION_TTL}
         elif name == "finish":
+            if not session["edits"] and _should_look_first(session, instruction):
+                # The same small model also "finishes" at once, claiming the change is already there ("o WEBHOOK_URL já está configurado")
+                # without having opened a single file. Nothing was edited and nothing was read: that claim is a guess.
+                session["nudged"] = True
+                session["messages"].append(_tool_result(call, "Voce chamou `finish` sem editar nada e sem ter olhado o codigo do site. " + _LOOK_FIRST
+                                                        + " So conclua que ja esta feito depois de ler o trecho e ver que o valor atual e o pedido."))
+                continue
             return _finish(site_dir, copy, session, args.get("summary", ""))
         elif name == "noop":
             if session["edits"]:
                 return _finish(site_dir, copy, session, args.get("reason", ""))
-            if not session.get("explored") and not session.get("nudged") and _names_to_look_for(instruction):
+            if _should_look_first(session, instruction):
                 # A small model gives up on "WEBHOOK_URL is not in the inventory" without ever looking at the code. Once, send it to look.
                 session["nudged"] = True
-                session["messages"].append(_tool_result(call, "Voce ainda nao olhou o codigo do site. O pedido cita nomes que podem estar nos arquivos, "
-                                                              "inclusive dentro de <script>. Procure-os com `search_in_files` e leia em volta com `read_range` "
-                                                              "antes de desistir."))
+                session["messages"].append(_tool_result(call, _LOOK_FIRST))
                 continue
             raise site_agent.noop_error(copy, instruction, args)
         elif name in edit_names:
@@ -739,7 +753,7 @@ def _replay(copy: str, edits: list[dict]) -> None:
         site_agent._execute_tool(copy, edit["tool"], edit["args"])
 
 
-def start(site_dir: str, instruction: str, kind: str) -> dict:
+def start(site_dir: str, instruction: str, kind: str, esign_ready: bool | None = None) -> dict:
     """Begin a request: returns a preview or a question, or raises ``CustomizationError`` / ``LLMUnavailable``."""
     if not llm_adapter.is_enabled():
         raise llm_adapter.LLMUnavailable("LLM_ENABLED=false", "disabled")
@@ -750,13 +764,15 @@ def start(site_dir: str, instruction: str, kind: str) -> dict:
     if over:
         raise llm_adapter.LLMUnavailable(reason, "budget")
     _sweep(site_dir)
-    inventory = llm_adapter.build_inventory(site_dir, instruction)
+    inventory = llm_adapter.build_inventory(site_dir, instruction, esign_ready)
     # The token is hex: it never starts with "-", which argparse would take for an option.
     session = {
         "token": secrets.token_hex(24), "domain": os.path.basename(os.path.realpath(site_dir)), "kind": kind,
         "created": time.time(), "status": "running", "instruction": instruction, "base_hash": site_hash(site_dir),
         "messages": [{"role": "user", "text": llm_adapter._user_content(instruction, inventory)}],
         "edits": [], "steps": 0, "cost": 0.0,
+        # The inventory already says the signature is not set up: a refusal that repeats it is right, not a giving-up to be nudged.
+        "explored": (inventory.get("esign") or {}).get("provider_ready") is False,
     }
     return _run_attempts(site_dir, session, kind, instruction)
 

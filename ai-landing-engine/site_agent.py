@@ -530,6 +530,37 @@ def set_esign_prefill(site_dir: str, relpath: str, button: str, name_from: str =
     return result
 
 
+MAX_PUT_FILE_BYTES = 2 * 1024 * 1024
+
+
+def put_file(site_dir: str, relpath: str, source: str, esign_ready: bool = False) -> dict:
+    """Operator tool: replace one HTML/CSS/JS file of an uploaded site with the content of ``source``, through the same publication path as
+    the AI agent (validator, atomic swap, release), so the site's history stays consistent. There is no panel screen to replace a file of a
+    published site: sending a site creates a new one.
+
+    With ``esign_ready`` (the site has a signature provider) the platform's signature block is put on an HTML page that has none, or
+    brought up to date when it is old, so the page can find its own signature address in it."""
+    relpath = relpath.replace("\\", "/").lstrip("/")
+    if os.path.splitext(relpath)[1].lower() not in ALLOWED_STATIC_EXTENSIONS:
+        raise CustomizationError(f"unsupported static file: {relpath!r}")
+    _refuse_platform_file(relpath)
+    try:
+        if os.path.getsize(source) > MAX_PUT_FILE_BYTES:
+            raise CustomizationError(f"the file is larger than {MAX_PUT_FILE_BYTES} bytes")
+        with open(source, encoding="utf-8") as fh:
+            content = fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CustomizationError(f"could not read the file to publish: {exc.__class__.__name__}") from exc
+    files = _static_allowed_files(site_dir)
+    candidates = {**files, relpath: content}
+    if esign_ready and relpath.lower().endswith(".html"):
+        domain = os.path.basename(os.path.realpath(site_dir))
+        candidates.update(esign_button.inject_static(domain, {"pages": [relpath], "available": False, "provider_ready": True}, {relpath: content}))
+    result = _publish_static_files(site_dir, candidates)
+    result["summary"] = f"{relpath} substituído ({len(content)} caracteres)"
+    return result
+
+
 def insert_max_chars() -> int:
     try:
         return max(200, int(os.environ.get("LLM_INSERT_MAX_CHARS", "6000")))
@@ -847,12 +878,12 @@ def noop_error(site_dir: str, text: str, args: dict) -> "CustomizationError":
     return CustomizationError(f"não entendi a instrução: {reason or 'instrução ambígua ou fora de escopo'}")
 
 
-def _apply_llm(site_dir: str, text: str) -> dict:
+def _apply_llm(site_dir: str, text: str, esign_ready: bool | None = None) -> dict:
     import agent_loop
     kind = "uploaded-static" if is_uploaded_static_site(site_dir) else "template"
     if agent_loop.available():
-        return agent_loop.start(site_dir, text, kind)
-    inventory = llm_adapter.build_inventory(site_dir, text)
+        return agent_loop.start(site_dir, text, kind, esign_ready)
+    inventory = llm_adapter.build_inventory(site_dir, text, esign_ready)
     result = llm_adapter.interpret(text, inventory, site_dir=site_dir)
     tool = result["tool"]
     args = result["args"]
@@ -867,7 +898,7 @@ def _apply_llm(site_dir: str, text: str) -> dict:
     }
 
 
-def apply_instruction(site_dir: str, instruction: str, customization_mode: str | None = None) -> dict:
+def apply_instruction(site_dir: str, instruction: str, customization_mode: str | None = None, esign_ready: bool | None = None) -> dict:
     """Interpret a natural-language instruction and apply it to the site.
 
     Deterministic interpreter first (no cost, no latency); the LLM is only
@@ -892,7 +923,7 @@ def apply_instruction(site_dir: str, instruction: str, customization_mode: str |
                 deterministic_error.reason = "disabled"
             raise deterministic_error
         try:
-            return _apply_llm(site_dir, text)
+            return _apply_llm(site_dir, text, esign_ready)
         except CustomizationError as llm_error:
             # The AI found nothing to do. If the deterministic reading already knew what is wrong (the text occurs several times),
             # that is the better thing to tell the owner than a generic "not found".
@@ -985,8 +1016,17 @@ def _cli(argv: list[str] | None = None) -> int:
     p_apply = sub.add_parser("apply", help="apply a natural-language instruction")
     p_apply.add_argument("--site-dir", required=True)
     p_apply.add_argument("--instruction", required=True)
+    p_apply.add_argument("--esign-ready", action="store_true", help="the site has a signature provider (the edge knows; the page may not say so)")
+    p_apply.add_argument("--esign-not-ready", action="store_true", help="the site has no signature provider")
     p_apply.add_argument("--customization-mode", choices=("template", "uploaded-static"), default=None)
     p_apply.set_defaults(func=_cmd_apply)
+
+    p_put = sub.add_parser("put-file", help="operator: replace one file of an uploaded site through the safe publication path")
+    p_put.add_argument("--site-dir", required=True)
+    p_put.add_argument("--file", required=True, help="path inside the site, e.g. index.html")
+    p_put.add_argument("--from", dest="source", required=True, help="the file with the new content")
+    p_put.add_argument("--esign-ready", action="store_true", help="the site has a signature provider: keep the platform's block on the page")
+    p_put.set_defaults(func=_cmd_put_file)
 
     p_agent = sub.add_parser("agent", help="continue, confirm, discard or undo an AI agent request")
     p_agent.add_argument("action", choices=["answer", "apply", "discard", "undo"])
@@ -1028,7 +1068,12 @@ def _emit(call) -> int:
 
 
 def _cmd_apply(args) -> int:
-    return _emit(lambda: apply_instruction(args.site_dir, args.instruction, args.customization_mode))
+    ready = True if args.esign_ready else False if args.esign_not_ready else None
+    return _emit(lambda: apply_instruction(args.site_dir, args.instruction, args.customization_mode, ready))
+
+
+def _cmd_put_file(args) -> int:
+    return _emit(lambda: put_file(args.site_dir, args.file, args.source, args.esign_ready))
 
 
 def _cmd_agent(args) -> int:

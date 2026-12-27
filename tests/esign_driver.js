@@ -56,7 +56,9 @@ function wsUrl() {
                                        body: Buffer.from("<html><body id=signer>signer opened</body></html>").toString("base64") });
       } else if (url.startsWith("https://cdnjs.cloudflare.com/") && scenario.cdn_stubs) {
         // The real page loads JSZip and pdf.js from a CDN. Offline, JSZip is replaced by one that hands back a real Word file the test built.
-        const js = url.includes("jszip")
+        const js = url.includes("jszip") && scenario.jszip_path
+          ? fs.readFileSync(scenario.jszip_path, "utf8")
+          : url.includes("jszip")
           ? "window.JSZip={loadAsync:async function(){var x='<w:t>{{NOME}}</w:t>';return{file:function(n,d){if(d===undefined)return{async:async function(){return x}};x=d},generateAsync:async function(o){var b=atob(" + JSON.stringify(scenario.docx_b64) + "),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return new Blob([a],{type:o.mimeType})}}}};"
           : "window.pdfjsLib={GlobalWorkerOptions:{},getDocument:function(){throw new Error('not in this test')}};";
         send("Fetch.fulfillRequest", { requestId: msg.params.requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/javascript" }],
@@ -93,11 +95,51 @@ function wsUrl() {
   await send("Runtime.enable");
   await send("Page.enable");
   await send("Network.enable");
+  if (scenario.real_provider) { scenario.cdn_stubs = false; }
   await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.zapsign.example/*" }, { urlPattern: "https://assina.ae/*" }, { urlPattern: "https://demo.docusign.net/*" }, { urlPattern: "https://cdn-public-library.clicksign.com/*" }, { urlPattern: "https://sandbox.d4sign.com.br/*" }, { urlPattern: "https://cdnjs.cloudflare.com/*" }] });
   await send("Page.navigate", { url: pageUrl });
   await waitFor("document.readyState === 'complete'", "page load");
   const out = { steps: {} };
 
+  if (scenario.expect === "page_redirect") {
+    // The page that signs its own procuração: fill the form of one kind of client, read the preview, press the page's own button, and see where
+    // the browser goes (the provider's signing page is faked, so a navigation to it is observable).
+    await evaluate(`document.getElementById(${JSON.stringify(scenario.mode === "pj" ? "mpj" : "mpf")}).click(), true`);
+    for (const [id, value] of Object.entries(scenario.page_values)) {
+      await evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    }
+    const shot = async (name) => {
+      if (!scenario.screenshot_dir) return;
+      try { const r = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+            fs.writeFileSync(path.join(scenario.screenshot_dir, name), Buffer.from(r.result.data, "base64")); } catch (e) { /* page gone */ }
+    };
+    await evaluate("document.getElementById('pv').scrollIntoView({block: 'center'})");
+    await sleep(300);
+    await shot("1-formulario-e-previa.png");
+    out.steps.preview_text = await evaluate("document.getElementById('pv').innerText");
+    out.steps.preview_missing = await evaluate("Array.from(document.querySelectorAll('#pv .miss')).map(e => e.textContent)");
+    out.steps.platform_button_shown = await evaluate("Array.from(document.querySelectorAll('.esign-btn, [data-esign-open], [data-esign-button]')).some(e => e.getClientRects().length > 0)");
+    out.steps.sign_domain = await evaluate("typeof ESIGN_DOMAIN === 'string' ? ESIGN_DOMAIN : null");
+    if (scenario.no_click) { out.errors = errors; out.api = api; out.opened = opened; return done(0, out); }
+    await evaluate("document.getElementById('sign').scrollIntoView({block: 'center'})");
+    await sleep(200);
+    await shot("2-antes-do-clique.png");
+    await evaluate("document.getElementById('sign').click(), true");
+    const end = Date.now() + (scenario.real_provider ? 60000 : 20000);
+    const isProviderPage = () => scenario.real_provider ? evaluate("location.hostname").then((h) => /zapsign/.test(h), () => false) : Promise.resolve(opened.length > 0);
+    while (Date.now() < end && !(await isProviderPage())) {
+      try { if (/Não foi possível|Sem conexão|não está disponível|Faltam/.test(await evaluate("document.getElementById('sst').textContent"))) break; } catch (e) { /* navigating */ }
+      await sleep(150);
+    }
+    await sleep(scenario.real_provider ? 6000 : 300);   // the real provider's page needs a moment to draw
+    await shot("3-pagina-do-provedor.png");
+    out.steps.landed = await evaluate("location.href").catch(() => "(navigated)");
+    out.steps.landed_title = await evaluate("document.title").catch(() => "");
+    out.steps.landed_text = await evaluate("document.body ? document.body.innerText.slice(0, 600) : ''").catch(() => "");
+    out.steps.status_text = await evaluate("document.getElementById('sst') ? document.getElementById('sst').textContent : ''").catch(() => "");
+    out.errors = errors; out.api = api; out.opened = opened;
+    return done(0, out);
+  }
   if (scenario.expect === "page_document") {
     // The site's OWN button and form (the real Desmultado page): the page builds its Word file and posts it to the platform's address.
     await evaluate("document.getElementById('mpf').click(), true");

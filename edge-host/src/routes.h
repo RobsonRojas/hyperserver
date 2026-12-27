@@ -2238,6 +2238,11 @@ bool run_site_agent(Storage& db, int sock, const User& user, const std::string& 
     argv.push_back("--site-dir");
     argv.push_back(site_dir);
     argv.insert(argv.end(), tail.begin(), tail.end());
+    // What the database knows and the page may not (its signature block is only rewritten when the owner saves the provider again):
+    // whether this site has a signature provider. The AI is told so and given the site's own signature address
+    // (openspec: esign-sign-page-document).
+    if (!head.empty() && head[0] == "apply" && lock_conn)
+        argv.push_back(esign::get_provider(lock_conn.db, site.domain).configured ? "--esign-ready" : "--esign-not-ready");
     int rc = -1;
     std::string out = api::run_process(argv, timeout_seconds, rc);
     jobs::clear_fence();

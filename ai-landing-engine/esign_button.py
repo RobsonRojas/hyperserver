@@ -41,8 +41,9 @@ def render_button(domain: str, available: bool, own_button: bool = True, provide
     if not available:
         if provider_ready:
             # The provider is set up but there is no fixed document for the button: the page's own document route works, and a
-            # disabled "unavailable" button would only confuse visitors. The block stays on the page, hidden, as the marker.
-            return f'<section class="esign" {MARKER} data-esign-unavailable data-esign-page-ready hidden></section>'
+            # disabled "unavailable" button would only confuse visitors. The block stays on the page, hidden, as the marker, and it
+            # carries the site's domain: that is how the page finds the address of its own document route without it being typed in.
+            return f'<section class="esign" {MARKER} data-esign-domain="{d}" data-esign-unavailable data-esign-page-ready hidden></section>'
         return (f'<section class="esign" {MARKER} data-esign-unavailable>'
                 '<button type="button" class="esign-btn" disabled aria-disabled="true">Assinar documento</button>'
                 '<p class="esign-note">A assinatura de documentos ainda não está disponível neste site.</p></section>')

@@ -1943,7 +1943,7 @@ class EsignTests(CrmBase):
         token, domain = self.static_site()
         self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)            # provider set up, NO fixed document
         page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
-        self.assertIn("data-esign-unavailable data-esign-page-ready hidden", page)
+        self.assertIn(f'data-esign-domain="{domain}" data-esign-unavailable data-esign-page-ready hidden', page)
         self.assertNotIn("Assinar documento", page)                                               # no disabled button, no "not available" note
         self.assertNotIn("ainda não está disponível", page)
         status, data = self.visitor(domain, "POST", "document", self.page_body())
@@ -1957,6 +1957,120 @@ class EsignTests(CrmBase):
         self.assertIn("data-esign-unavailable", page)
         self.assertNotIn("data-esign-page-ready", page)                                           # no provider: the visible "not available" block
         self.assertIn("ainda não está disponível", page)
+
+    # ---- the Desmultado page that signs its own procuração (Desmultado-assinatura.html; skipped when the owner's file is absent) ----
+
+    SIGNING_PAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Desmultado-assinatura.html")
+
+    @staticmethod
+    def real_jszip():
+        import glob
+        candidates = [os.environ.get("JSZIP_JS", "")] + glob.glob(os.path.expanduser("~/**/node_modules/jszip/dist/jszip.min.js"), recursive=True)[:5] \
+            + glob.glob("/usr/lib/node_modules/jszip/dist/jszip.min.js")
+        return next((c for c in candidates if c and os.path.isfile(c)), "")
+
+    @staticmethod
+    def word_text(b64):
+        import io
+        import zipfile
+        xml = zipfile.ZipFile(io.BytesIO(base64.b64decode(b64))).read("word/document.xml").decode("utf-8")
+        return " ".join(re.sub(r"<[^>]+>", " ", xml).split())
+
+    PF_VALUES = {"nome": "Maria Souza", "civil": "solteira", "prof": "analista", "cpf": "123.456.789-09", "rua": "Rua das Flores", "num": "10",
+                 "bairro": "Centro", "mun": "Curitiba", "cep": "80730-360", "tel": "41999093233", "email": "maria@example.com"}
+    PJ_VALUES = {"razao": "Transportes Alfa Ltda", "cnpj": "12.345.678/0001-95", "nome": "Carlos Pereira", "civil": "casado", "prof": "empresário",
+                 "cpf": "987.654.321-00", "rua": "Avenida Brasil", "num": "500", "bairro": "Industrial", "mun": "Curitiba", "cep": "80000-000",
+                 "rua2": "Rua das Acácias", "num2": "77", "bairro2": "Jardim", "mun2": "Joinville", "cep2": "89200-000",
+                 "tel": "41988887777", "email": "carlos@example.com"}
+
+    def signing_page_site(self, with_fixed_document=False):
+        if not os.path.isfile(self.SIGNING_PAGE):
+            self.skipTest("Desmultado-assinatura.html is not in the repository root")
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        jszip = self.real_jszip()
+        if not jszip:
+            self.skipTest("a real jszip.min.js is needed (set JSZIP_JS)")
+        with open(self.SIGNING_PAGE, encoding="utf-8") as fh:
+            token, domain = self.static_site(html=fh.read())                   # the owner uploads the page as it is: it has no signature block
+        self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)     # saving the provider puts the platform's block on the page
+        if with_fixed_document:
+            self.assertEqual(self.set_document(token, domain)[0], 200)
+        return token, domain, jszip
+
+    def run_signing_page(self, domain, jszip, mode, values, **extra):
+        scenario = {"expect": "page_redirect", "cdn_stubs": True, "jszip_path": jszip, "mode": mode, "page_values": values}
+        scenario.update(extra)
+        return self.drive(domain, scenario)
+
+    def test_133_natural_person_the_button_goes_to_the_providers_page_with_the_procuração_built_from_the_form(self):
+        token, domain, jszip = self.signing_page_site()
+        before = Stub.counter
+        out = self.run_signing_page(domain, jszip, "pf", self.PF_VALUES)
+        steps = out["steps"]
+        self.assertIn("Curitiba, data da assinatura digital.", steps["preview_text"])        # the municipality of the form, not a fixed one
+        self.assertNotIn("Palhoça", steps["preview_text"])
+        self.assertFalse(steps["platform_button_shown"], "the platform's \"Assinar documento\" must not show")
+        self.assertEqual(steps["sign_domain"], domain)
+        self.assertEqual(len(out["opened"]), 1, out)                                         # the browser went to the provider
+        self.assertRegex(out["opened"][0], r"^https://app\.zapsign\.example/sign/doc\d+$")
+        self.assertEqual(Stub.counter, before + 1)
+        text = self.word_text(Stub.last_body["base64_docx"])
+        for expected in ("MARIA SOUZA", "solteira", "analista", "123.456.789-09", "Rua Das Flores", "Centro", "Curitiba", "80730-360"):
+            self.assertIn(expected.lower(), text.lower(), expected)
+        self.assertIn("Curitiba , data da assinatura digital", text.replace("Curitiba, ", "Curitiba , "))
+        self.assertNotIn("Palhoça", text)
+        self.assertNotIn("{{", text)
+        self.assertEqual(Stub.last_body["signers"][0]["email"], "maria@example.com")
+        self.assertEqual(Stub.last_body["signers"][0]["name"], "Maria Souza")
+        self.assertTrue(Stub.last_body["name"].startswith("Procuração - Maria Souza"))
+        self.assertNotIn("123.456.789-09", json.dumps({k: v for k, v in Stub.last_body.items() if k != "base64_docx"}))   # the CPF stays in the document and the CRM
+
+    def test_134_legal_entity_the_same_flow_with_the_company_and_its_representative(self):
+        token, domain, jszip = self.signing_page_site()
+        before = Stub.counter
+        out = self.run_signing_page(domain, jszip, "pj", self.PJ_VALUES)
+        steps = out["steps"]
+        self.assertIn("Curitiba, data da assinatura digital.", steps["preview_text"])        # the company's own municipality (the outorgante), not the representative's
+        self.assertNotIn("Palhoça", steps["preview_text"])
+        self.assertIn("Transportes Alfa Ltda", steps["preview_text"])
+        self.assertEqual(len(out["opened"]), 1, out)
+        self.assertEqual(Stub.counter, before + 1)
+        text = self.word_text(Stub.last_body["base64_docx"])
+        for expected in ("Transportes Alfa Ltda", "12.345.678/0001-95", "CARLOS PEREIRA", "empresário", "987.654.321-00", "Avenida Brasil", "Rua Das Acácias", "Joinville", "89200-000"):
+            self.assertIn(expected.lower(), text.lower(), expected)
+        self.assertNotIn("Palhoça", text)
+        self.assertNotIn("{{", text)
+        self.assertEqual(Stub.last_body["signers"][0]["name"], "Carlos Pereira")           # the representative signs
+        self.assertEqual(Stub.last_body["signers"][0]["email"], "carlos@example.com")
+        place = re.search(r"Curitiba\s*,\s*data da assinatura digital", text)
+        self.assertIsNotNone(place, "the place of the signature is the company's municipality")
+
+    def test_135_the_preview_shows_the_typed_municipality_and_highlights_it_while_empty(self):
+        token, domain, jszip = self.signing_page_site()
+        values = dict(self.PF_VALUES, mun="")
+        out = self.run_signing_page(domain, jszip, "pf", values, no_click=True)
+        self.assertIn("município", out["steps"]["preview_missing"])                          # the yellow placeholder
+        self.assertNotIn("Palhoça", out["steps"]["preview_text"])
+        out = self.run_signing_page(domain, jszip, "pf", dict(self.PF_VALUES, mun="São José"), no_click=True)
+        self.assertIn("São José, data da assinatura digital.", out["steps"]["preview_text"])
+
+    def test_136_the_platform_button_stays_out_even_with_a_fixed_document_registered(self):
+        token, domain, jszip = self.signing_page_site(with_fixed_document=True)
+        page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertIn("data-esign-open", page)                                               # the platform's block is active in the markup...
+        out = self.run_signing_page(domain, jszip, "pf", self.PF_VALUES, no_click=True)
+        self.assertFalse(out["steps"]["platform_button_shown"])                              # ...and the page hides it
+
+    def test_137_without_a_provider_the_page_says_so_instead_of_sending_nowhere(self):
+        if not os.path.isfile(self.SIGNING_PAGE) or not CHROME or not NODE or not self.real_jszip():
+            self.skipTest("the signing page, Chrome, Node and a real jszip are needed")
+        with open(self.SIGNING_PAGE, encoding="utf-8") as fh:
+            token, domain = self.static_site(html=fh.read())                                 # no provider, so no block and no domain
+        out = self.run_signing_page(domain, self.real_jszip(), "pf", self.PF_VALUES)
+        self.assertEqual(out["steps"]["sign_domain"], "")
+        self.assertEqual(out["opened"], [])
+        self.assertEqual([a for a in out["api"] if "/document" in a], [])
 
     # ---- keys and deletion (1.2, 2.6) ----
 

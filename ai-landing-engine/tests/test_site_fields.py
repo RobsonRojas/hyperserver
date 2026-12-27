@@ -206,6 +206,63 @@ class WhatTheModelIsShown(unittest.TestCase):
         self.assertIn("search_in_files", llm_adapter.SYSTEM_PROMPT.split("document_endpoint")[1][:1800])
         self.assertIn("page_webhook.name", llm_adapter.SYSTEM_PROMPT)
 
+class WhatTheDatabaseKnows(unittest.TestCase):
+    """desmultado-u1 in production: the provider is set up, but the page still has the old "unavailable" block (the owner never saved the
+    provider again), so the AI was told "not configured" and went on to invent an address. The edge now says what the database knows."""
+
+    STALE = with_block(state={"pages": ["index.html"], "available": False})                     # the old visible, disabled block
+    NO_BLOCK = PAGE
+
+    def ctx(self, html, ready):
+        return site_fields.esign_context({"index.html": html}, "meu-site-u1", ready)
+
+    def test_a_provider_in_the_database_wins_over_a_stale_block(self):
+        info = self.ctx(self.STALE, True)["esign"]
+        self.assertTrue(info["provider_ready"])
+        self.assertEqual(info["document_endpoint"], "/api/esign/meu-site-u1/document")
+        self.assertNotIn("note", info)
+
+    def test_a_page_with_no_block_at_all_still_gets_the_endpoint_when_the_provider_exists(self):
+        info = self.ctx(self.NO_BLOCK, True)["esign"]
+        self.assertEqual(info["document_endpoint"], "/api/esign/meu-site-u1/document")
+        self.assertEqual(info["pages"], ["index.html"])
+
+    def test_no_provider_in_the_database_means_not_ready_even_with_an_active_block(self):
+        active = with_block(state={"pages": ["index.html"], "available": True})
+        info = self.ctx(active, False)["esign"]
+        self.assertFalse(info["provider_ready"])
+        self.assertNotIn("document_endpoint", info)
+        self.assertIn("Nao invente", info["note"])
+
+    def test_not_told_keeps_the_old_behaviour(self):
+        self.assertEqual(self.ctx(self.NO_BLOCK, None), {})
+        self.assertFalse(self.ctx(self.STALE, None)["esign"]["provider_ready"])
+        self.assertTrue(self.ctx(with_block(), None)["esign"]["provider_ready"])
+
+    def test_the_flag_travels_from_the_command_line_to_the_inventory(self):
+        import shutil
+        import subprocess
+        import tempfile
+        root = tempfile.mkdtemp(prefix="ready_flag_")
+        self.addCleanup(shutil.rmtree, root, True)
+        site = os.path.join(root, "meu-site-u1")
+        os.makedirs(site)
+        with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write(self.STALE)
+        engine = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = ("import sys, json; sys.path.insert(0, %r); import site_agent, llm_adapter; seen = {}\n"
+                "llm_adapter.is_enabled = lambda: True\n"
+                "import agent_loop; agent_loop.available = lambda: False\n"
+                "def fake(site_dir, instruction, esign_ready=None):\n"
+                "    seen['ready'] = esign_ready; raise site_agent.CustomizationError('stop')\n"
+                "llm_adapter.build_inventory = fake\n"
+                "sys.argv = ['site_agent.py', 'apply', '--site-dir', %r, '--instruction', 'faça algo', '--customization-mode', 'uploaded-static', FLAG]\n"
+                "try:\n    site_agent._cli()\nexcept SystemExit: pass\n"
+                "print(json.dumps(seen))") % (engine, site)
+        for flag, want in (("--esign-ready", True), ("--esign-not-ready", False)):
+            out = subprocess.run([sys.executable, "-c", code.replace("FLAG", repr(flag))], capture_output=True, text=True, timeout=60)
+            self.assertIn(json.dumps({"ready": want}), out.stdout, out.stdout + out.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
