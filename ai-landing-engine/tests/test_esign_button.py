@@ -65,7 +65,9 @@ class Button(unittest.TestCase):
         self.assertNotIn("<script>x", html)
 
     def test_state_validation(self):
-        self.assertEqual(esign_button.normalize_state({"available": 1}), {"available": True, "pages": ["index.html"]})
+        self.assertEqual(esign_button.normalize_state({"available": 1}), {"available": True, "provider_ready": True, "pages": ["index.html"]})
+        self.assertEqual(esign_button.normalize_state({"provider_ready": 1}), {"available": False, "provider_ready": True, "pages": ["index.html"]})
+        self.assertEqual(esign_button.normalize_state({}), {"available": False, "provider_ready": False, "pages": ["index.html"]})
         for bad in ({"pages": []}, {"pages": ["../x.html"]}, {"pages": ["a.txt"]}, {"pages": "index.html"}, {"pages": [1]}, []):
             with self.assertRaises(ValueError):
                 esign_button.normalize_state(bad)
@@ -197,6 +199,38 @@ class OwnerTrigger(unittest.TestCase):
     def test_the_marker_inside_the_platform_block_does_not_count(self):
         self.assertTrue(esign_button._has_trigger(self.MINE))
         self.assertFalse(esign_button._has_trigger('<section class="esign" data-esign-button>data-esign-trigger</section>'))
+
+
+class PageReadyBlock(unittest.TestCase):
+    """openspec: esign-sign-page-document. A provider without a fixed document can still receive the page's own document."""
+    PAGE_HTML = "<!DOCTYPE html><html><body><main><h1>Oi</h1></main></body></html>"
+
+    def run_static(self, **state):
+        return esign_button.inject_static("a.example", {"pages": ["index.html"], **state}, {"index.html": self.PAGE_HTML})["index.html"]
+
+    def test_provider_ready_without_a_fixed_document_leaves_a_hidden_marker_and_no_visible_button(self):
+        out = self.run_static(available=False, provider_ready=True)
+        self.assertIn("data-esign-unavailable data-esign-page-ready hidden", out)
+        self.assertNotIn("Assinar documento", out)
+        self.assertNotIn("ainda não está disponível", out)
+        self.assertNotIn("esign.js", out)                      # nothing to run: the page does its own thing
+
+    def test_no_provider_keeps_the_visible_disabled_button_and_note(self):
+        out = self.run_static(available=False, provider_ready=False)
+        self.assertIn("data-esign-unavailable", out)
+        self.assertNotIn("data-esign-page-ready", out)
+        self.assertIn("ainda não está disponível", out)
+
+    def test_an_active_block_is_ready_by_definition(self):
+        self.assertIn("data-esign-page-ready", self.run_static(available=True, provider_ready=False))
+
+    def test_the_marker_is_repeatable_and_replaced_when_the_state_changes(self):
+        first = self.run_static(available=False, provider_ready=True)
+        again = esign_button.inject_static("a.example", {"pages": ["index.html"], "available": False, "provider_ready": True}, {"index.html": first})["index.html"]
+        self.assertEqual(first, again)
+        active = esign_button.inject_static("a.example", {"pages": ["index.html"], "available": True}, {"index.html": first})["index.html"]
+        self.assertEqual(active.count("data-esign-button"), 1)
+        self.assertIn("Assinar documento", active)
 
 
 if __name__ == "__main__":

@@ -711,6 +711,8 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
         elif name in edit_names:
             before_files = _visible_files(copy)
             try:
+                if kind == "uploaded-static":
+                    site_agent.check_no_invented_address(copy, name, args, instruction)
                 applied = site_agent._execute_tool(copy, name, args)
             except site_agent.CustomizationError as exc:
                 session["messages"].append(_tool_result(call, _edit_failure_for_the_model(copy, name, args, exc), True))

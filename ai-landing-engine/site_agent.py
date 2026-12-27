@@ -766,6 +766,52 @@ def _friendly_noop_reason(reason: str) -> str:
     return ""
 
 
+_SWAP_VERBS = re.compile(r"^\s*(?:por favor,?\s*)?(?:substitua|substituir|troque|trocar|mude|mudar|altere|alterar|edite|editar|replace|change)\b", re.I)
+
+
+def _looks_like_a_text_swap(instruction: str) -> bool:
+    return bool(_SWAP_VERBS.match(instruction or "")) and len(instruction) <= 400
+
+
+_URL_HOST_RE = re.compile(r"(?:https?:)?//([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)(?::\d+)?", re.I)
+
+
+def _hosts_in(text: str) -> set[str]:
+    return {m.group(1).lower() for m in _URL_HOST_RE.finditer(text or "")}
+
+
+def invented_hosts(new_text: str, instruction: str, site_texts: list[str]) -> list[str]:
+    """Hosts in ``new_text`` that the owner never wrote in the request and that no file of the site already uses.
+
+    The AI must not put an address of its own invention in a page's code: the page would send its visitors' data (a power of attorney
+    has the CPF and the address) to whoever owns that name. A relative address, the platform's own, one the owner typed in the request
+    and one the site already uses are all fine; a subdomain of an allowed host counts as that host."""
+    allowed = _hosts_in(instruction)
+    for text in site_texts:
+        allowed |= _hosts_in(text)
+    bad = []
+    for host in sorted(_hosts_in(new_text)):
+        if not any(host == a or host.endswith("." + a) for a in allowed) and host not in bad:
+            bad.append(host)
+    return bad
+
+
+def check_no_invented_address(site_dir: str, tool: str, args: dict, instruction: str) -> None:
+    """Raises (a message for the model, which can correct itself) when an AI edit of an uploaded site introduces an address nobody asked for."""
+    if tool not in ("replace_in_file", "insert_in_file", "set_esign_prefill"):
+        return
+    written = str(args.get("new") if tool == "replace_in_file" else args.get("content") if tool == "insert_in_file" else "")
+    if not written:
+        return
+    texts = list(_static_allowed_files(site_dir).values())
+    bad = invented_hosts(written, instruction, texts)
+    if bad:
+        raise not_understood(
+            f"o endereço {', '.join(bad[:3])} não foi pedido por você e não existe neste site; a IA não pode inventar endereços "
+            "(a página enviaria os dados dos visitantes para lá). Informe o endereço no pedido, ou use o endereço de assinatura do site "
+            "(esign.document_endpoint), se a assinatura estiver configurada", specific=True)
+
+
 def _uploaded_noop(site_dir: str, instruction: str, args: dict) -> "CustomizationError":
     """What the owner of an uploaded site is told when the AI chose to do nothing.
 
@@ -773,7 +819,9 @@ def _uploaded_noop(site_dir: str, instruction: str, args: dict) -> "Customizatio
     knows better why it could not do it (no signature on the page, two equal buttons, a field it cannot see), so its reason is
     shown. It is the owner's own page, and the reason is cut short and stripped of markup."""
     quoted = [q for q in re.findall(r'["“](.+?)["”]', instruction) if q.strip()]
-    if quoted:
+    # Only a request that IS a text swap ("troque "A" por "B"") deserves "quote the exact text". Anything else with quotes in it (a pasted
+    # browser console, a description of a button) was being answered with that, hiding the reason the AI gave.
+    if quoted and _looks_like_a_text_swap(instruction):
         pages = {rel: site_fields.mask_platform_block(text) if rel.lower().endswith(".html") else text
                  for rel, text in _static_allowed_files(site_dir).items()}
         haystack = "\n".join(site_locate.normalize(text) for text in pages.values())
@@ -810,6 +858,8 @@ def _apply_llm(site_dir: str, text: str) -> dict:
     args = result["args"]
     if tool == "noop":
         raise noop_error(site_dir, text, args)
+    if kind == "uploaded-static":
+        check_no_invented_address(site_dir, tool, args, text)
     applied = _execute_tool(site_dir, tool, args)
     return {
         **applied,

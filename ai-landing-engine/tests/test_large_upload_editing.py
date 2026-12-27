@@ -169,7 +169,7 @@ class LargeUploadEditing(unittest.TestCase):
     def test_a_quote_found_only_inside_the_platform_block_does_not_count_as_found(self):
         import esign_button
         self.write("index.html", esign_button.inject_static("d.example", {"pages": ["index.html"], "available": True}, {"index.html": page()})["index.html"])
-        message = self.noop_message('o botão "Continuar para a assinatura" está feio', "esse botão é da plataforma")
+        message = self.noop_message('altere "Continuar para a assinatura" para outra coisa', "esse botão é da plataforma")
         self.assertIn("Cite o texto exato", message)
         # and the explicit form is answered by the deterministic reading, which knows exactly why
         with self.assertRaises(site_agent.CustomizationError) as ctx:
@@ -195,6 +195,16 @@ class LargeUploadEditing(unittest.TestCase):
         self.assertIn("data-esign-name-from=\"#nome\"", self.read())
         self.assertNotIn("data-esign-open", self.read())
         self.assertIn("interpretado por IA", result["summary"])
+
+    def test_a_request_that_only_has_quotes_in_it_shows_the_ais_reason_not_the_swap_hint(self):
+        # A pasted browser console is full of quoted directives; it is not a text swap, and the AI's explanation must reach the owner.
+        pasted = ("Corrigir erro: Connecting to 'https://x.example/webhook' violates the following Content Security Policy directive: "
+                  '"connect-src \'self\'". The policy is report-only')
+        message = self.noop_message(pasted, "isso é um aviso do navegador e não diz o que mudar no site")
+        self.assertIn("isso é um aviso do navegador", message)
+        self.assertNotIn("Cite o texto exato", message)
+        for swap in ('troque "texto que nao existe" por "x"', 'Substitua "nao existe" por "novo"', 'altere "frase que não existe" para outra coisa'):
+            self.assertIn("Cite o texto exato", self.noop_message(swap, "x"), swap)
 
     def test_a_guessed_text_that_is_not_in_the_file_is_not_understood(self):
         before = self.read()

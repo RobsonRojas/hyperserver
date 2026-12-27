@@ -14,10 +14,13 @@ inline std::string esign_webhook_token(const crm::SiteKeys& k, const std::string
 inline bool esign_publish(store::Handle main, const crm::SiteKeys& keys, const std::string& domain, const json& pages) {
     std::string engine = api::engine_dir();
     if (engine.empty()) return false;
-    bool available = esign::get_provider(main, domain).configured && esign::load_document(main, keys, domain, false).found;
+    bool provider_ready = esign::get_provider(main, domain).configured;
+    // "available" is the platform's own button (it signs the site's fixed document); "provider_ready" is what the page's own document
+    // route needs (openspec: esign-sign-page-document), which works without a fixed document.
+    bool available = provider_ready && esign::load_document(main, keys, domain, false).found;
     int rc = -1;
     std::string out = api::run_process({"python3", engine + "/site_render.py", "esign-set", "--site-dir", engine + "/output/" + domain}, 60, rc,
-                                       256 * 1024, json{{"available", available}, {"pages", pages}}.dump());
+                                       256 * 1024, json{{"available", available}, {"provider_ready", provider_ready}, {"pages", pages}}.dump());
     json result = json::parse(out, nullptr, false);
     return rc == 0 && result.is_object() && result.contains("esign");
 }

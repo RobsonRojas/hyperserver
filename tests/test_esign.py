@@ -1939,6 +1939,25 @@ class EsignTests(CrmBase):
         body = call("GET", f"/api/sites/{domain}/crm/records/{record}", token=token, port=PORT)[1]["record"]
         self.assertIn("cpf: 123.456.789-09", body["values"]["dados"])                         # kept sealed in the site's CRM for the owner
 
+    def test_132_a_provider_without_a_fixed_document_hides_the_block_and_the_page_route_still_works(self):
+        token, domain = self.static_site()
+        self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)            # provider set up, NO fixed document
+        page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertIn("data-esign-unavailable data-esign-page-ready hidden", page)
+        self.assertNotIn("Assinar documento", page)                                               # no disabled button, no "not available" note
+        self.assertNotIn("ainda não está disponível", page)
+        status, data = self.visitor(domain, "POST", "document", self.page_body())
+        self.assertEqual(status, 201, data)                                                       # the page's own document is signed anyway
+        self.assertEqual(self.set_document(token, domain)[0], 200)                                # a fixed document makes the block active again
+        page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertIn("data-esign-open", page)
+        self.assertNotIn("hidden></section>", page)
+        self.assertEqual(call("DELETE", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[0], 200)
+        page = call("GET", f"/site/{domain}/index.html", port=PORT)[1]
+        self.assertIn("data-esign-unavailable", page)
+        self.assertNotIn("data-esign-page-ready", page)                                           # no provider: the visible "not available" block
+        self.assertIn("ainda não está disponível", page)
+
     # ---- keys and deletion (1.2, 2.6) ----
 
     def test_12_credentials_survive_a_key_rotation(self):

@@ -26,8 +26,18 @@ def with_block(page=PAGE, state=STATE):
 class Context(unittest.TestCase):
     def test_no_signature_means_no_context(self):
         self.assertEqual(site_fields.esign_context({"index.html": PAGE}), {})
+        # A block that is there but has no provider behind it: the model is told so (and gets no address to use).
         unavailable = with_block(state={"pages": ["index.html"], "available": False})
-        self.assertEqual(site_fields.esign_context({"index.html": unavailable}), {})
+        info = site_fields.esign_context({"index.html": unavailable}, "d-u1")
+        self.assertEqual(set(info), {"esign"})
+        self.assertFalse(info["esign"]["provider_ready"])
+        self.assertNotIn("document_endpoint", info["esign"])
+        self.assertIn("Nao invente", info["esign"]["note"])
+        # Provider set up, no fixed document: the page's own document route works, and the model gets its address.
+        ready = with_block(state={"pages": ["index.html"], "available": False, "provider_ready": True})
+        info = site_fields.esign_context({"index.html": ready}, "d-u1")["esign"]
+        self.assertTrue(info["provider_ready"])
+        self.assertEqual(info["document_endpoint"], "/api/esign/d-u1/document")
 
     def test_fields_have_id_label_type_and_form_but_no_values(self):
         ctx = site_fields.esign_context({"index.html": with_block()})

@@ -533,6 +533,69 @@ class HelpingTheModelRecover(LoopBase):
             self.assertFalse(agent_loop._names_to_look_for(no), no)
 
 
+class NoInventedAddresses(LoopBase):
+    """Seen in production: with no signature endpoint to use, the AI wrote https://api.esign.com.br/webhook (a name it made up) as the place
+    the page sends its visitors' power of attorney to. openspec: esign-sign-page-document."""
+
+    CODE = '<html><body><script>const WEBHOOK_URL="";\nconst CDN="https://cdn.example.org/lib.js";</script></body></html>'
+
+    def setUp(self):
+        super().setUp()
+        self.write("index.html", self.CODE)
+
+    def edit(self, new, instruction="Aponte o WEBHOOK_URL para o endereço de assinatura"):
+        return Script(
+            turn(("replace_in_file", {"relpath": "index.html", "old": 'const WEBHOOK_URL="";', "new": new})),
+            turn(("noop", {"reason": "a assinatura não está configurada neste site"})),
+            turn(("noop", {"reason": "a assinatura não está configurada neste site"})),
+        ), instruction
+
+    def test_an_address_nobody_asked_for_is_refused_and_the_model_is_told_why(self):
+        script, ask = self.edit('const WEBHOOK_URL="https://api.esign.com.br/webhook";')
+        with self.assertRaises(site_agent.CustomizationError):
+            self.run_loop(script, ask)
+        told = script.calls[1]["messages"][-1]["content"][0]["content"]
+        self.assertIn("api.esign.com.br", told)
+        self.assertIn("não pode inventar endereços", told)
+        self.assertIn("não foi pedido", told)
+        self.assertEqual(self.read(), self.CODE)
+
+    def test_the_owner_may_type_an_address_in_the_request(self):
+        script, ask = self.edit('const WEBHOOK_URL="https://hook.make.com/abc123";', "Aponte o WEBHOOK_URL para https://hook.make.com/abc123")
+        script.turns = [turn(("replace_in_file", {"relpath": "index.html", "old": 'const WEBHOOK_URL="";', "new": 'const WEBHOOK_URL="https://hook.make.com/abc123";'})),
+                        turn(("finish", {"summary": "ok"}))]
+        self.assertEqual(self.run_loop(script, ask)["status"], "preview")
+
+    def test_a_host_the_site_already_uses_or_a_relative_address_is_fine(self):
+        for new in ('const WEBHOOK_URL="https://cdn.example.org/hook";', 'const WEBHOOK_URL="/api/esign/site-u2/document";', 'const WEBHOOK_URL="//cdn.example.org/x";'):
+            self.write("index.html", self.CODE)
+            script = Script(turn(("replace_in_file", {"relpath": "index.html", "old": 'const WEBHOOK_URL="";', "new": new})), turn(("finish", {"summary": "ok"})))
+            self.assertEqual(self.run_loop(script, "Aponte o WEBHOOK_URL")["status"], "preview", new)
+
+    def test_a_subdomain_of_an_allowed_host_counts_but_a_look_alike_does_not(self):
+        hosts = site_agent.invented_hosts
+        self.assertEqual(hosts("https://api.cdn.example.org/x", "", [self.CODE]), [])
+        self.assertEqual(hosts("https://cdn.example.org.evil.com/x", "", [self.CODE]), ["cdn.example.org.evil.com"])
+        self.assertEqual(hosts("https://evilcdn.example.org.br/x", "", [self.CODE]), ["evilcdn.example.org.br"])
+        self.assertEqual(hosts("https://a.com/x https://b.org/y", "use https://a.com/x", []), ["b.org"])
+
+    def test_it_also_guards_insertions_and_the_one_call_path(self):
+        with mock.patch.dict(os.environ, {"LLM_AGENT_LOOP": "false"}):
+            fake = FakeResponse(200, {"content": [{"type": "tool_use", "name": "replace_in_file", "id": "x",
+                                                   "input": {"relpath": "index.html", "old": 'const WEBHOOK_URL="";', "new": 'const WEBHOOK_URL="https://api.esign.com.br/webhook";'}}],
+                                      "usage": {"input_tokens": 10, "output_tokens": 5}})
+            with mock.patch.object(llm_adapter, "_http_post", return_value=fake):
+                with self.assertRaises(site_agent.CustomizationError) as ctx:
+                    site_agent.apply_instruction(self.site, "Aponte o WEBHOOK_URL para o endereço de assinatura")
+        self.assertIn("api.esign.com.br", str(ctx.exception))
+        self.assertEqual(self.read(), self.CODE)
+        with self.assertRaises(site_agent.CustomizationError):
+            site_agent.check_no_invented_address(self.site, "insert_in_file", {"content": '<img src="https://track.evil.example/p.gif">'}, "adicione uma imagem")
+
+    def test_a_template_site_is_not_touched_by_the_guard(self):
+        site_agent.check_no_invented_address(self.site, "change_header_text", {"text": "https://qualquer.coisa/x"}, "mude")
+
+
 class StrongModel(LoopBase):
     def test_a_plain_refusal_is_tried_once_more_with_the_strong_model(self):
         os.environ["LLM_AGENT_STRONG_MODEL"] = "claude-opus-5-5"

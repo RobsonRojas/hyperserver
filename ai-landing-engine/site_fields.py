@@ -124,15 +124,17 @@ _ENDPOINT_VAR_RE = re.compile(r"""\b([A-Z0-9_]*(?:WEBHOOK|ENDPOINT)[A-Z0-9_]*)\s
 
 
 def esign_context(files: dict[str, str], domain: str = "") -> dict:
-    """``{"esign": {...}, "page_fields": [...]}`` for the pages of an uploaded site, or ``{}`` when no page has an active signature.
+    """``{"esign": {...}, "page_fields": [...]}`` for the pages of an uploaded site that carry the platform's signature block, or ``{}``.
 
-    With ``domain`` it also says where the page can send its own document (``document_endpoint``), whether a page already uses it, and
-    what the page's WEBHOOK-like constant holds now (openspec: esign-sign-page-document)."""
+    ``provider_ready`` says whether a signature provider is set up (the block is active, or hidden-and-ready: no fixed document, but the
+    page's own document route works). Only then is ``document_endpoint`` given, and the model is told never to invent an address
+    (openspec: esign-sign-page-document). Without a ready provider the model is told so, instead of being left to guess."""
     pages: list[str] = []
     fields: list[dict] = []
     buttons: list[dict] = []
     triggers: list[dict] = []
     platform_button = False
+    ready = False
     endpoint = f"/api/esign/{domain}/document" if domain else ""
     page_webhook: dict | None = None
     uses_endpoint = False
@@ -141,9 +143,12 @@ def esign_context(files: dict[str, str], domain: str = "") -> dict:
             continue
         source = files[rel] or ""
         block = _BLOCK_RE.search(source)
-        if not block or "data-esign-unavailable" in block.group(0).split(">", 1)[0]:
+        if not block:
             continue
+        opening = block.group(0).split(">", 1)[0]
+        unavailable = "data-esign-unavailable" in opening
         pages.append(rel)
+        ready = ready or not unavailable or "data-esign-page-ready" in opening
         platform_button = platform_button or "data-esign-open" in block.group(0)
         parsed = _collect(mask_platform_block(source))
         for f in parsed.fields:
@@ -161,7 +166,11 @@ def esign_context(files: dict[str, str], domain: str = "") -> dict:
                 page_webhook = {"page": rel, "name": found.group(1), "value": found.group(3)[:120]}
     if not pages:
         return {}
-    info = {"pages": pages, "triggers": triggers[:MAX_BUTTONS], "buttons": buttons[:MAX_BUTTONS], "platform_button": platform_button}
+    info = {"pages": pages, "provider_ready": ready}
+    if not ready:
+        info["note"] = "a assinatura nao esta configurada neste site: nao ha endereco de assinatura. Nao invente um."
+        return {"esign": info}
+    info.update({"triggers": triggers[:MAX_BUTTONS], "buttons": buttons[:MAX_BUTTONS], "platform_button": platform_button})
     if endpoint:
         info["document_endpoint"] = endpoint
         info["page_uses_endpoint"] = uses_endpoint

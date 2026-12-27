@@ -31,17 +31,23 @@ def normalize_state(state: dict) -> dict:
             raise ValueError("esign.pages: invalid page name")
         if page not in clean:
             clean.append(page)
-    return {"available": bool(state.get("available", False)), "pages": clean}
+    available = bool(state.get("available", False))
+    # A provider that is set up can receive the page's own document even when there is no fixed document to sign with the button.
+    return {"available": available, "provider_ready": available or bool(state.get("provider_ready", False)), "pages": clean}
 
 
-def render_button(domain: str, available: bool, own_button: bool = True) -> str:
+def render_button(domain: str, available: bool, own_button: bool = True, provider_ready: bool = False) -> str:
     d = html.escape(domain, quote=True)
     if not available:
+        if provider_ready:
+            # The provider is set up but there is no fixed document for the button: the page's own document route works, and a
+            # disabled "unavailable" button would only confuse visitors. The block stays on the page, hidden, as the marker.
+            return f'<section class="esign" {MARKER} data-esign-unavailable data-esign-page-ready hidden></section>'
         return (f'<section class="esign" {MARKER} data-esign-unavailable>'
                 '<button type="button" class="esign-btn" disabled aria-disabled="true">Assinar documento</button>'
                 '<p class="esign-note">A assinatura de documentos ainda não está disponível neste site.</p></section>')
     return (
-        f'<section class="esign" {MARKER} data-esign-domain="{d}">'
+        f'<section class="esign" {MARKER} data-esign-domain="{d}" data-esign-page-ready>'
         + ('<button type="button" class="esign-btn" data-esign-open aria-expanded="false" aria-controls="esign-form">Assinar documento</button>' if own_button else '') +
         '<form id="esign-form" class="esign-form" data-esign-form hidden novalidate>'
         '<p><label>Nome completo <input name="name" autocomplete="name" required maxlength="200"></label></p>'
@@ -62,7 +68,7 @@ def inject(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:
     state = (data.get("site", {}) or {}).get("esign")
     if not state or not state.get("pages"):
         return pages
-    block = render_button(domain, bool(state.get("available")))
+    block = render_button(domain, bool(state.get("available")), provider_ready=bool(state.get("provider_ready")))
     out = dict(pages)
     used = False  # becomes True only when a usable button was placed
     for page in state["pages"]:
@@ -111,7 +117,7 @@ def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, 
         if content is None:
             continue
         # A button of the owner marked data-esign-trigger opens the form, so the platform's own button is left out.
-        block = render_button(domain, bool(state.get("available")), own_button=not _has_trigger(content))
+        block = render_button(domain, bool(state.get("available")), own_button=not _has_trigger(content), provider_ready=bool(state.get("provider_ready")))
         content = _SCRIPT_RE.sub("", content)
         slot = re.search(r'<div\s+data-esign-slot\s*></div>', content)
         if _BLOCK_RE.search(content):
