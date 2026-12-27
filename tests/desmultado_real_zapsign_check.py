@@ -4,6 +4,7 @@
 Not part of CI (it needs the network, a sandbox token and the real CDN scripts of the page):
 
     python3 -m unittest tests.desmultado_real_zapsign_check
+    (the module exposes only its own test: the class inherits the whole signature suite, which must NOT run against the real sandbox)
 
 What it does: starts the edge locally with NO base-URL override, uploads Desmultado-assinatura.html as a site, saves the ZapSign sandbox
 provider (no fixed document), opens the page in Chrome, fills the form of a natural person, clicks "Assinar procuração" and waits for the
@@ -40,6 +41,10 @@ class RealZapsignPage(EsignTests):
         cls.port = PORT
         cls.addClassCleanup(shutil.rmtree, cls.workdir, True)
 
+    @classmethod
+    def tearDownClass(cls):
+        stop_edge(cls.proc)         # the inherited one also stops the suite's fake providers, which this class never starts
+
     def setUp(self):
         pass
 
@@ -49,6 +54,22 @@ class RealZapsignPage(EsignTests):
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read()
             return json.loads(raw) if raw else {}
+
+    def drive_real(self, domain, scenario):
+        """Like drive(), but the browser leaves the site for the provider's own page, whose scripts (analytics and the like) raise errors that are not
+        ours. Errors that name the provider's page or a third-party script are set aside; any other error still fails the check."""
+        import subprocess
+        result = subprocess.run([NODE, os.path.join(os.path.dirname(os.path.abspath(__file__)), "esign_driver.js"), CHROME,
+                                 f"http://127.0.0.1:{PORT}/site/{domain}/index.html", json.dumps(scenario)], capture_output=True, text=True, timeout=150)
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        out = json.loads(result.stdout.strip().splitlines()[-1])
+        foreign = ("googletagmanager", "zapsign", "google-analytics", "hotjar", "facebook", "doubleclick", "sentry", "intercom", "clarity")
+        own = [e for e in out["errors"] if not any(k in e.lower() for k in foreign)]
+        ignored = len(out["errors"]) - len(own)
+        if ignored:
+            print(f"(ignorados {ignored} erro(s) de scripts da página do provedor)")
+        self.assertEqual(own, [], "the site's own page raised errors in the browser")
+        return out
 
     def test_the_click_opens_the_providers_signing_page(self):
         page_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Desmultado-assinatura.html")
@@ -64,7 +85,7 @@ class RealZapsignPage(EsignTests):
         values = dict(self.PF_VALUES, email=email)
         created = []
         try:
-            out = self.drive(domain, {"expect": "page_redirect", "real_provider": True, "mode": "pf", "page_values": values, "screenshot_dir": shots})
+            out = self.drive_real(domain, {"expect": "page_redirect", "real_provider": True, "mode": "pf", "page_values": values, "screenshot_dir": shots})
             steps = out["steps"]
             print("\npágina do provedor:", steps["landed"].split("?")[0][:120])
             print("título:", steps.get("landed_title"))
@@ -88,6 +109,13 @@ class RealZapsignPage(EsignTests):
                     print("documento de teste removido do sandbox:", doc_token[:8] + "…")
                 except Exception as exc:    # noqa: BLE001
                     print("não consegui remover o documento de teste:", exc.__class__.__name__)
+
+
+def load_tests(loader, tests, pattern):
+    """Only the real-provider check. RealZapsignPage inherits every test of EsignTests for its helpers; running those here would be noise."""
+    suite = unittest.TestSuite()
+    suite.addTest(RealZapsignPage("test_the_click_opens_the_providers_signing_page"))
+    return suite
 
 
 if __name__ == "__main__":
