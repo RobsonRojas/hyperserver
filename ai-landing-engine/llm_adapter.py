@@ -417,7 +417,7 @@ def _read_static_files(site_dir: str) -> dict[str, str]:
     return files
 
 
-def build_inventory(site_dir: str, instruction: str = "") -> dict:
+def build_inventory(site_dir: str, instruction: str = "", esign_ready: bool | None = None) -> dict:
     """Compact site inventory: no bulk content, no visitor data (LGPD).
 
     For an uploaded static site the file context is chosen for ``instruction`` by ``site_locate`` (the part of each file the
@@ -430,7 +430,7 @@ def build_inventory(site_dir: str, instruction: str = "") -> dict:
         context = site_locate.build_file_context({rel: text for rel, text in sources.items() if text}, instruction)
         # The signature facts come FIRST: they are small and decide what the model may do, and a smaller model loses what sits at the
         # end of a long prompt (the endpoint was there and was reported missing).
-        return {**site_fields.esign_context(sources, os.path.basename(os.path.realpath(site_dir))),
+        return {**site_fields.esign_context(sources, os.path.basename(os.path.realpath(site_dir)), esign_ready),
                 "template": None, "domain": None, "site": {}, "item_ids": [], "files": sorted(sources),
                 "file_heads": context["file_heads"], "excerpts": context["excerpts"], "text_map": context["text_map"]}
     meta = meta or {}
