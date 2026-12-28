@@ -1,8 +1,8 @@
 ## 1. Servidor monta o documento
 
-- [ ] 1.1 Comando de preenchimento no `esign_templates.py` (marcadores trocados e escapados, caixa alta opcional, marcadores partidos em trechos) com testes
-- [ ] 1.2 `POST /api/esign/<site>/document` aceita `{template, values}`; o formato com `document` pronto continua igual; teste com a página atual do Desmultado
-- [ ] 1.3 Marcador sem valor ligado vira vazio e é listado no retorno de depuração do dono, nunca ao visitante
+- [x] 1.1 Comando de preenchimento no `esign_templates.py` (marcadores trocados e escapados, caixa alta opcional, marcadores partidos em trechos) com testes
+- [x] 1.2 `POST /api/esign/<site>/document` aceita `{template, values}`; o formato com `document` pronto continua igual; teste com a página atual do Desmultado
+- [x] 1.3 Marcador sem valor ligado vira vazio e é listado no retorno de depuração do dono, nunca ao visitante
 
 ## 2. Verificação determinística
 

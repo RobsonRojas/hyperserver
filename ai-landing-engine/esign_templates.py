@@ -6,6 +6,7 @@ result. Commands (JSON on stdin, JSON on stdout):
   check    {"docx_b64": ..., "fields": [...]}   -> {"ok": true, "fields": [...normalised], "placeholders": [...]} or {"ok": false, "errors": [...], "missing": [...]}
   library                                         -> {"templates": [{"key", "name", "description"}]}
   library-get {"key": ...}                        -> {"name", "fields", "docx_b64"}
+  fill     {"docx_b64", "values": {KEY: text}, "upper": [KEY]} -> {"docx_b64", "missing": [KEY...]}  (markers swapped for the values)
 
 The Word file is never executed or converted here: it is only opened as a zip, with bounded reads, to find the markers.
 """
@@ -117,6 +118,93 @@ def check(payload):
     if missing:
         return {"ok": False, "errors": ["há marcadores {{...}} sem campo correspondente"], "missing": missing}
     return {"ok": True, "fields": fields, "placeholders": placeholders}
+
+
+# ---------------------------------------------------------------- fill
+MAX_VALUE = 4000
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_RUN_RE = re.compile(r"(<w:t(?: [^>]*)?>)([^<]*)(</w:t>)")
+
+
+def _clean_value(value):
+    """A value as it goes inside a w:t: no control characters, XML-escaped, a line break becomes a Word line break."""
+    text = _CTRL_RE.sub("", value.replace("\r\n", "\n").replace("\r", "\n"))[:MAX_VALUE]
+    return escape(text).replace("\n", '</w:t><w:br/><w:t xml:space="preserve">')
+
+
+def _fill_paragraph(para, values, upper, missing):
+    runs = list(_RUN_RE.finditer(para))
+    if not runs:
+        return para
+    texts = [m.group(2) for m in runs]
+    joined = "".join(texts)
+    keys = MARK_RE.findall(joined)
+    if not keys:
+        return para
+
+    def swap(match):
+        key = match.group(1)
+        value = values.get(key)
+        value = value if isinstance(value, str) else ""
+        if not value.strip():
+            if key not in missing:
+                missing.append(key)
+            return ""
+        return _clean_value(value.upper() if key in upper else value)
+
+    # Every marker whole inside one run: only that run changes, so the run's own formatting survives.
+    if sum(len(MARK_RE.findall(t)) for t in texts) == len(keys):
+        out, last = [], 0
+        for m, text in zip(runs, texts):
+            out.append(para[last:m.start()])
+            out.append(m.group(1) + MARK_RE.sub(swap, text) + m.group(3))
+            last = m.end()
+        out.append(para[last:])
+        return "".join(out)
+    # A marker split across runs (Word does that after an edit): the paragraph's text goes into its first run.
+    first = runs[0]
+    opener = first.group(1) if "xml:space" in first.group(1) else first.group(1)[:-1] + ' xml:space="preserve">'
+    out, last = [], 0
+    for index, m in enumerate(runs):
+        out.append(para[last:m.start()])
+        out.append(opener + MARK_RE.sub(swap, joined) + m.group(3) if index == 0 else m.group(1) + m.group(3))
+        last = m.end()
+    out.append(para[last:])
+    return "".join(out)
+
+
+def fill_docx(raw, values, upper):
+    """-> (docx bytes, missing keys, error). Same bounds as inspect_docx; only word/document.xml changes."""
+    _, err = inspect_docx(raw)
+    if err:
+        return b"", [], err
+    src = zipfile.ZipFile(io.BytesIO(raw))
+    xml = src.read("word/document.xml").decode("utf-8", "replace")
+    missing = []
+    xml = re.sub(r"<w:p[ >].*?</w:p>", lambda m: _fill_paragraph(m.group(0), values, upper, missing), xml, flags=re.S)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            data = xml.encode("utf-8") if info.filename == "word/document.xml" else src.read(info.filename)
+            dst.writestr(info.filename, data)
+    return buf.getvalue(), missing, ""
+
+
+def fill(payload):
+    values = payload.get("values")
+    upper = payload.get("upper", [])
+    b64 = payload.get("docx_b64")
+    if not isinstance(values, dict) or len(values) > MAX_FIELDS or not isinstance(upper, list) or not isinstance(b64, str) or not b64:
+        return {"error": "invalid input"}
+    values = {k: v for k, v in values.items() if isinstance(k, str) and KEY_RE.match(k)}
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except ValueError:
+        return {"error": "the Word file is corrupted"}
+    out, missing, err = fill_docx(raw, values, {k for k in upper if isinstance(k, str)})
+    if err:
+        return {"error": err}
+    return {"docx_b64": base64.b64encode(out).decode(), "missing": missing}
 
 
 # ---------------------------------------------------------------- starter library
@@ -233,6 +321,8 @@ def main(argv):
         payload = {}
     if cmd == "check":
         out = check(payload if isinstance(payload, dict) else {})
+    elif cmd == "fill":
+        out = fill(payload if isinstance(payload, dict) else {})
     elif cmd == "library":
         out = library_list()
     elif cmd == "library-get":

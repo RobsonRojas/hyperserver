@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import time
 import unittest
 import uuid
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from tests.test_crm import (ADMIN, BINARY, OUTPUT, CrmBase, call, crm_token, page_for, raw_call, start_edge, stop_edge)
@@ -2657,6 +2659,64 @@ class EsignTests(CrmBase):
             threading.Thread(target=self.smtp.serve_forever, daemon=True).start()
         self.assertEqual(self.runs(domain), [("email", "signed", "failed: delivery"), ("stage", "signed", "ok")])
         self.assertEqual(self.rows("SELECT outcome FROM crm_audit WHERE site = ? AND action = 'esign_automation' ORDER BY id", (domain,)), [("failed",), ("ok",)])
+
+    def template_body(self, tid, values, **over):
+        body = {"signer": {"name": "Maria Souza", "email": "maria@example.com"}, "consent": True, "template": {"id": tid, "values": values}}
+        body.update(over)
+        return body
+
+    def sent_word_xml(self):
+        return zipfile.ZipFile(io.BytesIO(base64.b64decode(Stub.last_body["base64_docx"]))).read("word/document.xml").decode("utf-8")
+
+    def test_159_the_page_sends_only_the_values_and_the_edge_fills_the_template_for_the_provider(self):
+        token, domain = self.page_site()
+        tid = self.library_template(token, domain, "procuracao-pf")
+        values = {"NOME": "joão da silva", "CPF": "111.222.333-44", "ESTADO_CIVIL": "casado", "PROFISSAO": "A & B <eng>", "MUNICIPIO": "Maceió",
+                  "PROCURADOR": "Dra. Ana", "PODERES": "foro em geral\nrecursos", "FORA_DO_MODELO": "{{CPF}}", "RG": "  "}
+        status, data = self.visitor(domain, "POST", "document", self.template_body(tid, values, template={"id": tid, "values": values, "upper": ["NOME"]}))
+        self.assertEqual(status, 201, data)
+        self.assertRegex(data["sign_url"], r"^https://app\.zapsign\.example/sign/doc\d+$")
+        xml = self.sent_word_xml()
+        self.assertIn("JOÃO DA SILVA", xml)                       # upper-cased on request
+        self.assertIn("111.222.333-44", xml)
+        self.assertIn("A &amp; B &lt;eng&gt;", xml)               # escaped
+        self.assertIn("foro em geral</w:t><w:br/>", xml)          # a line break becomes a Word line break
+        self.assertNotIn("{{NOME}}", xml)
+        self.assertNotIn("FORA_DO_MODELO", xml)                   # a key the template does not have is dropped
+        self.assertEqual(xml.count("{{"), 0)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,)), [("pending",)])
+        # the owner is told which markers stayed empty (names only, never values)
+        note = self.rows("SELECT outcome, detail FROM crm_audit WHERE site = ? AND action = 'esign_template_fill'", (domain,))
+        self.assertEqual(note[0][0], "ok")
+        self.assertIn("RG", note[0][1])
+        self.assertIn("BAIRRO", note[0][1])
+        self.assertNotIn("111.222", note[0][1])
+        self.assertNotIn("silva", note[0][1].lower())
+
+    def test_160_a_request_with_a_template_is_refused_when_it_is_not_clearly_one_of_the_two_formats(self):
+        token, domain = self.page_site()
+        tid = self.library_template(token, domain, "termo-lgpd")
+        ok = {"NOME": "Maria"}
+        both = self.template_body(tid, ok, document={"name": "x", "pdf_b64": base64.b64encode(PDF).decode()})
+        neither = self.template_body(tid, ok)
+        del neither["template"]
+        cases = {"both formats": (both, "esign_file_invalid"), "neither format": (neither, "esign_file_invalid"),
+                 "unknown template": (self.template_body("0" * 32, ok), "esign_template_invalid"),
+                 "id that is not an id": (self.template_body("../../etc", ok), "esign_template_invalid"),
+                 "values that are not text": (self.template_body(tid, {"NOME": 5}), "esign_template_invalid"),
+                 "values that are a list": (self.template_body(tid, ["NOME"]), "esign_template_invalid")}
+        for label, (body, code) in cases.items():
+            status, data = self.visitor(domain, "POST", "document", body)
+            self.assertEqual((status, data.get("code")), (422, code), label)
+        self.no_new_records(domain)
+
+    def test_161_a_template_of_another_site_is_never_used(self):
+        token, domain = self.page_site()
+        other_token, other = self.page_site()
+        tid = self.library_template(other_token, other, "termo-lgpd")
+        status, data = self.visitor(domain, "POST", "document", self.template_body(tid, {"NOME": "Maria"}))
+        self.assertEqual((status, data["code"]), (422, "esign_template_invalid"))
+        self.no_new_records(domain)
 
     def test_134_legal_entity_the_same_flow_with_the_company_and_its_representative(self):
         token, domain, jszip = self.signing_page_site()

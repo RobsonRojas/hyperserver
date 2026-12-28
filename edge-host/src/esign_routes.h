@@ -148,11 +148,11 @@ inline void esign_unsubscribe(int sock, store::Handle main, const crm::SiteKeys&
 // ---- document templates (openspec: esign-document-templates-and-automations) -------------------------------------------------
 // The check of the Word file and of the field list is done by the engine (esign_templates.py): it opens the zip with bounded reads,
 // refuses macros and finds the {{KEY}} markers. The edge only stores what that check accepted.
-inline json esign_templates_engine(const std::string& command, const json& input, int timeout = 30) {
+inline json esign_templates_engine(const std::string& command, const json& input, int timeout = 30, size_t max_out = 1024 * 1024) {
     std::string engine = api::engine_dir();
     if (engine.empty()) return json();
     int rc = -1;
-    std::string out = api::run_process({"python3", engine + "/esign_templates.py", command}, timeout, rc, 1024 * 1024, input.dump());
+    std::string out = api::run_process({"python3", engine + "/esign_templates.py", command}, timeout, rc, max_out, input.dump());
     json r = json::parse(out, nullptr, false);
     return rc == 0 && r.is_object() ? r : json();
 }
@@ -658,20 +658,40 @@ inline void esign_page_document(int sock, store::Handle main, const crm::SiteKey
     if (!esign_signer(p, signer)) { reject("422 Unprocessable Entity", "invalid_signer", "signer name and e-mail are required"); return; }
     if (!(p.value("consent", json()).is_boolean() && p["consent"].get<bool>())) { reject("422 Unprocessable Entity", "consent_required", "consent is required"); return; }
 
+    // The page sends either a finished document ("document") or the values of one of the site's templates ("template"): the edge then
+    // swaps the markers itself, so the page needs neither a Word library nor a copy of the template.
     json docj = p.value("document", json());
-    if (!docj.is_object()) { reject("422 Unprocessable Entity", "esign_file_invalid", "document is required"); return; }
-    bool has_docx = docj.value("docx_b64", json()).is_string(), has_pdf = docj.value("pdf_b64", json()).is_string();
-    if (has_docx == has_pdf) { reject("422 Unprocessable Entity", "esign_file_invalid", "send exactly one of docx_b64 or pdf_b64"); return; }
-    const std::string doc_type = has_docx ? "docx" : "pdf";
-    const std::string& b64 = docj[has_docx ? "docx_b64" : "pdf_b64"].get_ref<const std::string&>();
-    std::string bytes;
-    if (b64.empty() || b64.size() > crm::max_upload_bytes() * 4 / 3 + 8 || !core::base64::decode(b64, bytes) || bytes.empty() || bytes.size() > crm::max_upload_bytes()) {
-        reject("422 Unprocessable Entity", "esign_file_invalid", "the document is not valid or is too large");
-        return;
+    const json tplj = p.value("template", json());
+    const bool from_template = tplj.is_object();
+    if (from_template == docj.is_object()) { reject("422 Unprocessable Entity", "esign_file_invalid", "send exactly one of document or template"); return; }
+    std::string doc_type, bytes, template_docx, template_id;
+    json template_meta, template_values = json::object();
+    if (from_template) {
+        template_id = tplj.value("id", json()).is_string() ? tplj["id"].get<std::string>() : "";
+        const json given = tplj.value("values", json());
+        bool shape = esign_template_ok_id(template_id) && given.is_object() && given.size() <= 60;
+        if (shape) for (auto& [k, v] : given.items()) if (!v.is_string()) shape = false;
+        if (!shape || !esign_template_load(main, domain, template_id, template_meta, template_docx)) {
+            reject("422 Unprocessable Entity", "esign_template_invalid", "the template or its values are not valid");
+            return;
+        }
+        for (const json& f : template_meta["fields"])   // only the template's own fields are read; anything else is dropped
+            if (f.is_object() && f.value("key", json()).is_string() && given.contains(f["key"].get<std::string>()))
+                template_values[f["key"].get<std::string>()] = given[f["key"].get<std::string>()];
+        doc_type = "docx";
+    } else {
+        bool has_docx = docj.value("docx_b64", json()).is_string(), has_pdf = docj.value("pdf_b64", json()).is_string();
+        if (has_docx == has_pdf) { reject("422 Unprocessable Entity", "esign_file_invalid", "send exactly one of docx_b64 or pdf_b64"); return; }
+        doc_type = has_docx ? "docx" : "pdf";
+        const std::string& b64 = docj[has_docx ? "docx_b64" : "pdf_b64"].get_ref<const std::string&>();
+        if (b64.empty() || b64.size() > crm::max_upload_bytes() * 4 / 3 + 8 || !core::base64::decode(b64, bytes) || bytes.empty() || bytes.size() > crm::max_upload_bytes()) {
+            reject("422 Unprocessable Entity", "esign_file_invalid", "the document is not valid or is too large");
+            return;
+        }
+        // The first bytes must say what the document claims to be; nothing is sent to the provider otherwise.
+        bool genuine = doc_type == "pdf" ? bytes.compare(0, 5, "%PDF-") == 0 : esign_docx_looks_valid(bytes);
+        if (!genuine) { reject("422 Unprocessable Entity", "esign_file_invalid", doc_type == "pdf" ? "the document is not a PDF" : "the document is not a Word file"); return; }
     }
-    // The first bytes must say what the document claims to be; nothing is sent to the provider otherwise.
-    bool genuine = doc_type == "pdf" ? bytes.compare(0, 5, "%PDF-") == 0 : esign_docx_looks_valid(bytes);
-    if (!genuine) { reject("422 Unprocessable Entity", "esign_file_invalid", doc_type == "pdf" ? "the document is not a PDF" : "the document is not a Word file"); return; }
 
     esign::Provider prov = esign::get_provider(main, domain);
     // gov.br signs the site's fixed document by download; Word is only accepted where the provider's API takes it.
@@ -695,7 +715,28 @@ inline void esign_page_document(int sock, store::Handle main, const crm::SiteKey
     if (esign_hourly_capped(sock, main, domain, client_ip, now)) return;
     if (!token.empty() && !esign_token_spend(sock, main, domain, token, now)) return;
 
-    std::string name = docj.value("name", json()).is_string() ? docj["name"].get<std::string>() : "";
+    if (from_template) {
+        json upper = json::array();
+        if (tplj.value("upper", json()).is_array())
+            for (const json& k : tplj["upper"]) if (k.is_string() && upper.size() < 60) upper.push_back(k);
+        json filled = esign_templates_engine("fill", json{{"docx_b64", core::base64::encode(template_docx)}, {"values", template_values}, {"upper", upper}}, 30, 8 * 1024 * 1024);
+        std::string docx_out;
+        if (!filled.contains("docx_b64") || !filled["docx_b64"].is_string() || !core::base64::decode(filled["docx_b64"].get<std::string>(), docx_out) ||
+            docx_out.empty() || docx_out.size() > crm::max_upload_bytes()) {
+            crm::audit(main, "visitor", "visitor", "esign_request", domain, template_id, "failed", client_ip, "template fill failed");
+            crm_json(sock, "503 Service Unavailable", json{{"error", "signing is not available right now, try again later"}, {"code", "esign_unavailable"}});
+            return;
+        }
+        bytes = docx_out;
+        // Markers that stayed empty are for the owner: field names only, no values.
+        std::string missing;
+        if (filled.value("missing", json()).is_array())
+            for (const json& k : filled["missing"]) if (k.is_string()) missing += (missing.empty() ? "" : ",") + k.get<std::string>();
+        crm::audit(main, "visitor", "visitor", "esign_template_fill", domain, template_id, "ok", client_ip, missing.empty() ? "all markers filled" : "empty=" + missing.substr(0, 300));
+    }
+
+    std::string name = from_template ? (tplj.value("name", json()).is_string() ? tplj["name"].get<std::string>() : template_meta.value("name", ""))
+                                     : (docj.value("name", json()).is_string() ? docj["name"].get<std::string>() : "");
     for (char& c : name) if (static_cast<unsigned char>(c) < 32) c = ' ';
     if (name.size() > 120) name.resize(120);
     if (name.find_first_not_of(' ') == std::string::npos) name = "Documento - " + signer["name"].get<std::string>().substr(0, 80);

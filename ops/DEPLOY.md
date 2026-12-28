@@ -602,6 +602,12 @@ para `/api/esign/<domínio>/document`. `data-esign-files` é opcional: os arquiv
 Tabelas novas: `esign_templates`, `esign_webhook_stats` (migrações 039 e 040). Variável nova: `ESIGN_PAGE_MAX_BODY_BYTES` (corpo máximo
 da rota `/document`, 32 MiB por padrão; as outras rotas seguem em `EDGE_MAX_BODY_BYTES`).
 
+A rota `/document` também aceita `{"template": {"id": "<modelo>", "values": {"NOME": "..."}, "upper": ["NOME"]}}` no lugar de `document`
+(exatamente um dos dois): o servidor troca os marcadores do modelo do site pelos valores (texto escapado, quebra de linha vira quebra do
+Word, só as chaves do modelo contam) e envia o Word ao provedor. Marcador sem valor sai vazio, e o audit `esign_template_fill` do site
+lista os nomes que ficaram vazios (nunca os valores). Modelo de outro site, id inválido ou valores que não são texto: 422
+`esign_template_invalid`. Comando do motor: `esign_templates.py fill` (change `ai-edit-reaches-desmultado-quality`).
+
 ## Automações da assinatura (e-mail, etapa da ficha, próximo passo, lembretes)
 
 O dono configura no CRM (Assinatura > Automações da assinatura): ao assinar, recusar ou expirar, avisar por e-mail (assinante e/ou escritório),
