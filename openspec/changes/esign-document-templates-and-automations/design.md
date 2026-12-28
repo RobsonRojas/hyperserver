@@ -7,6 +7,8 @@
 - O envio de e-mail por SMTP existe só na recuperação de conta (`routes.h`), sem módulo reutilizável. Não existe envio de WhatsApp (`whatsapp-share` é só um link `wa.me`).
 - O webhook do ZapSign nunca foi visto chegar em produção; a conferência de 10 minutos é o que fecha o ciclo.
 
+- O manipulador atual (`handle_esign_webhook`) valida o token do caminho, lê o documento do corpo, **consulta o provedor** para confirmar e chama `set_state`. Só registra no audit a entrega negada ou a mudança de estado: uma entrega aceita sem mudança, ou para documento desconhecido (404), não deixa rastro. A plataforma não cadastra o webhook no provedor; o dono precisa fazê-lo, e o painel mostra só `webhook_path`.
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -34,6 +36,9 @@
 9. **E-mail**: extrair um módulo `mailer` do código de recuperação de conta (mesma configuração SMTP), com modelos de texto fixos e curtos. Falha de envio vai para o audit, nunca derruba a assinatura.
 10. **WhatsApp opcional e em fase final**: interface de canal com um adaptador para a API oficial da Meta (WhatsApp Cloud), só com mensagens de modelo aprovado e credenciais do dono, cifradas. Sem credenciais, desligado. Pode ser adiado sem afetar o restante.
 
+11. **Webhooks**: manter o desenho atual (caminho secreto + confirmação no provedor, que já protege contra aviso falso) e acrescentar: (a) registro de toda entrega com resultado, sem corpo; (b) tabela `esign_webhook_stats (site_domain, provider, last_epoch, last_result, count_hour)` para o painel e o aviso, em vez de uma linha de audit por entrega acima do limite; (c) verificação da assinatura do aviso quando o provedor a oferece (conferir na documentação de cada um antes; não afirmar o que não foi confirmado); (d) a confirmação com o provedor passa a rodar na fila de tarefas e a resposta ao provedor sai antes, `202`, para não estourar o tempo dele. Contra: com `202`, o provedor não repete em caso de falha; por isso a conferência periódica fica como rede de segurança. (e) "Testar webhook" chama o próprio endereço público do site com um corpo de teste marcado, sem criar pedido, e mostra se chegou.
+12. **Aviso de webhook ausente**: calculado no painel a partir de pedidos `pending` antigos e de `last_epoch` vazio, sem nova tarefa em segundo plano.
+
 ## Risks / Trade-offs
 
 - **Dado pessoal em e-mail e chamada de saída** → conteúdo mínimo por requisito; só IDs na chamada; testes que falham se CPF ou nome aparecerem no corpo.
@@ -45,6 +50,8 @@
 - **O CI está bloqueado pelo billing**; os testes locais e o deploy manual continuam sendo o caminho até ele voltar.
 
 ## Open Questions
+
+- O ZapSign assina os avisos ou oferece um cabeçalho secreto? E há como registrar o webhook por API em vez de pelo painel? A tarefa 4.4 verifica isso na documentação e no sandbox antes de qualquer promessa.
 
 - Qual canal de WhatsApp o dono quer (API oficial da Meta ou um serviço brasileiro)? Muda só a tarefa 6.
 - Quais etapas existem hoje no CRM e quem pode criá-las? (tarefa 1.2)
