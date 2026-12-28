@@ -1037,6 +1037,33 @@
                             <label class="text-sm block mb-2">Enviar PDF <input type="file" accept="application/pdf,.pdf" @change="esignUpload" class="block" data-field="document"></label>
                             <button v-if="esign.doc.configured" @click="esignRemoveDocument" class="text-red-700 hover:underline text-sm" data-action="esign-remove-doc">Remover documento</button>
                         </div>
+                        <div class="border rounded p-3 mb-3" data-testid="esign-templates">
+                            <h3 class="font-semibold mb-2">Modelos de documento</h3>
+                            <p class="text-xs text-gray-500 mb-2">Um modelo é um Word com marcadores <code v-pre>{{CAMPO}}</code> e a lista de campos. Para usar em uma página, coloque <code>&lt;div data-esign-template="ID"&gt;&lt;/div&gt;</code> e <code>&lt;script src="esign-form.js" defer&gt;&lt;/script&gt;</code> nela (o formulário se monta sozinho).</p>
+                            <ul class="text-sm mb-2">
+                                <li v-for="t in esign.templates" :key="t.id" class="flex gap-2 items-center py-1" data-testid="esign-template-row">
+                                    <span class="font-medium">{{ t.name }}</span> <span class="text-gray-500">{{ t.fields }} campos</span>
+                                    <code class="text-xs select-all">{{ t.id }}</code>
+                                    <button @click="esignTplRemove(t)" class="text-red-700 hover:underline text-xs" data-action="esign-template-remove">Remover</button>
+                                </li>
+                                <li v-if="!esign.templates.length" class="text-gray-500">Nenhum modelo ainda.</li>
+                            </ul>
+                            <div class="flex gap-2 items-center mb-2">
+                                <select v-model="esign.libraryPick" class="border rounded px-2 py-1" data-field="template-library">
+                                    <option value="">Copiar um modelo inicial…</option>
+                                    <option v-for="l in esign.library" :key="l.key" :value="l.key">{{ l.name }}</option>
+                                </select>
+                                <button @click="esignTplFromLibrary" :disabled="!esign.libraryPick" class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded disabled:opacity-50" data-action="esign-template-copy">Copiar</button>
+                            </div>
+                            <details class="text-sm">
+                                <summary class="cursor-pointer">Enviar um modelo meu</summary>
+                                <label class="block mt-2">Nome <input v-model="esign.newTpl.name" class="border rounded px-2 py-1 w-full" data-field="template-name"></label>
+                                <label class="block mt-2">Arquivo Word (.docx, até 2 MB) <input type="file" accept=".docx" @change="esignTplFile" class="block" data-field="template-file"></label>
+                                <label class="block mt-2">Campos (JSON) <textarea v-model="esign.newTpl.fields" rows="5" class="border rounded px-2 py-1 w-full font-mono text-xs" data-field="template-fields" placeholder='[{"key":"NOME","label":"Nome completo","type":"text"}]'></textarea></label>
+                                <p class="text-xs text-gray-500">Tipos: text, email, cpf, cnpj, cep, phone, date, number, textarea. Em <code>applies</code> use both, pf ou pj. Cada marcador do Word precisa ter um campo.</p>
+                                <button @click="esignTplUpload" class="mt-2 bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded" data-action="esign-template-upload">Salvar modelo</button>
+                            </details>
+                        </div>
                     </template>
                 </div>
 
@@ -2204,7 +2231,7 @@ const app = createApp({
         // E-signature (openspec: add-e-signature-providers, group 5). The token is write-only: the API never returns it.
         const esignProviders = [['zapsign', 'ZapSign'], ['clicksign', 'Clicksign'], ['d4sign', 'D4Sign'], ['autentique', 'Autentique'], ['docusign', 'DocuSign'], ['govbr', 'gov.br (manual)']]
         const esignStates = { pending: 'Aguardando assinatura', signed: 'Assinado', refused: 'Recusado', expired: 'Expirado', error: 'Erro' }
-        const esign = reactive({ cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', integrationKey: '', userId: '', accountId: '', privateKey: '', pages: 'index.html' } })
+        const esign = reactive({ templates: [], library: [], libraryPick: '', newTpl: { name: '', fields: '', docx_b64: '' }, cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', integrationKey: '', userId: '', accountId: '', privateKey: '', pages: 'index.html' } })
         const esignOrigin = () => window.location.origin
         const loadEsign = async () => {
             if (!crm.site) return
@@ -2217,6 +2244,43 @@ const app = createApp({
                 esign.form.token = ''; esign.form.cryptKey = ''; esign.form.privateKey = ''
             } else handleFailure(cfg)
             if (doc.ok) esign.doc = doc.data
+            const [tpls, lib] = await Promise.all([api(base + '/templates'), api(base + '/templates/library')])
+            if (tpls.ok) esign.templates = tpls.data.templates || []
+            if (lib.ok) esign.library = lib.data.templates || []
+        }
+        const esignTplError = (result) => {
+            const d = result.data && result.data.detail
+            if (d && d.missing && d.missing.length) { notify('Marcadores sem campo: ' + d.missing.join(', '), 'error'); return }
+            if (d && d.errors && d.errors.length) { notify(d.errors.join(' '), 'error'); return }
+            handleFailure(result)
+        }
+        const esignTplFromLibrary = async () => {
+            if (!esign.libraryPick) return
+            const result = await api('/api/sites/' + crm.site + '/crm/esign/templates', { method: 'POST', body: JSON.stringify({ library: esign.libraryPick }) })
+            if (result.ok) { notify('Modelo copiado. O código do modelo aparece na lista.'); esign.libraryPick = ''; await loadEsign() } else esignTplError(result)
+        }
+        const esignTplFile = async (event) => {
+            const file = event.target.files && event.target.files[0]
+            esign.newTpl.docx_b64 = ''
+            if (!file) return
+            if (file.size > 2 * 1048576) { notify('O arquivo passa do limite de 2 MB.', 'error'); event.target.value = ''; return }
+            const bytes = new Uint8Array(await file.arrayBuffer())
+            let binary = ''
+            for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768))
+            esign.newTpl.docx_b64 = btoa(binary)
+            if (!esign.newTpl.name) esign.newTpl.name = file.name.replace(/\.docx$/i, '')
+        }
+        const esignTplUpload = async () => {
+            let fields
+            try { fields = JSON.parse(esign.newTpl.fields) } catch (e) { notify('A lista de campos não é um JSON válido.', 'error'); return }
+            if (!esign.newTpl.docx_b64) { notify('Escolha o arquivo Word do modelo.', 'error'); return }
+            const result = await api('/api/sites/' + crm.site + '/crm/esign/templates', { method: 'POST', body: JSON.stringify({ name: esign.newTpl.name, fields, docx_b64: esign.newTpl.docx_b64 }) })
+            if (result.ok) { notify('Modelo salvo.'); esign.newTpl = { name: '', fields: '', docx_b64: '' }; await loadEsign() } else esignTplError(result)
+        }
+        const esignTplRemove = async (t) => {
+            if (!window.confirm('Remover o modelo "' + t.name + '"? Páginas que o usam deixam de funcionar.')) return
+            const result = await api('/api/sites/' + crm.site + '/crm/esign/templates/' + t.id, { method: 'DELETE' })
+            if (result.ok) { notify('Modelo removido.'); await loadEsign() } else handleFailure(result)
         }
         const esignSave = async () => {
             const body = { provider: esign.form.provider, env: esign.form.env, pages: esign.form.pages.split(',').map(x => x.trim()).filter(Boolean),
@@ -2528,7 +2592,7 @@ const app = createApp({
             editor, editorUnavailable, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
             adminReview, resolveReferral,
-            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignWebhookResult, esignRegisterWebhook, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
+            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignTplFromLibrary, esignTplFile, esignTplUpload, esignTplRemove, esignWebhookResult, esignRegisterWebhook, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
             crmToggle, crmCreateForm, crmTriagemMissing, crmCreateTriagem, crmSize, crmDownload, crmSaveForm, crmDeleteForm, crmErase, crmVerifyChain, crmRotateMaster,
             affiliate, adminAff, applyAffiliate, decideAffiliate, closeAffiliateMonth, payAffiliate,
             trackingForm, trackingEnabled, seoPages, saveTracking, saveSeoPages,

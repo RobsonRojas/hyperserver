@@ -162,6 +162,9 @@ class PanelTests(CrmBase):
         self.assertEqual(out["token_after_save"], "")
         self.assertFalse(out["token_in_page"])
         self.assertIn("Procuracao", out["doc_state_after"])
+        self.assertIn("Termo de consentimento (LGPD)", out["template_row"])
+        self.assertIn("5 campos", out["template_row"])
+        self.assertIn("{{CAMPO}}", out["template_help"])
         cfg = call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]
         self.assertEqual((cfg["provider"], cfg["has_credentials"]), ("zapsign", True))
         self.assertNotIn("panel-secret-token-1", json.dumps(cfg))

@@ -2220,6 +2220,146 @@ class EsignTests(CrmBase):
         self.assertNotIn("attachments", Stub.last_body)
         self.assertNotIn(base64.b64encode(PDF).decode(), json.dumps({k: v for k, v in Stub.last_body.items() if k != "base64_docx"}))
 
+    # ---- document templates (esign-document-templates-and-automations, 3) ----
+
+    def tpl_url(self, domain, tail=""):
+        return f"/api/sites/{domain}/crm/esign/templates{tail}"
+
+    def library_template(self, token, domain, key="procuracao-pf"):
+        status, data = call("POST", self.tpl_url(domain), {"library": key}, token, port=PORT)
+        self.assertEqual(status, 201, data)
+        return data["id"]
+
+    def test_145_the_owner_copies_edits_lists_and_removes_templates_and_every_change_is_audited(self):
+        token, domain = self.page_site()
+        status, lib = call("GET", self.tpl_url(domain, "/library"), token=token, port=PORT)
+        self.assertEqual(status, 200, lib)
+        self.assertEqual(len(lib["templates"]), 8)
+        tid = self.library_template(token, domain, "termo-lgpd")
+        status, listed = call("GET", self.tpl_url(domain), token=token, port=PORT)
+        self.assertEqual([x["name"] for x in listed["templates"]], ["Termo de consentimento (LGPD)"])
+        status, got = call("GET", self.tpl_url(domain, "/" + tid), token=token, port=PORT)
+        self.assertEqual(status, 200, got)
+        self.assertEqual({f["key"] for f in got["fields"]}, {"NOME", "CPF", "FINALIDADE", "CONTROLADOR", "MUNICIPIO"})
+        # the copy is independent: editing it does not touch the library
+        edited = self.docx_bytes("{{NOME}} aceita")
+        status, data = call("PUT", self.tpl_url(domain, "/" + tid), {"name": "Meu termo", "fields": [{"key": "NOME", "label": "Nome", "type": "text"}],
+                                                                       "docx_b64": base64.b64encode(edited).decode()}, token, port=PORT)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(call("GET", self.tpl_url(domain, "/library"), token=token, port=PORT)[1]["templates"][3]["name"], "Termo de consentimento (LGPD)")
+        self.assertEqual(call("GET", self.tpl_url(domain), token=token, port=PORT)[1]["templates"][0]["name"], "Meu termo")
+        self.assertEqual(call("DELETE", self.tpl_url(domain, "/" + tid), token=token, port=PORT)[0], 200)
+        self.assertEqual(call("GET", self.tpl_url(domain, "/" + tid), token=token, port=PORT)[0], 404)
+        audit = [r[0] for r in self.rows("SELECT outcome FROM crm_audit WHERE site = ? AND action = 'esign_template' ORDER BY id", (domain,))]
+        self.assertEqual(audit, ["created", "updated", "removed"])
+
+    def test_146_a_template_that_cannot_be_used_is_refused_with_the_reason(self):
+        token, domain = self.page_site()
+        marker_only = self.docx_bytes("{{NOME}} {{ENDERECO}}")
+        status, data = call("POST", self.tpl_url(domain), {"name": "x", "fields": [{"key": "NOME", "label": "Nome"}], "docx_b64": base64.b64encode(marker_only).decode()}, token, port=PORT)
+        self.assertEqual((status, data["code"]), (422, "invalid_template"))
+        self.assertEqual(data["detail"]["missing"], ["ENDERECO"])
+        status, data = call("POST", self.tpl_url(domain), {"name": "x", "fields": [{"key": "NOME", "label": "Nome"}], "docx_b64": base64.b64encode(b"not word").decode()}, token, port=PORT)
+        self.assertEqual(status, 422, data)
+        status, data = call("POST", self.tpl_url(domain), {"name": "", "library": "nope"}, token, port=PORT)
+        self.assertEqual(status, 422, data)
+        self.assertEqual(call("GET", self.tpl_url(domain), token=token, port=PORT)[1]["templates"], [])
+
+    def test_147_only_the_owner_manages_templates_and_the_public_route_keeps_to_its_own_site(self):
+        token, domain = self.page_site()
+        other_token, other_domain = self.page_site()
+        tid = self.library_template(token, domain)
+        self.assertIn(call("GET", self.tpl_url(domain), token=other_token, port=PORT)[0], (403, 404))
+        self.assertIn(call("POST", self.tpl_url(domain), {"library": "termo-lgpd"}, other_token, port=PORT)[0], (403, 404))
+        self.assertIn(call("DELETE", self.tpl_url(domain, "/" + tid), token=other_token, port=PORT)[0], (403, 404))
+        status, data = self.visitor(domain, "GET", "template." + tid)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["name"], "Procuração (pessoa física)")
+        self.assertTrue(base64.b64decode(data["docx_b64"]).startswith(b"PK"))
+        self.assertEqual(self.visitor(other_domain, "GET", "template." + tid)[0], 404)             # another site's id is not served
+        self.assertEqual(self.visitor(domain, "GET", "template." + "0" * 32)[0], 404)
+        status, _, _ = raw_call("GET", f"/api/esign/{domain}/template.{tid}", headers={"Origin": "https://evil.example"}, port=PORT)
+        self.assertEqual(status, 404)                                                                # another origin
+
+    def template_page(self, token, domain, tid, attrs=""):
+        self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)
+        page = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Assinar</title></head><body><main>'
+                f'<div data-esign-template="{tid}" data-esign-domain="{domain}" {attrs}></div></main><script src="esign-form.js" defer></script></body></html>')
+        self.assertTrue(os.path.isfile(os.path.join(OUTPUT, domain, "esign-form.js")), "the platform ships the form script with esign.js")
+        with open(os.path.join(OUTPUT, domain, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write(page)
+
+    PF_TEMPLATE_VALUES = {"esign-f-NOME": "Maria Souza", "esign-f-CPF": "52998224725", "esign-f-RG": "1234567", "esign-f-ESTADO_CIVIL": "solteira",
+                          "esign-f-PROFISSAO": "analista", "esign-f-ENDERECO": "Rua das Flores, 10", "esign-f-BAIRRO": "Centro", "esign-f-MUNICIPIO": "Curitiba",
+                          "esign-f-UF": "PR", "esign-f-CEP": "80730360", "esign-f-PROCURADOR": "Joana Advogada", "esign-f-PODERES": "representar em juízo",
+                          "esign-x-email": "maria@example.com"}
+
+    def run_template_page(self, domain, values, **extra):
+        scenario = {"expect": "page_redirect", "mode": "template", "button_id": "esign-send", "status_id": "esign-msg", "preview_id": "esign-preview", "page_values": values}
+        scenario.update(extra)
+        return self.drive(domain, scenario)
+
+    def test_148_a_page_built_from_a_library_template_fills_the_word_file_and_goes_to_the_provider(self):
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        token, domain = self.page_site()
+        tid = self.library_template(token, domain, "procuracao-pf")
+        self.template_page(token, domain, tid)
+        before = Stub.counter
+        out = self.run_template_page(domain, self.PF_TEMPLATE_VALUES)
+        steps = out["steps"]
+        self.assertIn("Maria Souza", steps["preview_text"])
+        self.assertIn("Curitiba, data da assinatura digital", steps["preview_text"])
+        self.assertNotIn("{{", steps["preview_text"])
+        self.assertEqual(len(out["opened"]), 1, out)
+        self.assertRegex(out["opened"][0], r"^https://app\.zapsign\.example/sign/doc\d+$")
+        self.assertEqual(Stub.counter, before + 1)
+        text = self.word_text(Stub.last_body["base64_docx"])
+        for expected in ("Maria Souza", "529.982.247-25", "Rua das Flores, 10", "Curitiba", "80730-360", "Joana Advogada", "representar em juízo"):
+            self.assertIn(expected, text)
+        self.assertNotIn("{{", text)
+        self.assertEqual(Stub.last_body["signers"][0]["email"], "maria@example.com")
+        self.assertEqual(Stub.last_body["name"], "Procuração (pessoa física) - Maria Souza")
+        record = self.rows("SELECT id FROM crm_records WHERE site_domain = ? AND form_id = 'esign'", (domain,))[0][0]
+        row = call("GET", f"/api/sites/{domain}/crm/records/{record}", token=token, port=PORT)[1]["record"]
+        self.assertIn("CPF: 529.982.247-25", row["values"]["dados"])                               # the data stays in the CRM, sealed
+        self.assertNotIn("529.982.247-25", json.dumps({k: v for k, v in Stub.last_body.items() if k != "base64_docx"}))
+
+    def test_149_required_and_invalid_fields_block_the_sending_with_a_coloured_message(self):
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        token, domain = self.page_site()
+        tid = self.library_template(token, domain, "procuracao-pf")
+        self.template_page(token, domain, tid)
+        before = Stub.counter
+        values = dict(self.PF_TEMPLATE_VALUES, **{"esign-f-CPF": "11111111111", "esign-f-PODERES": ""})
+        out = self.run_template_page(domain, values)
+        self.assertEqual(out["opened"], [])
+        self.assertEqual(Stub.counter, before)
+        self.assertIn("CPF (CPF inválido)", out["steps"]["status_text"])
+        self.assertIn("Poderes concedidos (obrigatório)", out["steps"]["status_text"])
+
+    def test_150_fields_for_one_kind_of_person_show_only_for_it_and_files_go_to_the_record(self):
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        import tempfile
+        token, domain = self.page_site()
+        tid = self.library_template(token, domain, "contrato-servicos")
+        self.template_page(token, domain, tid, 'data-esign-files="cnh=CNH do contratante"')
+        values = {"esign-f-RAZAO_SOCIAL": "Empresa Exemplo", "esign-f-CNPJ": "11222333000181", "esign-f-ENDERECO": "Av. Central, 100", "esign-f-MUNICIPIO": "Curitiba",
+                  "esign-f-CONTRATADA": "Servicos Ltda", "esign-f-SERVICO": "consultoria", "esign-f-VALOR": "1000", "esign-f-PRAZO": "12", "esign-x-name": "Carlos Diretor",
+                  "esign-x-email": "carlos@example.com"}
+        with tempfile.TemporaryDirectory() as tmp:
+            cnh = os.path.join(tmp, "doc.pdf")
+            with open(cnh, "wb") as fh:
+                fh.write(PDF)
+            out = self.run_template_page(domain, values, pre_clicks=["input[name=esign-kind][value=pj]"], upload_files={"[data-file=cnh]": cnh})
+        self.assertEqual(len(out["opened"]), 1, out)
+        text = self.word_text(Stub.last_body["base64_docx"])
+        self.assertIn("Empresa Exemplo, inscrito(a) sob o nº 11.222.333/0001-81, com endereço em Av. Central, 100", text)   # the natural person's fields left no trace
+        self.assertEqual(Stub.last_body["signers"][0]["name"], "Carlos Diretor")                    # no NOME field applies to a company: the form asks for the signer
+        self.assertEqual(self.rows("SELECT field_key, kind FROM crm_attachments WHERE site_domain = ?", (domain,)), [("cnh", "pdf")])
+
     def test_134_legal_entity_the_same_flow_with_the_company_and_its_representative(self):
         token, domain, jszip = self.signing_page_site()
         before = Stub.counter

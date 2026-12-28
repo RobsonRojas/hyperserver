@@ -583,3 +583,21 @@ python3 /opt/superserver/current/ai-landing-engine/site_agent.py put-file \
 domínio do site) ou atualiza um bloco antigo, e a página consegue achar o endereço `/api/esign/<domínio>/document` sozinha. Sem a opção,
 o arquivo é publicado como está. A saída é JSON; um arquivo recusado (tipo, tamanho, validador) não muda nada.
 
+
+## Modelos de documento e páginas que assinam sozinhas
+
+Um site com provedor de assinatura pode ter modelos de documento: um Word com marcadores de campo (duas chaves em volta do nome, em
+maiúsculas) e a lista de campos. O dono gerencia os modelos no CRM (Assinatura > Modelos de documento): copia um modelo inicial
+(procuração PF e PJ, contrato de serviços, LGPD, uso de imagem, hipossuficiência, locação, adesão) ou envia o seu. O Word é verificado pelo
+motor (`ai-landing-engine/esign_templates.py`): zip válido, sem macros, até 2 MB, cada marcador com um campo. Para usar numa página:
+
+```
+<div data-esign-template="ID-DO-MODELO" data-esign-files="cnh=CNH;crlv=CRLV"></div>
+<script src="esign-form.js" defer></script>
+```
+
+`esign-form.js` é um arquivo da plataforma, escrito na raiz do site sempre que o provedor está pronto (como o `esign.js`); a IA não o
+edita. O formulário se monta sozinho, preenche o Word no navegador (sem biblioteca: usa os fluxos de zip do próprio navegador) e envia
+para `/api/esign/<domínio>/document`. `data-esign-files` é opcional: os arquivos escolhidos vão para a ficha no CRM e nunca ao provedor.
+Tabelas novas: `esign_templates`, `esign_webhook_stats` (migrações 039 e 040). Variável nova: `ESIGN_PAGE_MAX_BODY_BYTES` (corpo máximo
+da rota `/document`, 32 MiB por padrão; as outras rotas seguem em `EDGE_MAX_BODY_BYTES`).

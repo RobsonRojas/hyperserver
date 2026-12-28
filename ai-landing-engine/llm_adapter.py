@@ -392,7 +392,7 @@ def _record_spend(cost_usd: float) -> None:
 # --------------------------------------------------------------------------- #
 # Inventory (minimal data sent to the model)
 # --------------------------------------------------------------------------- #
-PLATFORM_FILES = {"esign.js"}   # written by the platform into the site's root on every signature save; not the owner's text
+PLATFORM_FILES = {"esign.js", "esign-form.js"}   # written by the platform into the site's root on every signature save; not the owner's text
 
 
 def _read_static_files(site_dir: str) -> dict[str, str]:

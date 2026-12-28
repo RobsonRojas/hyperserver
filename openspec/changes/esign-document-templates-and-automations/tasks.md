@@ -13,13 +13,13 @@
 
 ## 3. Modelos de documento
 
-- [ ] 3.1 Migração e tabela `esign_templates`; cadastro, listagem, edição e remoção só pelo dono, com audit
-- [ ] 3.2 Validar o Word do modelo (zip válido, sem macros) e cruzar `{{CHAVES}}` com a lista de campos
-- [ ] 3.3 Rota pública `GET /api/esign/<domínio>/template/<id>` com a regra de origem e limites
-- [ ] 3.4 `esign-form.js`: formulário genérico (campos, máscaras, PF/PJ, prévia, envio, mensagens em destaque) e inclusão no inventário/`PLATFORM_FILES`
-- [ ] 3.5 Biblioteca inicial: procuração PF/PJ, contrato de serviços, LGPD, uso de imagem, hipossuficiência, locação, adesão; cópia independente para o site
-- [ ] 3.6 Painel do CRM: cadastro de modelos (envio do Word, campos, prévia)
-- [ ] 3.7 Teste de ponta a ponta com navegador: um modelo novo vira página que assina (ZapSign sandbox)
+- [x] 3.1 Migração e tabela `esign_templates`; cadastro, listagem, edição e remoção só pelo dono, com audit
+- [x] 3.2 Validar o Word do modelo (zip válido, sem macros, sem zip bomb) e cruzar os marcadores com a lista de campos (feito no motor Python: o servidor C++ não tem zlib; também acha marcadores que o Word partiu em vários trechos)
+- [x] 3.3 Rota pública `GET /api/esign/<domínio>/template/<id>` com a regra de origem e limites
+- [x] 3.4 `esign-form.js`: formulário genérico (campos, máscaras, PF/PJ, prévia, envio, mensagens em destaque) e inclusão no inventário/`PLATFORM_FILES`
+- [x] 3.5 Biblioteca inicial: procuração PF/PJ, contrato de serviços, LGPD, uso de imagem, hipossuficiência, locação, adesão; cópia independente para o site
+- [x] 3.6 Painel do CRM: cadastro de modelos (envio do Word, campos, prévia)
+- [x] 3.7 Teste de ponta a ponta com navegador: um modelo novo vira página que assina (feito com o ZapSign simulado dos testes; o teste no ZapSign real fica para 8.2)
 
 ## 4. Automações: base
 

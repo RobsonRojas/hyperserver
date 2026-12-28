@@ -46,6 +46,137 @@ inline json esign_config_json(store::Handle main, const crm::SiteKeys& keys, con
                 {"providers", json::array({"zapsign", "clicksign", "d4sign", "autentique", "docusign", "govbr"})}};
 }
 
+// ---- document templates (openspec: esign-document-templates-and-automations) -------------------------------------------------
+// The check of the Word file and of the field list is done by the engine (esign_templates.py): it opens the zip with bounded reads,
+// refuses macros and finds the {{KEY}} markers. The edge only stores what that check accepted.
+inline json esign_templates_engine(const std::string& command, const json& input, int timeout = 30) {
+    std::string engine = api::engine_dir();
+    if (engine.empty()) return json();
+    int rc = -1;
+    std::string out = api::run_process({"python3", engine + "/esign_templates.py", command}, timeout, rc, 1024 * 1024, input.dump());
+    json r = json::parse(out, nullptr, false);
+    return rc == 0 && r.is_object() ? r : json();
+}
+
+inline bool esign_template_ok_id(const std::string& id) {
+    return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+inline json esign_template_list(store::Handle main, const std::string& domain) {
+    json out = json::array();
+    crm::Stmt s(main, "SELECT id, name, fields_json, length(docx), updated_epoch FROM esign_templates WHERE site_domain = ? ORDER BY updated_epoch DESC");
+    if (!s) return out;
+    s.text(1, domain);
+    while (s.row()) {
+        json f = json::parse(s.col_text(2), nullptr, false);
+        out.push_back({{"id", s.col_text(0)}, {"name", s.col_text(1)}, {"fields", f.is_array() ? f.size() : 0}, {"size", s.col_i64(3)}, {"updated", s.col_i64(4)}});
+    }
+    return out;
+}
+
+inline bool esign_template_load(store::Handle main, const std::string& domain, const std::string& id, json& meta, std::string& docx) {
+    crm::Stmt s(main, "SELECT name, fields_json, docx FROM esign_templates WHERE site_domain = ? AND id = ?");
+    if (!s) return false;
+    s.text(1, domain); s.text(2, id);
+    if (!s.row()) return false;
+    json f = json::parse(s.col_text(1), nullptr, false);
+    meta = {{"id", id}, {"name", s.col_text(0)}, {"fields", f.is_array() ? f : json::array()}};
+    docx = s.col_blob(2);
+    return true;
+}
+
+// Owner routes: GET/POST .../crm/esign/templates and GET/PUT/DELETE .../crm/esign/templates/<id>. POST takes {name, fields, docx_b64} or
+// {library: "<key>"} to copy a starter template (an independent copy). GET .../crm/esign/templates/library lists the starter ones.
+inline void esign_templates_route(int sock, store::Handle main, const CrmActor& who, const std::string& domain, const std::string& tail,
+                                  const std::string& method, const json& p, const std::string& ip) {
+    auto bad = [&](const char* code, const json& detail) { crm_json(sock, "422 Unprocessable Entity", json{{"error", "the template was refused"}, {"code", code}, {"detail", detail}}); };
+    if (tail == "/library" && method == "GET") {
+        json r = esign_templates_engine("library", json::object());
+        if (r.empty()) { api::error(sock, 503, "the template library is not available"); return; }
+        crm_json(sock, "200 OK", r);
+        return;
+    }
+    if (tail.empty() && method == "GET") { crm_json(sock, "200 OK", json{{"templates", esign_template_list(main, domain)}}); return; }
+    std::string id = tail.rfind("/", 0) == 0 ? tail.substr(1) : "";
+    if (tail.empty() && method == "POST") {
+        std::string name, docx_b64;
+        json fields;
+        if (!p.is_object()) { bad("invalid_template", "a JSON body is required"); return; }
+        if (p.value("library", json()).is_string()) {
+            json got = esign_templates_engine("library-get", json{{"key", p["library"]}});
+            if (got.empty() || got.contains("error")) { bad("unknown_library_template", "no such starter template"); return; }
+            name = got.value("name", ""); fields = got["fields"]; docx_b64 = got.value("docx_b64", "");
+        } else {
+            name = p.value("name", json()).is_string() ? p["name"].get<std::string>() : "";
+            fields = p.value("fields", json::array());
+            docx_b64 = p.value("docx_b64", json()).is_string() ? p["docx_b64"].get<std::string>() : "";
+        }
+        for (char& c : name) if (static_cast<unsigned char>(c) < 32) c = ' ';
+        if (name.find_first_not_of(' ') == std::string::npos || name.size() > 100) { bad("invalid_template", "the name is required (up to 100 characters)"); return; }
+        if (docx_b64.size() > 2u * 1024u * 1024u * 4u / 3u + 16u) { bad("invalid_template", "the Word file is over 2 MB"); return; }
+        json checked = esign_templates_engine("check", json{{"docx_b64", docx_b64}, {"fields", fields}});
+        if (checked.empty()) { api::error(sock, 503, "the template check is not available"); return; }
+        if (!checked.value("ok", false)) { bad("invalid_template", json{{"errors", checked.value("errors", json::array())}, {"missing", checked.value("missing", json::array())}}); return; }
+        std::string docx;
+        if (!core::base64::decode(docx_b64, docx) || docx.empty()) { bad("invalid_template", "the Word file is corrupted"); return; }
+        int count = 0;
+        { crm::Stmt c(main, "SELECT COUNT(*) FROM esign_templates WHERE site_domain = ?"); if (c) { c.text(1, domain); if (c.row()) count = static_cast<int>(c.col_i64(0)); } }
+        if (count >= 20) { crm_json(sock, "409 Conflict", json{{"error", "at most 20 templates per site"}, {"code", "esign_template_limit"}}); return; }
+        std::string new_id = crm::random_id();
+        crm::Stmt ins(main, "INSERT INTO esign_templates (site_domain, id, name, fields_json, docx, updated_epoch) VALUES (?,?,?,?,?,?)");
+        if (!ins || new_id.size() != 32) { api::error(sock, 503, "storage is busy, try again"); return; }
+        ins.text(1, domain); ins.text(2, new_id); ins.text(3, name); ins.text(4, checked["fields"].dump()); ins.blob(5, docx); ins.i64(6, api::now_epoch());
+        if (!ins.run()) { api::error(sock, 503, "storage is busy, try again"); return; }
+        crm::audit(main, who.id_text(), who.role, "esign_template", domain, new_id, "created", ip, p.value("library", json()).is_string() ? "library=" + p["library"].get<std::string>() : "upload");
+        crm_json(sock, "201 Created", json{{"id", new_id}, {"name", name}, {"placeholders", checked["placeholders"]}});
+        return;
+    }
+    if (!esign_template_ok_id(id)) { crm_not_found(sock); return; }
+    json meta;
+    std::string docx;
+    if (!esign_template_load(main, domain, id, meta, docx)) { crm_not_found(sock); return; }
+    if (method == "GET") { meta["docx_b64"] = core::base64::encode(docx); crm_json(sock, "200 OK", meta); return; }
+    if (method == "DELETE") {
+        crm::Stmt d(main, "DELETE FROM esign_templates WHERE site_domain = ? AND id = ?");
+        if (!d) { api::error(sock, 503, "storage is busy, try again"); return; }
+        d.text(1, domain); d.text(2, id); d.run();
+        crm::audit(main, who.id_text(), who.role, "esign_template", domain, id, "removed", ip, "");
+        crm_json(sock, "200 OK", json{{"ok", true}});
+        return;
+    }
+    if (method == "PUT") {
+        if (!p.is_object()) { bad("invalid_template", "a JSON body is required"); return; }
+        std::string name = p.value("name", json()).is_string() ? p["name"].get<std::string>() : meta.value("name", "");
+        json fields = p.contains("fields") ? p["fields"] : meta["fields"];
+        std::string b64 = p.value("docx_b64", json()).is_string() ? p["docx_b64"].get<std::string>() : core::base64::encode(docx);
+        for (char& c : name) if (static_cast<unsigned char>(c) < 32) c = ' ';
+        if (name.find_first_not_of(' ') == std::string::npos || name.size() > 100) { bad("invalid_template", "the name is required (up to 100 characters)"); return; }
+        if (b64.size() > 2u * 1024u * 1024u * 4u / 3u + 16u) { bad("invalid_template", "the Word file is over 2 MB"); return; }
+        json checked = esign_templates_engine("check", json{{"docx_b64", b64}, {"fields", fields}});
+        if (checked.empty()) { api::error(sock, 503, "the template check is not available"); return; }
+        if (!checked.value("ok", false)) { bad("invalid_template", json{{"errors", checked.value("errors", json::array())}, {"missing", checked.value("missing", json::array())}}); return; }
+        std::string bytes;
+        if (!core::base64::decode(b64, bytes) || bytes.empty()) { bad("invalid_template", "the Word file is corrupted"); return; }
+        crm::Stmt u(main, "UPDATE esign_templates SET name = ?, fields_json = ?, docx = ?, updated_epoch = ? WHERE site_domain = ? AND id = ?");
+        if (!u) { api::error(sock, 503, "storage is busy, try again"); return; }
+        u.text(1, name); u.text(2, checked["fields"].dump()); u.blob(3, bytes); u.i64(4, api::now_epoch()); u.text(5, domain); u.text(6, id);
+        if (!u.run()) { api::error(sock, 503, "storage is busy, try again"); return; }
+        crm::audit(main, who.id_text(), who.role, "esign_template", domain, id, "updated", ip, "");
+        crm_json(sock, "200 OK", json{{"id", id}, {"name", name}, {"placeholders", checked["placeholders"]}});
+        return;
+    }
+    crm_not_found(sock);
+}
+
+// Public: GET /api/esign/<domain>/template.<id> (same origin rule as the document route). A template has no personal data.
+inline void esign_template_public(int sock, store::Handle main, const std::string& domain, const std::string& id) {
+    json meta;
+    std::string docx;
+    if (!esign_template_ok_id(id) || !esign_template_load(main, domain, id, meta, docx)) { crm_not_found(sock); return; }
+    meta["docx_b64"] = core::base64::encode(docx);
+    crm_json(sock, "200 OK", meta);
+}
+
 // POST .../crm/esign/webhook: registers the site's webhook address at ZapSign through its API, so the owner does not have to do it in the
 // provider's panel. The address must be https and end with this site's own secret path; nothing else is ever sent.
 inline void esign_register_webhook(int sock, store::Handle main, const CrmActor& who, const std::string& domain, const json& p, const std::string& ip) {
@@ -510,6 +641,7 @@ inline void handle_esign_public(int sock, const std::string& raw_domain, const s
     };
     if (!esign::get_provider(main, domain).configured) { unavailable("esign_provider_missing"); return; }
     if (method == "POST" && action == "document") { esign_page_document(sock, main, keys, domain, p, client_ip, user_agent); return; }
+    if (method == "GET" && action.rfind("template.", 0) == 0) { esign_template_public(sock, main, domain, action.substr(9)); return; }
     if (!esign::load_document(main, keys, domain, false).found) { unavailable("esign_document_missing"); return; }
     if (download || (method == "POST" && action.rfind("upload.", 0) == 0)) {
         esign_govbr_step(sock, main, keys, domain, download, action.substr(download ? 9 : 7), p, client_ip);

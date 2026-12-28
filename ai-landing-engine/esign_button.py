@@ -13,6 +13,7 @@ import os
 import re
 
 SCRIPT = "esign.js"
+FORM_SCRIPT = "esign-form.js"   # the generic form of a document template; shipped with esign.js, used only if the page includes it
 MARKER = "data-esign-button"
 MAX_PAGES = 20
 _PAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,100}\.html$")
@@ -71,7 +72,7 @@ def inject(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:
         return pages
     block = render_button(domain, bool(state.get("available")), provider_ready=bool(state.get("provider_ready")))
     out = dict(pages)
-    used = False  # becomes True only when a usable button was placed
+    used = form_used = False  # `used`: a usable button was placed; `form_used`: the template form may be used
     for page in state["pages"]:
         content = out.get(page)
         if content is None:
@@ -89,9 +90,13 @@ def inject(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:
             content = content.replace("</body>", f'<script src="{src}" defer></script></body>', 1)
         out[page] = content
         used = used or bool(state.get("available"))
+        form_used = form_used or bool(state.get("available") or state.get("provider_ready"))
     if used:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), SCRIPT), encoding="utf-8") as fh:
             out[SCRIPT] = fh.read()
+    if form_used:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), FORM_SCRIPT), encoding="utf-8") as fh:
+            out[FORM_SCRIPT] = fh.read()
     return out
 
 _BLOCK_RE = re.compile(r'<section class="esign" data-esign-button\b.*?</section>', re.S)
@@ -112,7 +117,7 @@ def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, 
     if not state or not state.get("pages"):
         return pages
     out = dict(pages)
-    used = False
+    used = form_used = False
     for page in state["pages"]:
         content = out.get(page)
         if content is None:
@@ -136,7 +141,11 @@ def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, 
             content = content.replace("</body>", f'<script src="{src}" defer></script></body>', 1)
         out[page] = content
         used = used or bool(state.get("available"))
+        form_used = form_used or bool(state.get("available") or state.get("provider_ready"))
     if used:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), SCRIPT), encoding="utf-8") as fh:
             out[SCRIPT] = fh.read()
+    if form_used:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), FORM_SCRIPT), encoding="utf-8") as fh:
+            out[FORM_SCRIPT] = fh.read()
     return out

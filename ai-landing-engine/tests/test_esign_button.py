@@ -143,7 +143,7 @@ class StaticSite(unittest.TestCase):
             with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as fh:
                 fh.write("<!doctype html><html><body><main><h1>Olá, procuração</h1></main></body></html>")
             first = site_render.set_esign(site, {"available": True, "pages": ["index.html", "outra.html"]})
-            self.assertEqual((first["static"], first["written"], first["missing"]), (True, ["esign.js", "index.html"], ["outra.html"]))
+            self.assertEqual((first["static"], first["written"], first["missing"]), (True, ["esign-form.js", "esign.js", "index.html"], ["outra.html"]))
             html = open(os.path.join(site, "index.html"), encoding="utf-8").read()
             self.assertIn('data-esign-domain="meu-site-u1"', html)
             self.assertIn("Olá, procuração", html)

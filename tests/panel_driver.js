@@ -186,6 +186,13 @@ function wsUrl() {
     await send("DOM.setFileInputFiles", { nodeId: node.result.nodeId, files: [sc.pdf_path] });
     await waitFor("document.querySelector('[data-testid=esign-doc-state]').innerText.includes('KB') || document.querySelector('[data-testid=esign-doc-state]').innerText.includes(' B')", "document saved");
     out.steps.doc_state_after = await evaluate("document.querySelector('[data-testid=esign-doc-state]').innerText");
+    // a starter template is copied from the library, listed with its id, and the Vue template does not swallow the {{CAMPO}} example
+    await waitFor("document.querySelector('[data-field=template-library]').options.length > 1", "the starter library");
+    await set("template-library", "termo-lgpd");
+    await click('[data-action="esign-template-copy"]');
+    await waitFor("document.querySelectorAll('[data-testid=esign-template-row]').length === 1", "the copied template");
+    out.steps.template_row = await evaluate("document.querySelector('[data-testid=esign-template-row]').innerText");
+    out.steps.template_help = await evaluate("document.querySelector('[data-testid=esign-templates]').innerText");
     if (sc.record) {
       await click('[data-tab="records"]');
       await waitFor("!!document.querySelector('[data-action=open]')", "a record row");

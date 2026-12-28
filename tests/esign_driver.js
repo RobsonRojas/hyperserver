@@ -104,13 +104,16 @@ function wsUrl() {
   if (scenario.expect === "page_redirect") {
     // The page that signs its own procuração: fill the form of one kind of client, read the preview, press the page's own button, and see where
     // the browser goes (the provider's signing page is faked, so a navigation to it is observable).
-    await evaluate(`document.getElementById(${JSON.stringify(scenario.mode === "pj" ? "mpj" : "mpf")}).click(), true`);
+    const BTN = scenario.button_id || "sign", STATUS = scenario.status_id || "sst", PREVIEW = scenario.preview_id || "pv";
+    if (scenario.mode !== "template") await evaluate(`document.getElementById(${JSON.stringify(scenario.mode === "pj" ? "mpj" : "mpf")}).click(), true`);
+    else await waitFor("!!document.getElementById('esign-send')", "the generated form");
+    for (const k of scenario.pre_clicks || []) { await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(k)}); e.click(); e.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`); await sleep(100); }
     for (const [id, value] of Object.entries(scenario.page_values)) {
       await evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
     }
     for (const [id, file] of Object.entries(scenario.upload_files || {})) {   // files chosen the way a person does: through the file input
       const root = await send("DOM.getDocument", {});
-      const node = await send("DOM.querySelector", { nodeId: root.result.root.nodeId, selector: "#" + id });
+      const node = await send("DOM.querySelector", { nodeId: root.result.root.nodeId, selector: id.startsWith("[") ? id : "#" + id });
       await send("DOM.setFileInputFiles", { nodeId: node.result.nodeId, files: [file] });
     }
     const shot = async (name) => {
@@ -118,22 +121,22 @@ function wsUrl() {
       try { const r = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
             fs.writeFileSync(path.join(scenario.screenshot_dir, name), Buffer.from(r.result.data, "base64")); } catch (e) { /* page gone */ }
     };
-    await evaluate("document.getElementById('pv').scrollIntoView({block: 'center'})");
+    await evaluate(`document.getElementById(${JSON.stringify(PREVIEW)}).scrollIntoView({block: 'center'})`);
     await sleep(300);
     await shot("1-formulario-e-previa.png");
-    out.steps.preview_text = await evaluate("document.getElementById('pv').innerText");
+    out.steps.preview_text = await evaluate(`document.getElementById(${JSON.stringify(PREVIEW)}).innerText`);
     out.steps.preview_missing = await evaluate("Array.from(document.querySelectorAll('#pv .miss')).map(e => e.textContent)");
     out.steps.platform_button_shown = await evaluate("Array.from(document.querySelectorAll('.esign-btn, [data-esign-open], [data-esign-button]')).some(e => e.getClientRects().length > 0)");
     out.steps.sign_domain = await evaluate("typeof ESIGN_DOMAIN === 'string' ? ESIGN_DOMAIN : null");
     if (scenario.no_click) { out.errors = errors; out.api = api; out.opened = opened; return done(0, out); }
-    await evaluate("document.getElementById('sign').scrollIntoView({block: 'center'})");
+    await evaluate(`document.getElementById(${JSON.stringify(BTN)}).scrollIntoView({block: 'center'})`);
     await sleep(200);
     await shot("2-antes-do-clique.png");
-    await evaluate("document.getElementById('sign').click(), true");
+    await evaluate(`document.getElementById(${JSON.stringify(BTN)}).click(), true`);
     const end = Date.now() + (scenario.real_provider ? 60000 : 20000);
     const isProviderPage = () => scenario.real_provider ? evaluate("location.hostname").then((h) => /zapsign/.test(h), () => false) : Promise.resolve(opened.length > 0);
     while (Date.now() < end && !(await isProviderPage())) {
-      try { if (/Não foi possível|Sem conexão|não está disponível|Faltam/.test(await evaluate("document.getElementById('sst').textContent"))) break; } catch (e) { /* navigating */ }
+      try { if (/Não foi possível|Sem conexão|não está disponível|Faltam/.test(await evaluate(`document.getElementById(${JSON.stringify(STATUS)}).textContent`))) break; } catch (e) { /* navigating */ }
       await sleep(150);
     }
     await sleep(scenario.real_provider ? 6000 : 300);   // the real provider's page needs a moment to draw
@@ -141,7 +144,7 @@ function wsUrl() {
     out.steps.landed = await evaluate("location.href").catch(() => "(navigated)");
     out.steps.landed_title = await evaluate("document.title").catch(() => "");
     out.steps.landed_text = await evaluate("document.body ? document.body.innerText.slice(0, 600) : ''").catch(() => "");
-    out.steps.status_text = await evaluate("document.getElementById('sst') ? document.getElementById('sst').textContent : ''").catch(() => "");
+    out.steps.status_text = await evaluate(`document.getElementById(${JSON.stringify(STATUS)}) ? document.getElementById(${JSON.stringify(STATUS)}).textContent : ''`).catch(() => "");
     out.errors = errors; out.api = api; out.opened = opened;
     return done(0, out);
   }
