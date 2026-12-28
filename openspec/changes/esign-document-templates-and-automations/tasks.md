@@ -40,7 +40,7 @@
 - [x] 5.5 Tratar `refused` e `expired` como `signed`: confirmação, audit, automações e parada dos lembretes
 - [x] 5.6 Assinatura do aviso: o ZapSign não assina os avisos (conferido na documentação); a proteção é o caminho secreto do endereço mais a confirmação no provedor. Os outros provedores não foram verificados nesta mudança
 - [x] 5.7 Painel: último aviso recebido e seu resultado, aviso de webhook ausente (pedidos pendentes há mais de uma hora e nenhum aviso) e cadastro do webhook no ZapSign pela API (só aceita o endereço secreto do próprio site). O botão "testar webhook" foi **retirado**: uma simulação feita pelo próprio servidor não provaria que o ZapSign alcança a URL; o sinal real é o último aviso recebido
-- [ ] 5.7b Instruções por provedor no painel (hoje só Autentique e Clicksign têm texto; falta ZapSign, D4Sign e DocuSign)
+- [x] 5.7b Instruções por provedor no painel (hoje só Autentique e Clicksign têm texto; falta ZapSign, D4Sign e DocuSign)
 - [x] 5.8 Testes: token errado, aviso falso confirmado como `pending`, duplicata, fora de ordem, provedor fora do ar, inundação de entregas inválidas
 
 ## 6. Automações: ações
@@ -58,6 +58,6 @@
 
 ## 8. Fechamento
 
-- [ ] 8.1 Linhas em `docs/traceability.md` e atualização de `ops/DEPLOY.md`
+- [x] 8.1 Linhas em `docs/traceability.md` e atualização de `ops/DEPLOY.md`
 - [ ] 8.2 Teste real no `desmultado-teste-u2`: anexos na ficha, e-mail ao assinar, etapa mudada, chamada de saída, lembrete e entrega de webhook registrada
 - [ ] 8.3 Deploy (manual enquanto o CI estiver bloqueado) e verificação em produção

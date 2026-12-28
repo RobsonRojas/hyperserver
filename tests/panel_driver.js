@@ -177,6 +177,13 @@ function wsUrl() {
     out.steps.webhook = await evaluate("document.querySelector('[data-testid=esign-webhook]').innerText");
     out.steps.webhook_status = await evaluate("(document.querySelector('[data-testid=esign-webhook-status]') || {}).innerText || ''");
     out.steps.register_button = await evaluate("!!document.querySelector('[data-action=esign-register-webhook]')");
+    out.steps.provider_notes = {};
+    for (const [prov, id] of [["zapsign", "esign-zapsign-note"], ["d4sign", "esign-d4sign-note"], ["docusign", "esign-docusign-note"], ["autentique", "esign-autentique-note"]]) {
+      await set("provider", prov);
+      await waitFor(`!!document.querySelector('[data-testid=${id}]')`, "the " + prov + " note");
+      out.steps.provider_notes[prov] = await evaluate(`document.querySelector('[data-testid=${id}]').innerText`);
+    }
+    await set("provider", "zapsign");
     await sleep(500);
     out.steps.token_after_save = await evaluate("document.querySelector('[data-field=token]').value");
     out.steps.token_in_page = await evaluate(`document.documentElement.innerHTML.includes(${JSON.stringify(sc.token)})`);

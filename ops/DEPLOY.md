@@ -613,3 +613,12 @@ novas em `esign_requests` (migração 041).
 **Pré-requisito para e-mail e lembretes:** o servidor precisa de SMTP em `/etc/superserver/edge.env`: `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`,
 `SMTP_PASSWORD`, `SMTP_FROM_EMAIL` (veja `.env.example`) e de `EDGE_PUBLIC_HOST` (usado no link de descadastro do lembrete). Sem SMTP as automações de
 e-mail ficam registradas como `failed: smtp not configured` e o painel mostra o aviso; as demais ações não dependem dele.
+
+## Webhooks da assinatura: como saber se chegam
+
+Em Assinatura, o painel mostra o endereço completo do webhook (cole no provedor), o horário e o resultado do último aviso recebido, e um alerta
+vermelho quando há pedidos sem resposta há mais de uma hora e nenhum aviso chegou. Para ZapSign há o botão "Cadastrar este webhook no ZapSign
+agora" (API do ZapSign; só aceita o endereço secreto do próprio site). Toda entrega fica no audit (`esign_webhook`) com o resultado (`accepted`,
+`ignored`, `denied`, `unknown_document`, `provider_unconfirmed`, `invalid`), sem corpo nem token; acima de 20 por minuto elas só são contadas
+(`esign_webhook_stats`). O ZapSign repete tudo que não for `200`, então avisos de documentos que não são do site recebem `200` e são ignorados;
+token errado continua `401`. A conferência periódica (a cada `ESIGN_RECONCILE_SECONDS`, 600 por padrão) cobre avisos perdidos.

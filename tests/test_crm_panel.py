@@ -159,6 +159,11 @@ class PanelTests(CrmBase):
         self.assertTrue(out["webhook"].endswith(call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]["webhook_path"]))
         self.assertIn("Nenhum aviso recebido", out["webhook_status"])
         self.assertTrue(out["register_button"])
+        notes = out["provider_notes"]
+        self.assertIn("API ZapSign", notes["zapsign"])
+        self.assertIn("Webhook 2.0", notes["d4sign"])
+        self.assertIn("Connect", notes["docusign"])
+        self.assertIn("Autentique", notes["autentique"])
         self.assertEqual(out["token_after_save"], "")
         self.assertFalse(out["token_in_page"])
         self.assertIn("Procuracao", out["doc_state_after"])

@@ -130,3 +130,22 @@ faltar entrada.
 | Document Types per Provider | esign-sign-page-document | `edge-host/src/esign.h` (`doc_type`) | `tests/test_esign.py` |
 | Signature Endpoint in the Inventory | esign-sign-page-document | `ai-landing-engine/site_fields.py` (`esign_context`) | `ai-landing-engine/tests/test_site_fields.py` |
 | Clear Answer About the Trigger Marker | esign-sign-page-document | `ai-landing-engine/llm_adapter.py`, `ai-landing-engine/esign_button.py` | `ai-landing-engine/tests/test_agent_loop.py` |
+| Visitor Attachments Go to the CRM Record | esign-document-templates-and-automations | `edge-host/src/esign_routes.h` (`esign_page_attachments`, `esign_page_document`), `edge-host/src/api.h` (`max_body_bytes_for`) | `tests/test_esign.py` (138-144) |
+| Owner-Managed Document Templates | esign-document-templates-and-automations | `edge-host/src/esign_routes.h` (`esign_templates_route`), `ai-landing-engine/esign_templates.py`, `admin-panel/index.html` | `tests/test_esign.py` (145-146), `ai-landing-engine/tests/test_esign_templates.py`, `tests/test_crm_panel.py` |
+| Public Template Delivery | esign-document-templates-and-automations | `edge-host/src/esign_routes.h` (`esign_template_public`) | `tests/test_esign.py` (147) |
+| Generic Form Built from the Template | esign-document-templates-and-automations | `ai-landing-engine/esign-form.js`, `ai-landing-engine/esign_button.py` | `tests/test_esign.py` (148-150) |
+| Starter Template Library | esign-document-templates-and-automations | `ai-landing-engine/esign_templates.py` (`LIBRARY`) | `ai-landing-engine/tests/test_esign_templates.py`, `tests/test_esign.py` (145) |
+| Filled Document Is Validated by the Server | esign-document-templates-and-automations | `edge-host/src/esign_routes.h` (`esign_page_document`, `esign_docx_looks_valid`) | `tests/test_esign.py` (117-126, 148) |
+| Every Webhook Delivery Is Recorded | esign-document-templates-and-automations | `edge-host/src/esign_routes.h` (`esign_webhook_note`), `edge-host/migrations/039_esign_webhook_stats.sql` | `tests/test_esign.py` (33b, 33c) |
+| State Is Confirmed with the Provider | esign-document-templates-and-automations | `edge-host/src/esign_routes.h` (`handle_esign_webhook`) | `tests/test_esign.py` (08, 33d) |
+| Idempotent and Order-Safe Handling | esign-document-templates-and-automations | `edge-host/src/esign.h` (`set_state`), `edge-host/src/esign_routes.h` | `tests/test_esign.py` (33b, 33d, 152) |
+| Webhook Address Is Shown and Checked | esign-document-templates-and-automations | `edge-host/src/esign_routes.h` (`esign_webhook_status`, `esign_register_webhook`), `admin-panel/index.html` | `tests/test_esign.py` (33e, 33f), `tests/test_crm_panel.py` |
+| Provider-Specific Delivery Rules | esign-document-templates-and-automations | `edge-host/src/esign_routes.h` (`esign_webhook_retries_on_error`), `admin-panel/index.html` (notes per provider) | `tests/test_esign.py` (09, 33) |
+| Refusal and Expiry Are Handled Like Signature | esign-document-templates-and-automations | `edge-host/src/esign_routes.h`, `edge-host/src/esign_automation.h` | `tests/test_esign.py` (33d, 153) |
+| Automations Triggered by State Changes | esign-document-templates-and-automations | `edge-host/src/esign_automation.h` (`run`, `claim`) | `tests/test_esign.py` (152, 155) |
+| Notify by E-mail | esign-document-templates-and-automations | `edge-host/src/esign_automation.h` (`do_email`) | `tests/test_esign.py` (152, 153, 158) |
+| Move the Record to a Stage | esign-document-templates-and-automations | `edge-host/src/esign_automation.h` (`do_stage`) | `tests/test_esign.py` (152, 153) |
+| Next Step Through an Outbound Call | esign-document-templates-and-automations | `edge-host/src/esign_automation.h` (`do_call`), `edge-host/src/esign_http.h` | `tests/test_esign.py` (154, 155) |
+| Reminders for Unsigned Requests | esign-document-templates-and-automations | `edge-host/src/esign_automation.h` (`remind_due`), `edge-host/src/esign_routes.h` (`esign_unsubscribe`) | `tests/test_esign.py` (156, 157) |
+| Automation Settings and History | esign-document-templates-and-automations | `edge-host/src/esign_routes.h` (`esign_automations_route`), `admin-panel/index.html` | `tests/test_esign.py` (151), `tests/test_crm_panel.py` |
+| Signature Notices Carry Minimal Content | esign-document-templates-and-automations | `edge-host/src/esign_automation.h` (`do_email`, `remind_due`) | `tests/test_esign.py` (152, 156, 158) |
