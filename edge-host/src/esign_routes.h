@@ -500,6 +500,24 @@ inline void esign_collect(store::Handle main, const crm::SiteKeys& keys, const s
     crm::audit(main, "system", "system", "esign_signed", domain, req.id, "ok", "", "sha256=" + crm::sha256_hex(pdf));
 }
 
+// Records one webhook delivery: the result (never the body or the token) goes to the audit, and the site's last-delivery row is
+// updated for the panel. Past ESIGN_WEBHOOK_AUDIT_PER_MINUTE deliveries in a minute they are only counted, so a flood of bad
+// deliveries cannot fill the audit.
+inline void esign_webhook_note(store::Handle main, const std::string& domain, const std::string& provider, const std::string& result, const std::string& id = "") {
+    const long long now = api::now_epoch(), minute = now / 60;
+    long long in_minute = 0;
+    {
+        crm::Stmt s(main, "SELECT minute_epoch, minute_count FROM esign_webhook_stats WHERE site_domain = ?");
+        if (s) { s.text(1, domain); if (s.row() && s.col_i64(0) == minute) in_minute = s.col_i64(1); }
+    }
+    crm::Stmt u(main, "INSERT INTO esign_webhook_stats (site_domain, provider, last_epoch, last_result, minute_epoch, minute_count, total_count)"
+                      " VALUES (?,?,?,?,?,1,1) ON CONFLICT(site_domain) DO UPDATE SET provider = excluded.provider, last_epoch = excluded.last_epoch,"
+                      " last_result = excluded.last_result, minute_count = CASE WHEN minute_epoch = excluded.minute_epoch THEN minute_count + 1 ELSE 1 END,"
+                      " minute_epoch = excluded.minute_epoch, total_count = total_count + 1");
+    if (u) { u.text(1, domain); u.text(2, provider); u.i64(3, now); u.text(4, result); u.i64(5, minute); u.row(); }
+    if (in_minute < 20) crm::audit(main, "webhook", "public", "esign_webhook", domain, id, result == "accepted" || result == "ignored" ? "ok" : result == "denied" ? "denied" : "failed", "", "provider=" + provider + " result=" + result);
+}
+
 // Public webhook: POST /api/esign/webhook/<domain>/<token>. The token proves the sender knows the site's secret path; the
 // body is only a hint of which document changed, and the state is read back from the provider.
 inline void handle_esign_webhook(int sock, const std::string& raw_domain, const std::string& token, const std::string& body, const std::string& content_type) {
@@ -511,25 +529,26 @@ inline void handle_esign_webhook(int sock, const std::string& raw_domain, const 
     if (!crm::load_site_keys(main, domain, keys)) { crm_not_found(sock); return; }
     std::string want = esign_webhook_token(keys, domain);
     if (token.size() != want.size() || CRYPTO_memcmp(token.data(), want.data(), want.size()) != 0) {
-        crm::audit(main, "webhook", "public", "esign_webhook", domain, "", "denied", "", "bad token");
+        esign_webhook_note(main, domain, "", "denied");
         api::error(sock, 401, "unauthorized");
         return;
     }
     esign::Provider prov = esign::get_provider(main, domain);
-    if (!prov.configured) { crm_not_found(sock); return; }
+    if (!prov.configured) { esign_webhook_note(main, domain, "", "ignored"); crm_not_found(sock); return; }
     json fields = core::esign_provider::webhook_fields(body, content_type);
-    if (fields.is_null()) { api::error(sock, 400, "invalid webhook body"); return; }
+    if (fields.is_null()) { esign_webhook_note(main, domain, prov.provider, "invalid"); api::error(sock, 400, "invalid webhook body"); return; }
     std::string error;
     json hint = esign::call("parse-webhook", json{{"provider", prov.provider}, {"body", fields}}, error);
     std::string site, id;
-    if (hint.empty() || !esign::find_by_external(main, prov.provider, hint.value("external_id", ""), site, id) || site != domain) { crm_not_found(sock); return; }
+    if (hint.empty() || !esign::find_by_external(main, prov.provider, hint.value("external_id", ""), site, id) || site != domain) { esign_webhook_note(main, domain, prov.provider, "unknown_document"); crm_not_found(sock); return; }
     esign::Request req = esign::get_request(main, keys, domain, id);
     json creds;
-    if (!req.found || !esign::load_credentials(main, keys, domain, creds)) { crm_not_found(sock); return; }
+    if (!req.found || !esign::load_credentials(main, keys, domain, creds)) { esign_webhook_note(main, domain, prov.provider, "unknown_document", id); crm_not_found(sock); return; }
     json st = esign::call("status", json{{"provider", prov.provider}, {"env", prov.env}, {"creds", creds}, {"external_id", req.external_id}}, error);
-    if (st.empty()) { api::error(sock, 502, "could not confirm the state with the provider"); return; }
+    if (st.empty()) { esign_webhook_note(main, domain, prov.provider, "provider_unconfirmed", id); api::error(sock, 502, "could not confirm the state with the provider"); return; }
     std::string to = st.value("state", "pending");
     esign::Move m = esign::set_state(main, domain, id, to);
+    esign_webhook_note(main, domain, prov.provider, m == esign::Move::Changed ? "accepted" : "ignored", id);
     if (m == esign::Move::Changed) {
         crm::audit(main, "webhook", "public", "esign_state", domain, id, "ok", "", "state=" + to);
         req.state = to;

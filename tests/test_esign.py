@@ -704,6 +704,32 @@ class EsignTests(CrmBase):
                                     headers={"Content-Type": "application/json"}, port=PORT)
             self.assertIn(status, (400, 404), body)  # the router itself refuses a body that is not JSON
 
+    def test_33b_every_webhook_delivery_is_recorded_without_its_body_or_token(self):
+        token, domain, record = self.mk()
+        self.request(token, domain, record)
+        doc = self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
+        hook = self.webhook_token(domain)
+        self.assertEqual(self.webhook(domain, doc, token="0" * 32)[0], 401)
+        self.assertEqual(self.webhook(domain, "nope")[0], 404)
+        Stub.docs[doc] = "signed"
+        self.assertEqual(self.webhook(domain, doc)[0], 200)
+        self.assertEqual(self.webhook(domain, doc)[0], 200)  # a repeated delivery changes nothing
+        results = [r[0] for r in self.rows("SELECT detail FROM crm_audit WHERE site = ? AND action = 'esign_webhook' ORDER BY id", (domain,))]
+        self.assertEqual([x.split("result=")[1] for x in results], ["denied", "unknown_document", "accepted", "ignored"])
+        stats = self.rows("SELECT last_result, total_count FROM esign_webhook_stats WHERE site_domain = ?", (domain,))
+        self.assertEqual(stats, [("ignored", 4)])
+        dump = json.dumps(self.rows("SELECT detail FROM crm_audit WHERE site = ?", (domain,))) + json.dumps(stats)
+        self.assertNotIn(hook, dump)
+        self.assertNotIn(doc, dump)
+
+    def test_33c_a_flood_of_bad_deliveries_is_counted_not_audited_one_by_one(self):
+        token, domain, record = self.mk()
+        for _ in range(40):
+            self.webhook(domain, "x", token="0" * 32)
+        audited = self.rows("SELECT COUNT(*) FROM crm_audit WHERE site = ? AND action = 'esign_webhook'", (domain,))[0][0]
+        self.assertLessEqual(audited, 20)
+        self.assertEqual(self.rows("SELECT total_count FROM esign_webhook_stats WHERE site_domain = ?", (domain,))[0][0], 40)
+
     # ---- the site's document and the public button (4.0) ----
 
     def set_document(self, token, domain, pdf=PDF, name="Procuração"):

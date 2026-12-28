@@ -27,18 +27,19 @@
 - [ ] 4.2 Gancho após `Move::Changed` (webhook e conferência), com as ações na fila de tarefas e falha isolada
 - [ ] 4.3 Painel: configurar automações por evento e ver o histórico por pedido
 
-- [ ] 4.4 Verificar na documentação e no sandbox do ZapSign: como cadastrar o webhook, se há assinatura ou segredo no aviso, quais eventos existem (assinado, recusado) e se o corpo traz o identificador do documento
+- [x] 4.4 Verificar na documentação e no sandbox do ZapSign: como cadastrar o webhook, se há assinatura ou segredo no aviso, quais eventos existem (assinado, recusado) e se o corpo traz o identificador do documento
 - [ ] 4.5 Diagnosticar por que o webhook do `desmultado-teste-u2` não chegou (cadastro no painel do ZapSign, URL alcançável de fora, resposta do servidor) com o registro novo das entregas
 
 ## 5. Webhooks
 
-- [ ] 5.1 Registrar toda entrega no audit com o resultado (sem corpo nem token), com contagem acima do limite por minuto
-- [ ] 5.2 Tabela `esign_webhook_stats` e atualização a cada entrega
+- [x] 5.1 Registrar toda entrega no audit com o resultado (sem corpo nem token), com contagem acima do limite por minuto
+- [x] 5.2 Tabela `esign_webhook_stats` e atualização a cada entrega
+- [ ] 5.3a Responder `200` (e não `404`) a aviso de documento desconhecido ou evento sem efeito, para o ZapSign não repetir; manter `401` só para token errado
 - [ ] 5.3 Responder `202` logo e confirmar com o provedor na fila de tarefas; manter a conferência periódica como rede de segurança
 - [ ] 5.4 Garantir idempotência e ordem: duplicata responde `200` sem repetir coleta ou automações; `pending` atrasado não desfaz `signed`
 - [ ] 5.5 Tratar `refused` e `expired` como `signed`: confirmação, audit, automações e parada dos lembretes
 - [ ] 5.6 Verificação da assinatura do aviso nos provedores que a oferecem (conforme 4.4)
-- [ ] 5.7 Painel: URL completa, instruções por provedor, resultado da última entrega, "testar webhook" e aviso de webhook ausente
+- [ ] 5.7 Painel: URL completa, instruções por provedor, resultado da última entrega, "testar webhook", aviso de webhook ausente e cadastro automático do webhook no ZapSign (API, com cabeçalho secreto)
 - [ ] 5.8 Testes: token errado, aviso falso confirmado como `pending`, duplicata, fora de ordem, provedor fora do ar, inundação de entregas inválidas
 
 ## 6. Automações: ações
