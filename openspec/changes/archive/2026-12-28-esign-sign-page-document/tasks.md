@@ -25,5 +25,5 @@
 
 ## 5. Produção
 
-- [ ] 5.1 Com o dono, no `desmultado-teste-u2`: pedir à IA que aponte `WEBHOOK_URL` para o endereço e acrescente `signer` e `consent` ao envio; preencher a ficha e clicar em "Assinar procuração"
+- [ ] 5.1 (feito por put-file, não pela IA) Com o dono, no `desmultado-teste-u2`: pedir à IA que aponte `WEBHOOK_URL` para o endereço e acrescente `signer` e `consent` ao envio; preencher a ficha e clicar em "Assinar procuração"
 - [ ] 5.2 Conferir no painel do ZapSign sandbox o documento criado e, depois de assinar, o PDF assinado no registro do CRM
