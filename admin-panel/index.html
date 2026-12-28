@@ -1037,6 +1037,65 @@
                             <label class="text-sm block mb-2">Enviar PDF <input type="file" accept="application/pdf,.pdf" @change="esignUpload" class="block" data-field="document"></label>
                             <button v-if="esign.doc.configured" @click="esignRemoveDocument" class="text-red-700 hover:underline text-sm" data-action="esign-remove-doc">Remover documento</button>
                         </div>
+                        <div class="border rounded p-3 mb-3" data-testid="esign-automations">
+                            <h3 class="font-semibold mb-2">Automações da assinatura</h3>
+                            <p class="text-xs text-gray-500 mb-2">O que acontece quando um documento é assinado, recusado ou expira, e lembretes para quem não assinou. Cada mudança dispara cada automação uma vez só.</p>
+                            <p v-if="esign.auto.loaded && !esign.auto.email_ready" class="text-xs text-red-700 mb-2" data-testid="esign-auto-smtp">O servidor ainda não tem e-mail configurado (SMTP_HOST e SMTP_FROM_EMAIL em /etc/superserver/edge.env). Automações de e-mail e lembretes vão falhar até lá.</p>
+                            <ul class="text-sm mb-2">
+                                <li v-for="a in esign.auto.list" :key="a.id" class="flex gap-2 items-center py-1" data-testid="esign-auto-row">
+                                    <span class="font-medium">{{ esignAutoText(a) }}</span>
+                                    <label class="text-xs"><input type="checkbox" :checked="a.enabled" @change="esignAutoToggle(a)" data-action="esign-auto-toggle"> ativa</label>
+                                    <button @click="esignAutoRemove(a)" class="text-red-700 hover:underline text-xs" data-action="esign-auto-remove">Remover</button>
+                                </li>
+                                <li v-if="!esign.auto.list.length" class="text-gray-500">Nenhuma automação ainda.</li>
+                            </ul>
+                            <details class="text-sm">
+                                <summary class="cursor-pointer">Nova automação</summary>
+                                <div class="grid gap-2 mt-2">
+                                    <select v-model="esign.auto.form.kind" class="border rounded px-2 py-1" data-field="auto-kind">
+                                        <option value="signed|email">Quando assinado: avisar por e-mail</option>
+                                        <option value="refused|email">Quando recusado: avisar por e-mail</option>
+                                        <option value="signed|stage">Quando assinado: mudar a ficha</option>
+                                        <option value="refused|stage">Quando recusado: mudar a ficha</option>
+                                        <option value="expired|stage">Quando expirar: mudar a ficha</option>
+                                        <option value="signed|call">Quando assinado: chamar o meu endereço (próximo passo)</option>
+                                        <option value="refused|call">Quando recusado: chamar o meu endereço</option>
+                                        <option value="pending|reminder">Lembrar quem não assinou</option>
+                                    </select>
+                                    <template v-if="esign.auto.form.kind.endsWith('|email')">
+                                        <label><input type="checkbox" v-model="esign.auto.form.signer" data-field="auto-signer"> Avisar quem assinou</label>
+                                        <label><input type="checkbox" v-model="esign.auto.form.office" data-field="auto-office"> Avisar o escritório</label>
+                                        <input v-if="esign.auto.form.office" v-model="esign.auto.form.officeEmail" placeholder="e-mail do escritório" class="border rounded px-2 py-1" data-field="auto-office-email">
+                                    </template>
+                                    <template v-if="esign.auto.form.kind.endsWith('|stage')">
+                                        <select v-model="esign.auto.form.status" class="border rounded px-2 py-1" data-field="auto-status">
+                                            <option value="">Não mudar a etapa</option>
+                                            <option value="contacted">Etapa: contatado</option>
+                                            <option value="qualified">Etapa: qualificado</option>
+                                            <option value="won">Etapa: ganho</option>
+                                        </select>
+                                        <input v-model="esign.auto.form.tag" placeholder="etiqueta (ex.: procuracao-assinada)" class="border rounded px-2 py-1" data-field="auto-tag">
+                                        <p class="text-xs text-gray-500">A etapa só avança (nunca volta) e fichas perdidas ou arquivadas não mudam.</p>
+                                    </template>
+                                    <template v-if="esign.auto.form.kind.endsWith('|call')">
+                                        <input v-model="esign.auto.form.url" placeholder="https://seu-sistema.example/assinou" class="border rounded px-2 py-1" data-field="auto-url">
+                                        <p class="text-xs text-gray-500">Recebe um POST com só identificadores (site, ficha, pedido, estado) e o cabeçalho <code>X-Signature: sha256=…</code>, o HMAC-SHA256 do corpo com o segredo: <code class="select-all" data-testid="esign-auto-secret">{{ esign.auto.secret }}</code>. Os dados da ficha você busca pela API do CRM.</p>
+                                    </template>
+                                    <template v-if="esign.auto.form.kind.endsWith('|reminder')">
+                                        <label>Lembrar depois de <input type="number" min="1" max="30" v-model.number="esign.auto.form.days" class="border rounded px-2 py-1 w-20" data-field="auto-days"> dia(s), no máximo <input type="number" min="1" max="5" v-model.number="esign.auto.form.max" class="border rounded px-2 py-1 w-20" data-field="auto-max"> vez(es)</label>
+                                        <p class="text-xs text-gray-500">O lembrete vai por e-mail ao assinante, com o link de assinatura e um link para não receber mais.</p>
+                                    </template>
+                                    <button @click="esignAutoAdd" class="bg-blue-600 hover:bg-blue-800 text-white py-1 px-3 rounded justify-self-start" data-action="esign-auto-add">Salvar automação</button>
+                                </div>
+                            </details>
+                            <details class="text-sm mt-2" @toggle="esignAutoRuns">
+                                <summary class="cursor-pointer">Últimas execuções</summary>
+                                <ul class="text-xs mt-1" data-testid="esign-auto-runs">
+                                    <li v-for="r in esign.auto.runs" :key="r.request + r.automation + r.event">{{ new Date(r.at * 1000).toLocaleString('pt-BR') }} · {{ r.action }} ({{ r.event }}) · {{ r.outcome }} · pedido <code>{{ r.request.slice(0, 8) }}</code></li>
+                                    <li v-if="!esign.auto.runs.length" class="text-gray-500">Nada executado ainda.</li>
+                                </ul>
+                            </details>
+                        </div>
                         <div class="border rounded p-3 mb-3" data-testid="esign-templates">
                             <h3 class="font-semibold mb-2">Modelos de documento</h3>
                             <p class="text-xs text-gray-500 mb-2">Um modelo é um Word com marcadores <code v-pre>{{CAMPO}}</code> e a lista de campos. Para usar em uma página, coloque <code>&lt;div data-esign-template="ID"&gt;&lt;/div&gt;</code> e <code>&lt;script src="esign-form.js" defer&gt;&lt;/script&gt;</code> nela (o formulário se monta sozinho).</p>
@@ -2231,7 +2290,7 @@ const app = createApp({
         // E-signature (openspec: add-e-signature-providers, group 5). The token is write-only: the API never returns it.
         const esignProviders = [['zapsign', 'ZapSign'], ['clicksign', 'Clicksign'], ['d4sign', 'D4Sign'], ['autentique', 'Autentique'], ['docusign', 'DocuSign'], ['govbr', 'gov.br (manual)']]
         const esignStates = { pending: 'Aguardando assinatura', signed: 'Assinado', refused: 'Recusado', expired: 'Expirado', error: 'Erro' }
-        const esign = reactive({ templates: [], library: [], libraryPick: '', newTpl: { name: '', fields: '', docx_b64: '' }, cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', integrationKey: '', userId: '', accountId: '', privateKey: '', pages: 'index.html' } })
+        const esign = reactive({ auto: { loaded: false, list: [], runs: [], secret: '', email_ready: false, form: { kind: 'signed|email', signer: true, office: false, officeEmail: '', status: '', tag: '', url: '', days: 3, max: 2 } }, templates: [], library: [], libraryPick: '', newTpl: { name: '', fields: '', docx_b64: '' }, cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', integrationKey: '', userId: '', accountId: '', privateKey: '', pages: 'index.html' } })
         const esignOrigin = () => window.location.origin
         const loadEsign = async () => {
             if (!crm.site) return
@@ -2244,9 +2303,41 @@ const app = createApp({
                 esign.form.token = ''; esign.form.cryptKey = ''; esign.form.privateKey = ''
             } else handleFailure(cfg)
             if (doc.ok) esign.doc = doc.data
+            const auto = await api(base + '/automations')
+            if (auto.ok) { esign.auto.list = auto.data.automations || []; esign.auto.secret = auto.data.call_secret || ''; esign.auto.email_ready = !!auto.data.email_ready; esign.auto.loaded = true }
             const [tpls, lib] = await Promise.all([api(base + '/templates'), api(base + '/templates/library')])
             if (tpls.ok) esign.templates = tpls.data.templates || []
             if (lib.ok) esign.library = lib.data.templates || []
+        }
+        const esignAutoText = (a) => {
+            const ev = { signed: 'Quando assinado', refused: 'Quando recusado', expired: 'Quando expirar', pending: 'Se não assinar' }[a.event] || a.event
+            const p = a.params || {}
+            if (a.action === 'email') return ev + ': e-mail para ' + (p.to || []).map(x => x === 'signer' ? 'o assinante' : 'o escritório (' + p.office_email + ')').join(' e ')
+            if (a.action === 'stage') return ev + ': ficha' + (p.status ? ' → ' + p.status : '') + (p.tag ? ' + etiqueta ' + p.tag : '')
+            if (a.action === 'call') return ev + ': chamar ' + p.url
+            return ev + ': lembrete após ' + p.after_days + ' dia(s), até ' + p.max + ' vez(es)'
+        }
+        const esignAutoAdd = async () => {
+            const f = esign.auto.form, [event, action] = f.kind.split('|')
+            const params = action === 'email' ? { to: [f.signer ? 'signer' : null, f.office ? 'office' : null].filter(Boolean), office_email: f.office ? f.officeEmail.trim() : undefined }
+                : action === 'stage' ? { status: f.status || undefined, tag: f.tag.trim() || undefined }
+                : action === 'call' ? { url: f.url.trim() } : { after_days: f.days, max: f.max }
+            const result = await api('/api/sites/' + crm.site + '/crm/esign/automations', { method: 'POST', body: JSON.stringify({ event, action, params }) })
+            if (result.ok) { notify('Automação salva.'); await loadEsign() } else handleFailure(result)
+        }
+        const esignAutoToggle = async (a) => {
+            const result = await api('/api/sites/' + crm.site + '/crm/esign/automations/' + a.id, { method: 'PUT', body: JSON.stringify({ enabled: !a.enabled }) })
+            if (result.ok) await loadEsign(); else handleFailure(result)
+        }
+        const esignAutoRemove = async (a) => {
+            if (!window.confirm('Remover esta automação?')) return
+            const result = await api('/api/sites/' + crm.site + '/crm/esign/automations/' + a.id, { method: 'DELETE' })
+            if (result.ok) await loadEsign(); else handleFailure(result)
+        }
+        const esignAutoRuns = async (event) => {
+            if (!event.target.open) return
+            const result = await api('/api/sites/' + crm.site + '/crm/esign/automations/runs')
+            if (result.ok) esign.auto.runs = result.data.runs || []
         }
         const esignTplError = (result) => {
             const d = result.data && result.data.detail
@@ -2592,7 +2683,7 @@ const app = createApp({
             editor, editorUnavailable, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
             adminReview, resolveReferral,
-            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignTplFromLibrary, esignTplFile, esignTplUpload, esignTplRemove, esignWebhookResult, esignRegisterWebhook, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
+            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignAutoText, esignAutoAdd, esignAutoToggle, esignAutoRemove, esignAutoRuns, esignTplFromLibrary, esignTplFile, esignTplUpload, esignTplRemove, esignWebhookResult, esignRegisterWebhook, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
             crmToggle, crmCreateForm, crmTriagemMissing, crmCreateTriagem, crmSize, crmDownload, crmSaveForm, crmDeleteForm, crmErase, crmVerifyChain, crmRotateMaster,
             affiliate, adminAff, applyAffiliate, decideAffiliate, closeAffiliateMonth, payAffiliate,
             trackingForm, trackingEnabled, seoPages, saveTracking, saveSeoPages,

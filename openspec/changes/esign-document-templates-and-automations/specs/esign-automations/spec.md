@@ -34,11 +34,11 @@ Quando o dono configurar credenciais de um serviço de WhatsApp, a plataforma SH
 - **THEN** o painel recusa a configuração e explica o que falta
 
 ### Requirement: Move the Record to a Stage
-A plataforma SHALL permitir configurar uma etapa da ficha (o campo `status` do CRM) para cada evento, por exemplo "procuração assinada". A mudança SHALL gravar o audit com a etapa anterior e a nova, e SHALL NOT sobrescrever uma etapa mais avançada escolhida pelo dono.
+A plataforma SHALL permitir configurar, para cada evento, a mudança da etapa da ficha (`contacted`, `qualified` ou `won`) e/ou uma etiqueta livre, por exemplo `procuracao-assinada`. A mudança SHALL gravar o audit com a etapa anterior e a nova, SHALL só avançar a etapa, e SHALL NOT alterar fichas `lost` ou `archived` nem sobrescrever uma etapa mais avançada escolhida pelo dono.
 
 #### Scenario: Stage changes on signature
-- **WHEN** o pedido é assinado e a regra define a etapa "procuração assinada"
-- **THEN** a ficha passa a essa etapa e o audit registra a mudança
+- **WHEN** o pedido é assinado e a regra define a etapa `qualified` e a etiqueta `procuracao-assinada`
+- **THEN** a ficha passa a essa etapa, recebe a etiqueta e o audit registra a mudança
 
 #### Scenario: Owner already advanced the record
 - **WHEN** o dono já moveu a ficha para uma etapa posterior à configurada

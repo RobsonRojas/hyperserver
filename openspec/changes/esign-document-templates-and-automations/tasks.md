@@ -1,8 +1,8 @@
 ## 1. Preparação
 
 - [x] 1.1 Medir o que a página do Desmultado envia hoje e quais limites de corpo a rota `/document` aplica (8 MB), para fixar os novos limites de anexo (resultado: o corpo global de 8 MB não cabe Word + fotos; a rota `/document` passa a aceitar até 32 MB, as demais seguem em 8 MB; anexos: até 5, 8 MB cada, 20 MB no total; a página reduz fotos a JPEG de no máximo 1600 px antes de enviar)
-- [ ] 1.2 Confirmar como o `status` da ficha é validado e listado no CRM, e como representar a ordem das etapas
-- [ ] 1.3 Extrair o envio de SMTP da recuperação de conta para um módulo `mailer` reutilizável, sem mudar o comportamento atual (teste de regressão)
+- [x] 1.2 Confirmar como o `status` da ficha é validado e listado no CRM, e como representar a ordem das etapas (o `status` da ficha é uma lista fixa (new, contacted, qualified, won, lost, archived); "procuração assinada" é a etiqueta, não uma etapa nova)
+- [x] 1.3 Extrair o envio de SMTP da recuperação de conta para um módulo `mailer` reutilizável, sem mudar o comportamento atual (teste de regressão) (o envio por SMTP já era o `mailer.py` do motor, chamado como processo; não foi preciso extrair nada, só reaproveitá-lo)
 
 ## 2. Anexos do visitante no CRM
 
@@ -23,9 +23,9 @@
 
 ## 4. Automações: base
 
-- [ ] 4.1 Tabelas `esign_automations` e `esign_automation_runs` (execução única por pedido, ação e evento)
-- [ ] 4.2 Gancho após `Move::Changed` (webhook e conferência), com as ações na fila de tarefas e falha isolada
-- [ ] 4.3 Painel: configurar automações por evento e ver o histórico por pedido
+- [x] 4.1 Tabelas `esign_automations` e `esign_automation_runs` (execução única por pedido, ação e evento)
+- [x] 4.2 Gancho após `Move::Changed` (webhook e conferência), com as ações na fila de tarefas e falha isolada (depois da resposta ao provedor no webhook, e dentro da conferência periódica; falha de uma ação não para as outras)
+- [x] 4.3 Painel: configurar automações por evento e ver o histórico por pedido
 
 - [x] 4.4 Verificar na documentação e no sandbox do ZapSign: como cadastrar o webhook, se há assinatura ou segredo no aviso, quais eventos existem (assinado, recusado) e se o corpo traz o identificador do documento
 - [ ] 4.5 Diagnosticar por que o webhook do `desmultado-teste-u2` não chegou (cadastro no painel do ZapSign, URL alcançável de fora, resposta do servidor) com o registro novo das entregas
@@ -45,11 +45,11 @@
 
 ## 6. Automações: ações
 
-- [ ] 6.1 E-mail ao assinante e ao escritório (assinado e recusado), com conteúdo mínimo e audit do resultado
-- [ ] 6.2 Mudança de etapa da ficha, sem voltar atrás, com audit da etapa anterior e nova
-- [ ] 6.3 Chamada de saída assinada (HMAC) com validação anti-SSRF na gravação e no envio, sem redirecionamento, com repetições limitadas
-- [ ] 6.4 Guardar o `sign_url` cifrado; lembretes na conferência (intervalo, máximo, parada, descadastro)
-- [ ] 6.5 Testes: execução única com webhook e conferência juntos, falha de uma ação, nenhum dado pessoal em e-mail ou chamada, IPs privados recusados
+- [x] 6.1 E-mail ao assinante e ao escritório (assinado e recusado), com conteúdo mínimo e audit do resultado
+- [x] 6.2 Mudança de etapa da ficha, sem voltar atrás, com audit da etapa anterior e nova (a etapa só avança entre contatado, qualificado e ganho; perdido e arquivado nunca mudam; mais uma etiqueta livre)
+- [x] 6.3 Chamada de saída assinada (HMAC) com validação anti-SSRF na gravação e no envio, sem redirecionamento, com repetições limitadas (três tentativas, e sem repetir quando o receptor responde 4xx)
+- [x] 6.4 Guardar o `sign_url` cifrado; lembretes na conferência (intervalo, máximo, parada, descadastro)
+- [x] 6.5 Testes: execução única com webhook e conferência juntos, falha de uma ação, nenhum dado pessoal em e-mail ou chamada, IPs privados recusados (o bloqueio de endereços de rede interna usa a mesma checagem do importador de sites; ela fica desligada nos testes locais (modo de laboratório), então a recusa de IP privado não é exercida pelos testes de ponta a ponta)
 
 ## 7. WhatsApp (opcional)
 

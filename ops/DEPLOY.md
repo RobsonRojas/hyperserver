@@ -601,3 +601,15 @@ edita. O formulário se monta sozinho, preenche o Word no navegador (sem bibliot
 para `/api/esign/<domínio>/document`. `data-esign-files` é opcional: os arquivos escolhidos vão para a ficha no CRM e nunca ao provedor.
 Tabelas novas: `esign_templates`, `esign_webhook_stats` (migrações 039 e 040). Variável nova: `ESIGN_PAGE_MAX_BODY_BYTES` (corpo máximo
 da rota `/document`, 32 MiB por padrão; as outras rotas seguem em `EDGE_MAX_BODY_BYTES`).
+
+## Automações da assinatura (e-mail, etapa da ficha, próximo passo, lembretes)
+
+O dono configura no CRM (Assinatura > Automações da assinatura): ao assinar, recusar ou expirar, avisar por e-mail (assinante e/ou escritório),
+mover a ficha (etapa só avança + etiqueta), chamar um endereço dele (POST assinado com HMAC-SHA256 em `X-Signature`, só com identificadores) e,
+para quem não assinou, lembretes por e-mail com intervalo e máximo. Cada mudança de estado dispara cada automação uma única vez (tabela
+`esign_automation_runs`), venha ela do webhook ou da conferência periódica. Tabelas: `esign_automations`, `esign_automation_runs` e quatro colunas
+novas em `esign_requests` (migração 041).
+
+**Pré-requisito para e-mail e lembretes:** o servidor precisa de SMTP em `/etc/superserver/edge.env`: `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`,
+`SMTP_PASSWORD`, `SMTP_FROM_EMAIL` (veja `.env.example`) e de `EDGE_PUBLIC_HOST` (usado no link de descadastro do lembrete). Sem SMTP as automações de
+e-mail ficam registradas como `failed: smtp not configured` e o painel mostra o aviso; as demais ações não dependem dele.

@@ -16,6 +16,7 @@ import shutil as _shutil
 import subprocess
 import shutil
 import tempfile
+import socketserver
 import threading
 import time
 import unittest
@@ -77,6 +78,69 @@ class Stub(BaseHTTPRequestHandler):
             return self._send(404, {})
         signers = [{"status": "refused" if doc in Stub.refused_signer else "new"}]
         self._send(200, {"status": Stub.docs[doc], "signers": signers, "signed_file": f"http://127.0.0.1:{STUB_PORT}/files/{doc}.pdf"})
+
+
+class FakeSmtp(socketserver.ThreadingTCPServer):
+    """Takes every message and keeps it, so a test can read what an automation e-mailed."""
+    allow_reuse_address = True
+    daemon_threads = True
+    mails: list = []
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            w = lambda t: self.wfile.write((t + "\r\n").encode())
+            w("220 fake")
+            mail = {"to": [], "data": ""}
+            while True:
+                line = self.rfile.readline().decode(errors="replace")
+                if not line:
+                    return
+                cmd = line[:4].upper()
+                if cmd in ("EHLO", "HELO"):
+                    w("250 fake")
+                elif cmd == "MAIL":
+                    w("250 ok")
+                elif cmd == "RCPT":
+                    mail["to"].append(line.split(":", 1)[1].strip().strip("<>"))
+                    w("250 ok")
+                elif cmd == "DATA":
+                    w("354 go")
+                    chunks = []
+                    while True:
+                        row = self.rfile.readline().decode(errors="replace")
+                        if row in (".\r\n", ".\n", ""):
+                            break
+                        chunks.append(row)
+                    import email
+                    from email import policy
+                    parsed = email.message_from_string("".join(chunks), policy=policy.default)
+                    body = parsed.get_body(preferencelist=("plain",))
+                    mail["data"] = "Subject: " + str(parsed["Subject"]) + "\n" + (body.get_content() if body else "")
+                    FakeSmtp.mails.append(dict(mail))
+                    mail = {"to": [], "data": ""}
+                    w("250 queued")
+                elif cmd == "QUIT":
+                    w("221 bye")
+                    return
+                else:
+                    w("250 ok")
+
+
+class Receiver(BaseHTTPRequestHandler):
+    """The owner's address for the 'next step' call: keeps what it gets and answers with the status the test chose."""
+    calls: list = []
+    statuses: list = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        Receiver.calls.append({"body": self.rfile.read(n), "sig": self.headers.get("X-Signature", "")})
+        code = Receiver.statuses.pop(0) if Receiver.statuses else 200
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
 
 CLICK_TOKEN = "ck-LIVE-TOKEN-" + "q1w2e3"
@@ -307,6 +371,8 @@ class AuStub(BaseHTTPRequestHandler):
 
 DS_TOKEN = "ds-LIVE-TOKEN-" + "p4o3i2"
 DS_STUB_PORT = int(os.environ.get("TEST_ESIGN_DS_STUB_PORT", "18575"))
+SMTP_FAKE_PORT = int(os.environ.get("TEST_ESIGN_SMTP_PORT", "18578"))
+RECEIVER_PORT = int(os.environ.get("TEST_ESIGN_RECEIVER_PORT", "18579"))
 DS_INTEGRATION = "11111111-1111-4111-8111-111111111111"
 DS_USER = "22222222-2222-4222-8222-222222222222"
 DS_ACCOUNT = "33333333-3333-4333-8333-333333333333"
@@ -462,9 +528,13 @@ class EsignTests(CrmBase):
         threading.Thread(target=cls.au_stub.serve_forever, daemon=True).start()
         cls.ds_stub = HTTPServer(("127.0.0.1", DS_STUB_PORT), DsStub)
         threading.Thread(target=cls.ds_stub.serve_forever, daemon=True).start()
+        cls.smtp = FakeSmtp(("127.0.0.1", SMTP_FAKE_PORT), FakeSmtp.Handler)
+        threading.Thread(target=cls.smtp.serve_forever, daemon=True).start()
+        cls.receiver = HTTPServer(("127.0.0.1", RECEIVER_PORT), Receiver)
+        threading.Thread(target=cls.receiver.serve_forever, daemon=True).start()
         cls.workdir = tempfile.mkdtemp(prefix="esign-")
         cls.log = os.path.join(cls.workdir, "edge.log")
-        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_API_BASE_DOCUSIGN": f"http://127.0.0.1:{DS_STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "LEAD_RETENTION_INTERVAL_SECONDS": "3600", "ESIGN_SITE_HOURLY": "5", "CRM_SITE_STORAGE_BYTES": "9000000", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
+        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_API_BASE_DOCUSIGN": f"http://127.0.0.1:{DS_STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "LEAD_RETENTION_INTERVAL_SECONDS": "3600", "ESIGN_SITE_HOURLY": "5", "CRM_SITE_STORAGE_BYTES": "9000000", "SMTP_HOST": "127.0.0.1", "SMTP_PORT": str(SMTP_FAKE_PORT), "SMTP_TLS": "none", "SMTP_FROM_EMAIL": "assinaturas@example.test", "EDGE_PUBLIC_HOST": "plataforma.example.test", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
         cls.addClassCleanup(stop_edge, cls.proc)
         _, login = call("POST", "/api/login", {"username": ADMIN[0], "password": ADMIN[1]}, port=PORT)
         cls.admin = login["token"]
@@ -476,6 +546,8 @@ class EsignTests(CrmBase):
         cls.d4_stub.shutdown()
         cls.au_stub.shutdown()
         cls.ds_stub.shutdown()
+        cls.smtp.shutdown()
+        cls.receiver.shutdown()
         stop_edge(cls.proc)
         for domain in cls.domains:
             shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
@@ -2359,6 +2431,232 @@ class EsignTests(CrmBase):
         self.assertIn("Empresa Exemplo, inscrito(a) sob o nº 11.222.333/0001-81, com endereço em Av. Central, 100", text)   # the natural person's fields left no trace
         self.assertEqual(Stub.last_body["signers"][0]["name"], "Carlos Diretor")                    # no NOME field applies to a company: the form asks for the signer
         self.assertEqual(self.rows("SELECT field_key, kind FROM crm_attachments WHERE site_domain = ?", (domain,)), [("cnh", "pdf")])
+
+    # ---- automations (esign-document-templates-and-automations, 4 and 6) ----
+
+    def auto_url(self, domain, tail=""):
+        return f"/api/sites/{domain}/crm/esign/automations{tail}"
+
+    def add_auto(self, token, domain, event, action, params, expect=201):
+        status, data = call("POST", self.auto_url(domain), {"event": event, "action": action, "params": params}, token, port=PORT)
+        self.assertEqual(status, expect, data)
+        return data.get("id")
+
+    def page_request(self, domain, **over):
+        status, data = self.visitor(domain, "POST", "document", self.page_body(**over))
+        self.assertEqual(status, 201, data)
+        return data["sign_url"].rsplit("/", 1)[1]
+
+    def settle(self, domain, state, seconds=20):
+        deadline = time.time() + seconds
+        while time.time() < deadline and self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain,))[-1] != (state, 0):
+            time.sleep(0.3)
+
+    def wait_runs(self, domain, count, seconds=15):
+        deadline = time.time() + seconds
+        while time.time() < deadline and len([r for r in self.runs(domain) if r[2] != "running"]) < count:
+            time.sleep(0.3)
+
+    def runs(self, domain):
+        return self.rows("SELECT action, event, outcome FROM esign_automation_runs WHERE site_domain = ? ORDER BY action", (domain,))
+
+    def test_151_automations_are_validated_audited_and_only_the_owners(self):
+        token, domain = self.page_site()
+        other, _ = self.page_site()
+        self.add_auto(token, domain, "signed", "email", {"to": []}, 422)
+        self.add_auto(token, domain, "signed", "email", {"to": ["office"], "office_email": "not-an-address"}, 422)
+        self.add_auto(token, domain, "pending", "email", {"to": ["signer"]}, 422)
+        self.add_auto(token, domain, "signed", "stage", {"status": "lost"}, 422)                      # lost/archived are never set by an automation
+        self.add_auto(token, domain, "signed", "stage", {"tag": "Bad Tag"}, 422)
+        self.add_auto(token, domain, "signed", "stage", {}, 422)
+        self.add_auto(token, domain, "signed", "call", {"url": "ftp://x.example/a"}, 422)
+        self.add_auto(token, domain, "signed", "call", {"url": "https://"}, 422)
+        self.add_auto(token, domain, "signed", "reminder", {"after_days": 3, "max": 1}, 422)         # a reminder belongs to the pending event
+        self.add_auto(token, domain, "pending", "reminder", {"after_days": 0, "max": 1}, 422)
+        self.add_auto(token, domain, "pending", "reminder", {"after_days": 3, "max": 9}, 422)
+        self.add_auto(token, domain, "bogus", "email", {"to": ["signer"]}, 422)
+        a = self.add_auto(token, domain, "signed", "email", {"to": ["signer", "office"], "office_email": "escritorio@example.test"})
+        self.add_auto(token, domain, "pending", "reminder", {"after_days": 3, "max": 2})
+        self.add_auto(token, domain, "pending", "reminder", {"after_days": 5, "max": 1}, 409)         # one reminder per site
+        status, data = call("GET", self.auto_url(domain), token=token, port=PORT)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(len(data["automations"]), 2)
+        self.assertTrue(data["email_ready"])
+        self.assertEqual(len(data["call_secret"]), 40)
+        self.assertEqual(call("PUT", self.auto_url(domain, "/" + a), {"enabled": False}, token, port=PORT)[0], 200)
+        self.assertFalse([x for x in call("GET", self.auto_url(domain), token=token, port=PORT)[1]["automations"] if x["id"] == a][0]["enabled"])
+        self.assertIn(call("GET", self.auto_url(domain), token=other, port=PORT)[0], (403, 404))
+        self.assertIn(call("DELETE", self.auto_url(domain, "/" + a), token=other, port=PORT)[0], (403, 404))
+        self.assertEqual(call("DELETE", self.auto_url(domain, "/" + a), token=token, port=PORT)[0], 200)
+        audit = [r[0] for r in self.rows("SELECT outcome FROM crm_audit WHERE site = ? AND action = 'esign_automation_config' ORDER BY id", (domain,))]
+        self.assertEqual(audit, ["created", "created", "updated", "removed"])
+
+    def test_152_when_the_request_is_signed_the_signer_and_the_office_are_told_once_and_the_record_moves_forward(self):
+        token, domain = self.page_site()
+        FakeSmtp.mails.clear()
+        self.add_auto(token, domain, "signed", "email", {"to": ["signer", "office"], "office_email": "escritorio@example.test"})
+        self.add_auto(token, domain, "signed", "stage", {"status": "qualified", "tag": "procuracao-assinada"})
+        doc = self.page_request(domain, dados={"cpf": "529.982.247-25"})
+        Stub.docs[doc] = "signed"
+        self.assertEqual(self.webhook(domain, doc)[0], 200)
+        self.assertEqual(self.webhook(domain, doc)[0], 200)                                           # a repeated delivery
+        self.settle(domain, "signed")
+        time.sleep(4)                                                                                  # the periodic check (3 s here) sees the signed request too
+        recipients = sorted(t for m in FakeSmtp.mails for t in m["to"])
+        self.assertEqual(recipients, ["escritorio@example.test", "maria@example.com"])                 # once each, whoever noticed the change
+        everything = "".join(m["data"] for m in FakeSmtp.mails)
+        self.assertIn("Procuração - Maria", everything)
+        self.assertNotIn("529.982.247-25", everything)
+        self.assertNotIn("sign_url", everything)
+        status, rec = self.rows("SELECT status, tags FROM crm_records WHERE site_domain = ? AND form_id = 'esign'", (domain,))[0], None
+        self.assertEqual(status, ("qualified", "procuracao-assinada"))
+        self.assertEqual(self.runs(domain), [("email", "signed", "ok"), ("stage", "signed", "ok")])
+        edits = [r[0] for r in self.rows("SELECT detail FROM crm_audit WHERE site = ? AND action = 'crm_edit'", (domain,))]
+        self.assertEqual(len(edits), 1)
+        self.assertIn("status=new>qualified", edits[0])
+
+    def test_153_a_refusal_runs_only_the_refusal_automations_and_the_stage_never_goes_back_or_leaves_lost(self):
+        token, domain = self.page_site()
+        FakeSmtp.mails.clear()
+        self.add_auto(token, domain, "refused", "email", {"to": ["office"], "office_email": "escritorio@example.test"})
+        self.add_auto(token, domain, "signed", "email", {"to": ["signer"]})
+        self.add_auto(token, domain, "refused", "stage", {"status": "contacted"})
+        doc = self.page_request(domain)
+        conn = self.db()
+        conn.execute("UPDATE crm_records SET status = 'qualified' WHERE site_domain = ?", (domain,))      # the owner already moved it further
+        conn.commit(); conn.close()
+        Stub.docs[doc] = "refused"
+        self.assertEqual(self.webhook(domain, doc)[0], 200)
+        self.settle(domain, "refused")
+        self.wait_runs(domain, 2)
+        self.assertEqual([m["to"] for m in FakeSmtp.mails], [["escritorio@example.test"]])
+        self.assertIn("recusado", FakeSmtp.mails[0]["data"])
+        self.assertEqual(self.rows("SELECT status FROM crm_records WHERE site_domain = ?", (domain,))[0][0], "qualified")
+        doc2 = self.page_request(domain)
+        conn = self.db()
+        conn.execute("UPDATE crm_records SET status = 'lost' WHERE site_domain = ? AND id IN (SELECT record_id FROM esign_requests WHERE external_id = ?)", (domain, doc2))
+        conn.commit(); conn.close()
+        Stub.docs[doc2] = "refused"
+        self.webhook(domain, doc2)
+        self.settle(domain, "refused")
+        self.wait_runs(domain, 4)
+        self.assertEqual({r[0] for r in self.rows("SELECT status FROM crm_records WHERE site_domain = ?", (domain,))}, {"qualified", "lost"})
+
+    def test_154_the_next_step_is_called_with_a_signature_and_only_identifiers(self):
+        token, domain = self.page_site()
+        Receiver.calls.clear(); Receiver.statuses[:] = [503]
+        self.add_auto(token, domain, "signed", "call", {"url": f"http://127.0.0.1:{RECEIVER_PORT}/proximo"})
+        secret = call("GET", self.auto_url(domain), token=token, port=PORT)[1]["call_secret"]
+        doc = self.page_request(domain, dados={"cpf": "529.982.247-25", "nome": "Maria Souza"})
+        Stub.docs[doc] = "signed"
+        self.assertEqual(self.webhook(domain, doc)[0], 200)
+        deadline = time.time() + 15
+        while time.time() < deadline and len(Receiver.calls) < 2:
+            time.sleep(0.3)
+        self.assertEqual(len(Receiver.calls), 2)                                                       # the first try got 503, the second 200
+        import hashlib
+        import hmac
+        got = Receiver.calls[-1]
+        self.assertEqual(got["sig"], "sha256=" + hmac.new(secret.encode(), got["body"], hashlib.sha256).hexdigest())
+        body = json.loads(got["body"])
+        self.assertEqual(sorted(body), ["at", "event", "record", "request", "site", "state"])
+        self.assertEqual((body["event"], body["state"], body["site"]), ("signed", "signed", domain))
+        self.assertNotIn(b"529.982", got["body"]); self.assertNotIn(b"Maria", got["body"])
+        self.settle(domain, "signed")
+        deadline = time.time() + 10
+        while time.time() < deadline and self.runs(domain) != [("call", "signed", "ok")]:
+            time.sleep(0.3)
+        self.assertEqual(self.runs(domain), [("call", "signed", "ok")])
+
+    def test_155_a_receiver_that_refuses_is_not_retried_and_one_failing_action_does_not_stop_the_others(self):
+        token, domain = self.page_site()
+        Receiver.calls.clear(); Receiver.statuses[:] = [404]
+        FakeSmtp.mails.clear()
+        self.add_auto(token, domain, "signed", "call", {"url": f"http://127.0.0.1:{RECEIVER_PORT}/nada"})
+        self.add_auto(token, domain, "signed", "stage", {"tag": "assinado"})
+        doc = self.page_request(domain)
+        Stub.docs[doc] = "signed"
+        self.webhook(domain, doc)
+        self.settle(domain, "signed")
+        deadline = time.time() + 10
+        while time.time() < deadline and len(self.runs(domain)) < 2:
+            time.sleep(0.3)
+        self.assertEqual(len(Receiver.calls), 1)
+        self.assertEqual(self.runs(domain), [("call", "signed", "failed: receiver answered 404"), ("stage", "signed", "ok")])
+        self.assertEqual(self.rows("SELECT tags FROM crm_records WHERE site_domain = ?", (domain,))[0][0], "assinado")
+        self.assertEqual(len(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ? AND field_key = 'esign'", (domain,))), 1)   # the signed PDF was stored all the same
+
+    def test_156_a_reminder_goes_after_the_wait_up_to_the_maximum_and_stops_when_signed_or_unsubscribed(self):
+        token, domain = self.page_site()
+        FakeSmtp.mails.clear()
+        self.add_auto(token, domain, "pending", "reminder", {"after_days": 1, "max": 2})
+        doc = self.page_request(domain)
+        other = self.page_request(domain, signer={"name": "Joao Lima", "email": "joao@example.test"})
+        def age(days):
+            conn = self.db()
+            conn.execute("UPDATE esign_requests SET created_epoch = created_epoch - ?, last_reminder_epoch = CASE WHEN last_reminder_epoch > 0 THEN last_reminder_epoch - ? ELSE 0 END WHERE site_domain = ?", (days * 86400, days * 86400, domain))
+            conn.commit(); conn.close()
+        def sent():
+            return sorted(t for m in FakeSmtp.mails for t in m["to"])
+        time.sleep(4)
+        self.assertEqual(sent(), [])                                                                    # nothing is due yet
+        age(2)
+        deadline = time.time() + 15
+        while time.time() < deadline and len(sent()) < 2:
+            time.sleep(0.3)
+        self.assertEqual(sent(), ["joao@example.test", "maria@example.com"])
+        text = "".join(m["data"] for m in FakeSmtp.mails)
+        self.assertRegex(text, r"https://app\.zapsign\.example/sign/doc\d+")                          # the signing link comes along
+        link = re.search(r"https://plataforma\.example\.test(/api/esign/[^\s]+/unsubscribe\.[0-9a-f]+\.[0-9a-f]+)", text)
+        self.assertTrue(link, text)
+        # Joao unsubscribes; Maria signs: neither gets the second reminder, whatever time passes
+        unsub = [m for m in FakeSmtp.mails if "joao@example.test" in m["to"]][0]["data"]
+        path = re.search(r"https://plataforma\.example\.test(/api/esign/[^\s]+/unsubscribe\.[0-9a-f]+\.[0-9a-f]+)", unsub).group(1)
+        status, _, page = raw_call("GET", path, port=PORT)                                              # an e-mail link carries no Origin
+        self.assertEqual(status, 200)
+        self.assertIn("Lembretes cancelados", page)
+        self.assertEqual(raw_call("GET", path[:-3] + "000", port=PORT)[0], 404)                         # a forged link does nothing
+        Stub.docs[doc] = "signed"
+        self.webhook(domain, doc)
+        self.settle(domain, "signed")
+        FakeSmtp.mails.clear()
+        age(2)
+        time.sleep(5)
+        self.assertEqual(sent(), [])
+        self.assertEqual(self.rows("SELECT unsubscribed FROM esign_requests WHERE site_domain = ? AND state = 'pending'", (domain,)), [(1,)])
+
+    def test_157_the_maximum_of_reminders_is_respected(self):
+        token, domain = self.page_site()
+        FakeSmtp.mails.clear()
+        self.add_auto(token, domain, "pending", "reminder", {"after_days": 1, "max": 2})
+        self.page_request(domain)
+        for _ in range(3):
+            conn = self.db()
+            conn.execute("UPDATE esign_requests SET created_epoch = created_epoch - 172800, last_reminder_epoch = CASE WHEN last_reminder_epoch > 0 THEN last_reminder_epoch - 172800 ELSE 0 END WHERE site_domain = ?", (domain,))
+            conn.commit(); conn.close()
+            time.sleep(5)
+        self.assertEqual(len(FakeSmtp.mails), 2)
+        self.assertEqual(self.rows("SELECT reminders_sent FROM esign_requests WHERE site_domain = ?", (domain,)), [(2,)])
+
+    def test_158_without_a_mail_server_the_failure_is_recorded_and_the_other_actions_still_run(self):
+        token, domain = self.page_site()
+        self.add_auto(token, domain, "signed", "email", {"to": ["signer"]})
+        self.add_auto(token, domain, "signed", "stage", {"tag": "assinado"})
+        FakeSmtp.mails.clear()
+        self.smtp.shutdown(); self.smtp.server_close()                                                  # the mail server goes away
+        try:
+            doc = self.page_request(domain)
+            Stub.docs[doc] = "signed"
+            self.webhook(domain, doc)
+            self.settle(domain, "signed")
+            deadline = time.time() + 15
+            while time.time() < deadline and len(self.runs(domain)) < 2:
+                time.sleep(0.3)
+        finally:
+            type(self).smtp = FakeSmtp(("127.0.0.1", SMTP_FAKE_PORT), FakeSmtp.Handler)
+            threading.Thread(target=self.smtp.serve_forever, daemon=True).start()
+        self.assertEqual(self.runs(domain), [("email", "signed", "failed: delivery"), ("stage", "signed", "ok")])
+        self.assertEqual(self.rows("SELECT outcome FROM crm_audit WHERE site = ? AND action = 'esign_automation' ORDER BY id", (domain,)), [("failed",), ("ok",)])
 
     def test_134_legal_entity_the_same_flow_with_the_company_and_its_representative(self):
         token, domain, jszip = self.signing_page_site()

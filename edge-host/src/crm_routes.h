@@ -1365,6 +1365,7 @@ bool handle_crm_api(Storage& db, int sock, const std::string& method, const std:
         return true;
     }
     if (rest == "/esign/document") { esign_document_route(sock, main, who, domain, method, payload); return true; }
+    if (rest.rfind("/esign/automations", 0) == 0 && (rest.size() == 18 || rest[18] == '/')) { esign_automations_route(sock, main, who, domain, rest.substr(18), method, payload, client_ip); return true; }
     if (rest.rfind("/esign/templates", 0) == 0 && (rest.size() == 16 || rest[16] == '/')) { esign_templates_route(sock, main, who, domain, rest.substr(16), method, payload, client_ip); return true; }
     if (rest == "/esign/webhook" && method == "POST") { esign_register_webhook(sock, main, who, domain, payload, client_ip); return true; }
     if (rest == "/esign") {

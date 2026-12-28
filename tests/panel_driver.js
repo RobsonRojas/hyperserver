@@ -193,6 +193,14 @@ function wsUrl() {
     await waitFor("document.querySelectorAll('[data-testid=esign-template-row]').length === 1", "the copied template");
     out.steps.template_row = await evaluate("document.querySelector('[data-testid=esign-template-row]').innerText");
     out.steps.template_help = await evaluate("document.querySelector('[data-testid=esign-templates]').innerText");
+    // an automation is added from the panel and listed in words; the page warns that this server has no e-mail configured
+    out.steps.auto_smtp_warning = await evaluate("!!document.querySelector('[data-testid=esign-auto-smtp]')");
+    await set("auto-kind", "signed|stage");
+    await set("auto-tag", "procuracao-assinada");
+    await set("auto-status", "qualified");
+    await click('[data-action="esign-auto-add"]');
+    await waitFor("document.querySelectorAll('[data-testid=esign-auto-row]').length === 1", "the new automation");
+    out.steps.auto_row = await evaluate("document.querySelector('[data-testid=esign-auto-row]').innerText");
     if (sc.record) {
       await click('[data-tab="records"]');
       await waitFor("!!document.querySelector('[data-action=open]')", "a record row");

@@ -2,12 +2,15 @@
 // Routes of the e-signature module (openspec: add-e-signature-providers, group 2). Included by crm_routes.h after its
 // helpers (CrmActor, crm_json, crm_not_found); the owner routes live under /api/sites/{domain}/crm/...
 #include "esign.h"
+#include "esign_automation.h"
 
 // Webhook path the owner pastes in the provider's panel. The token is derived from the site's index key, so it can be
 // recomputed (nothing extra is stored) and cannot be guessed from the domain.
 inline std::string esign_webhook_token(const crm::SiteKeys& k, const std::string& domain) {
     return crm::hmac_hex(k.ikey, 32, "esign-webhook|" + domain).substr(0, 32);
 }
+
+inline bool esign_id_ok(const std::string& id) { return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos; }
 
 // Tells the site engine whether the button is usable and where it goes, and re-renders the site. `known_pages` is the
 // last configured list, kept when the provider is removed so the button stays on the page, disabled.
@@ -44,6 +47,102 @@ inline json esign_config_json(store::Handle main, const crm::SiteKeys& keys, con
                 {"has_credentials", p.configured}, {"pages", p.pages},
                 {"webhook_path", "/api/esign/webhook/" + domain + "/" + esign_webhook_token(keys, domain)},
                 {"providers", json::array({"zapsign", "clicksign", "d4sign", "autentique", "docusign", "govbr"})}};
+}
+
+// ---- automations: owner routes -----------------------------------------------------------------------------------------------
+// GET/POST .../crm/esign/automations, PUT/DELETE .../crm/esign/automations/<id>, GET .../crm/esign/automations/runs[/<request id>].
+inline json esign_automation_json(const esign_auto::Automation& a) {
+    return json{{"id", a.id}, {"event", a.event}, {"action", a.action}, {"params", a.params}, {"enabled", a.enabled}};
+}
+
+inline void esign_automations_route(int sock, store::Handle main, const CrmActor& who, const std::string& domain, const std::string& tail,
+                                    const std::string& method, const json& p, const std::string& ip) {
+    crm::SiteKeys keys;
+    if (!crm::load_site_keys(main, domain, keys)) { crm_not_found(sock); return; }
+    auto bad = [&](const std::string& why) { crm_json(sock, "422 Unprocessable Entity", json{{"error", why}, {"code", "invalid_automation"}}); };
+    if (tail.rfind("/runs", 0) == 0 && method == "GET") {
+        const std::string only = tail.size() > 6 ? tail.substr(6) : "";
+        json rows = json::array();
+        crm::Stmt s(main, only.empty() ? "SELECT request_id, automation_id, event, action, ts_epoch, outcome FROM esign_automation_runs WHERE site_domain = ? ORDER BY ts_epoch DESC LIMIT 30"
+                                       : "SELECT request_id, automation_id, event, action, ts_epoch, outcome FROM esign_automation_runs WHERE site_domain = ? AND request_id = ? ORDER BY ts_epoch DESC LIMIT 30");
+        if (s) {
+            s.text(1, domain);
+            if (!only.empty()) s.text(2, only);
+            while (s.row()) rows.push_back({{"request", s.col_text(0)}, {"automation", s.col_text(1)}, {"event", s.col_text(2)}, {"action", s.col_text(3)}, {"at", s.col_i64(4)}, {"outcome", s.col_text(5)}});
+        }
+        crm_json(sock, "200 OK", json{{"runs", rows}});
+        return;
+    }
+    if (tail.empty() && method == "GET") {
+        json list = json::array();
+        for (const auto& a : esign_auto::list(main, domain)) list.push_back(esign_automation_json(a));
+        // Whether the server can send e-mail at all: the owner should not set up an e-mail that can never leave.
+        const char* smtp = std::getenv("SMTP_HOST");
+        crm_json(sock, "200 OK", json{{"automations", list}, {"call_secret", esign_auto::call_secret(keys, domain)}, {"email_ready", smtp && *smtp}});
+        return;
+    }
+    if (tail.empty() && method == "POST") {
+        if (!p.is_object()) { bad("a JSON body is required"); return; }
+        std::string event = p.value("event", json()).is_string() ? p["event"].get<std::string>() : "", action = p.value("action", json()).is_string() ? p["action"].get<std::string>() : "";
+        json params;
+        std::string why = esign_auto::validate(event, action, p.value("params", json::object()), params);
+        if (!why.empty()) { bad(why); return; }
+        auto existing = esign_auto::list(main, domain);
+        if (existing.size() >= 20) { crm_json(sock, "409 Conflict", json{{"error", "at most 20 automations per site"}, {"code", "esign_automation_limit"}}); return; }
+        if (action == "reminder") for (const auto& a : existing) if (a.action == "reminder") { crm_json(sock, "409 Conflict", json{{"error", "the site already has a reminder"}, {"code", "esign_automation_duplicate"}}); return; }
+        std::string id = crm::random_id();
+        crm::Stmt ins(main, "INSERT INTO esign_automations (site_domain, id, event, action, params_json, enabled, updated_epoch) VALUES (?,?,?,?,?,1,?)");
+        if (!ins || id.size() != 32) { api::error(sock, 503, "storage is busy, try again"); return; }
+        ins.text(1, domain); ins.text(2, id); ins.text(3, event); ins.text(4, action); ins.text(5, params.dump()); ins.i64(6, api::now_epoch());
+        if (!ins.run()) { api::error(sock, 503, "storage is busy, try again"); return; }
+        crm::audit(main, who.id_text(), who.role, "esign_automation_config", domain, id, "created", ip, "action=" + action + " event=" + event);
+        crm_json(sock, "201 Created", json{{"id", id}});
+        return;
+    }
+    std::string id = tail.rfind("/", 0) == 0 ? tail.substr(1) : "";
+    if (!esign_id_ok(id)) { crm_not_found(sock); return; }
+    esign_auto::Automation found;
+    bool have = false;
+    for (const auto& a : esign_auto::list(main, domain)) if (a.id == id) { found = a; have = true; }
+    if (!have) { crm_not_found(sock); return; }
+    if (method == "DELETE") {
+        crm::Stmt d(main, "DELETE FROM esign_automations WHERE site_domain = ? AND id = ?");
+        if (!d) { api::error(sock, 503, "storage is busy, try again"); return; }
+        d.text(1, domain); d.text(2, id); d.run();
+        crm::audit(main, who.id_text(), who.role, "esign_automation_config", domain, id, "removed", ip, "");
+        crm_json(sock, "200 OK", json{{"ok", true}});
+        return;
+    }
+    if (method == "PUT") {
+        if (!p.is_object()) { bad("a JSON body is required"); return; }
+        json params = found.params;
+        if (p.contains("params")) {
+            std::string why = esign_auto::validate(found.event, found.action, p["params"], params);
+            if (!why.empty()) { bad(why); return; }
+        }
+        bool enabled = p.value("enabled", json()).is_boolean() ? p["enabled"].get<bool>() : found.enabled;
+        crm::Stmt u(main, "UPDATE esign_automations SET params_json = ?, enabled = ?, updated_epoch = ? WHERE site_domain = ? AND id = ?");
+        if (!u) { api::error(sock, 503, "storage is busy, try again"); return; }
+        u.text(1, params.dump()); u.i64(2, enabled ? 1 : 0); u.i64(3, api::now_epoch()); u.text(4, domain); u.text(5, id);
+        if (!u.run()) { api::error(sock, 503, "storage is busy, try again"); return; }
+        crm::audit(main, who.id_text(), who.role, "esign_automation_config", domain, id, "updated", ip, enabled ? "enabled" : "disabled");
+        crm_json(sock, "200 OK", json{{"ok", true}});
+        return;
+    }
+    crm_not_found(sock);
+}
+
+// Public: GET /api/esign/<domain>/unsubscribe.<request>.<mac> (the link of a reminder e-mail; no Origin, the mac is the guard).
+inline void esign_unsubscribe(int sock, store::Handle main, const crm::SiteKeys& keys, const std::string& domain, const std::string& action) {
+    std::string rest = action.substr(12), id, mac;
+    size_t dot = rest.find('.');
+    if (dot != std::string::npos) { id = rest.substr(0, dot); mac = rest.substr(dot + 1); }
+    const std::string want = esign_id_ok(id) ? esign_auto::unsubscribe_mac(keys, domain, id) : std::string();
+    if (want.empty() || mac.size() != want.size() || CRYPTO_memcmp(mac.data(), want.data(), want.size()) != 0) { crm_not_found(sock); return; }
+    crm::Stmt u(main, "UPDATE esign_requests SET unsubscribed = 1 WHERE site_domain = ? AND id = ?");
+    if (u) { u.text(1, domain); u.text(2, id); u.run(); }
+    crm::audit(main, "visitor", "visitor", "esign_unsubscribe", domain, id, "ok", "", "");
+    crm_html_page(sock, "200 OK", "Lembretes cancelados", "<p>Você não receberá mais lembretes sobre este documento.</p>");
 }
 
 // ---- document templates (openspec: esign-document-templates-and-automations) -------------------------------------------------
@@ -285,6 +384,7 @@ inline EsignReply esign_start(store::Handle main, const crm::SiteKeys& keys, con
     if (external.empty() || !esign::create_request(main, keys, domain, rec.id, rec.form_id, prov.provider, external, signer, id))
         return {"500 Internal Server Error", json{{"error", "could not store the request"}}};
     crm::audit(main, actor, role, "esign_request", domain, id, "ok", ip, "provider=" + prov.provider + " record=" + rec.id);
+    esign_auto::keep_sign_url(main, keys, domain, id, rec.id, rec.form_id, url);
     json reply = {{"id", id}, {"state", "pending"}, {"provider", prov.provider}, {"sign_url", url}};
     if (!embed.is_null()) reply["embed"] = embed;  // providers without a signing link are signed in an embedded widget
     return {"201 Created", reply};
@@ -635,7 +735,9 @@ inline void handle_esign_public(int sock, const std::string& raw_domain, const s
     crm::SiteKeys keys;
     // The document download of a gov.br request is a plain link: the unguessable key is its guard, not the Origin header.
     bool download = method == "GET" && action.rfind("document.", 0) == 0;
-    if (!crm::load_site_keys(main, domain, keys) || !keys.enabled || (!download && !crm_origin_ok(main, domain, origin, referer))) { crm_not_found(sock); return; }
+    const bool unsubscribe = method == "GET" && action.rfind("unsubscribe.", 0) == 0;   // a link in an e-mail: no Origin, the mac in the link is the guard
+    if (!crm::load_site_keys(main, domain, keys) || !keys.enabled || (!download && !unsubscribe && !crm_origin_ok(main, domain, origin, referer))) { crm_not_found(sock); return; }
+    if (unsubscribe) { esign_unsubscribe(sock, main, keys, domain, action); return; }
     auto unavailable = [&](const std::string& code) {
         crm_json(sock, "409 Conflict", json{{"error", "signing is not available on this site"}, {"code", code}});
     };
@@ -782,6 +884,8 @@ inline void handle_esign_webhook(int sock, const std::string& raw_domain, const 
     // a repeated event finds nothing pending and does nothing.
     if (to == "signed" && (m == esign::Move::Changed || req.attach_pending)) esign_collect(main, keys, domain, req);
     crm_json(sock, "200 OK", json{{"ok", true}});
+    // After the answer, so the provider is not kept waiting: what the owner asked for when the state changed (once per change).
+    if (m == esign::Move::Changed) esign_auto::run(main, keys, domain, req, to);
 }
 
 // Clicksign is not polled: its documentation forbids periodic document queries without the support's permission, so a pending
@@ -821,5 +925,7 @@ inline void esign_reconcile(store::Handle db) {
             else esign::touch(db, row.domain, row.id);
         }
         if (to == "signed" && (changed || req.attach_pending)) esign_collect(db, keys, row.domain, req);
+        if (changed) { req.state = to; esign_auto::run(db, keys, row.domain, req, to); }
     }
+    esign_auto::remind_due(db);
 }

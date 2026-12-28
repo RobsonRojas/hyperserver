@@ -165,6 +165,8 @@ class PanelTests(CrmBase):
         self.assertIn("Termo de consentimento (LGPD)", out["template_row"])
         self.assertIn("5 campos", out["template_row"])
         self.assertIn("{{CAMPO}}", out["template_help"])
+        self.assertTrue(out["auto_smtp_warning"])                                                    # this test server has no SMTP configured
+        self.assertIn("Quando assinado: ficha → qualified + etiqueta procuracao-assinada", out["auto_row"])
         cfg = call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]
         self.assertEqual((cfg["provider"], cfg["has_credentials"]), ("zapsign", True))
         self.assertNotIn("panel-secret-token-1", json.dumps(cfg))
