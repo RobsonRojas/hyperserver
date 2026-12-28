@@ -123,3 +123,10 @@ faltar entrada.
 | Accurate Unavailability Reason | fix-site-agent-availability-and-layout | `ai-landing-engine/llm_adapter.py` (`_http_failure`), `admin-panel/index.html` | `ai-landing-engine/tests/test_llm_adapter.py`, `tests/browser/agent_check.mjs` |
 | AI Health Check for Operators | fix-site-agent-availability-and-layout | `ops/check-llm.sh` | `tests/deploy/test_check_llm.py` |
 | Agent Area Beside the Site Preview | fix-site-agent-availability-and-layout | `admin-panel/index.html` | `tests/browser/agent_check.mjs` |
+| Sign the Document Sent by the Page | esign-sign-page-document | `edge-host/src/esign_routes.h` (`esign_page_document`) | `tests/test_esign.py`, `tests/test_desmultado_page.py` |
+| Abuse Limits on the Document Route | esign-sign-page-document | `edge-host/src/esign_routes.h` (`esign_token_ok`, `esign_hourly_capped`, `esign_docx_looks_valid`) | `tests/test_esign.py` |
+| Page Data Stays in the Site CRM | esign-sign-page-document | `edge-host/src/esign_routes.h` (`esign_page_data_text`) | `tests/test_esign.py` |
+| Document per Request | esign-sign-page-document | `edge-host/src/esign_routes.h` (`esign_start`) | `tests/test_esign.py` |
+| Document Types per Provider | esign-sign-page-document | `edge-host/src/esign.h` (`doc_type`) | `tests/test_esign.py` |
+| Signature Endpoint in the Inventory | esign-sign-page-document | `ai-landing-engine/site_fields.py` (`esign_context`) | `ai-landing-engine/tests/test_site_fields.py` |
+| Clear Answer About the Trigger Marker | esign-sign-page-document | `ai-landing-engine/llm_adapter.py`, `ai-landing-engine/esign_button.py` | `ai-landing-engine/tests/test_agent_loop.py` |
