@@ -159,6 +159,9 @@ class PanelTests(CrmBase):
         self.assertTrue(out["webhook"].endswith(call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]["webhook_path"]))
         self.assertIn("Nenhum aviso recebido", out["webhook_status"])
         self.assertTrue(out["register_button"])
+        # saving the ZapSign token also tries to register the webhook in the owner's account; the test page is plain http, which the server
+        # refuses (the address must be https), so the owner is told to use the button
+        self.assertIn("webhook não foi cadastrado", out["save_notice"])
         notes = out["provider_notes"]
         self.assertIn("API ZapSign", notes["zapsign"])
         self.assertIn("Webhook 2.0", notes["d4sign"])

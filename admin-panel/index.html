@@ -36,7 +36,7 @@
             </form>
         </div>
     </div>
-    <p v-if="flash" :class="flashType === 'error' ? 'bg-red-100 text-red-800' : 'bg-green-100 text-green-800'" class="rounded p-3 mb-4">{{ flash }}</p>
+    <p v-if="flash" data-testid="flash" :class="flashType === 'error' ? 'bg-red-100 text-red-800' : 'bg-green-100 text-green-800'" class="rounded p-3 mb-4">{{ flash }}</p>
 
     <!-- ==================== LOGIN ==================== -->
     <div v-if="view === 'login'" class="max-w-md mx-auto bg-white rounded-lg shadow-md overflow-hidden">
@@ -2383,7 +2383,14 @@ const app = createApp({
             if (esign.form.provider === 'docusign' && !(esign.form.integrationKey.trim() && esign.form.userId.trim() && esign.form.privateKey.trim())) { notify('Informe a chave de integração, o ID do usuário e a chave privada RSA.', 'error'); return }
             if (esign.form.provider === 'd4sign' && !esign.form.safe.trim()) { notify('Informe o UUID do cofre do D4Sign.', 'error'); return }
             const result = await api('/api/sites/' + crm.site + '/crm/esign', { method: 'PUT', body: JSON.stringify(body) })
-            if (result.ok) { notify('Provedor salvo e site publicado.'); await loadEsign() } else handleFailure(result)
+            if (!result.ok) { handleFailure(result); return }
+            await loadEsign()
+            // ZapSign keeps webhooks in each owner's own account, so the address is registered there right after the token is saved.
+            if (esign.form.provider === 'zapsign' && esign.cfg.webhook_path) {
+                const hook = await api('/api/sites/' + crm.site + '/crm/esign/webhook', { method: 'POST', body: JSON.stringify({ url: esignOrigin() + esign.cfg.webhook_path }) })
+                if (hook.ok) notify('Provedor salvo, site publicado e webhook cadastrado no ZapSign.')
+                else notify('Provedor salvo e site publicado, mas o webhook não foi cadastrado no ZapSign. Use "Cadastrar este webhook no ZapSign agora".', 'error')
+            } else notify('Provedor salvo e site publicado.')
         }
         const esignWebhookResult = (r) => ({ accepted: 'estado atualizado', ignored: 'sem mudança', denied: 'recusado: endereço incorreto', unknown_document: 'documento que não é deste site', provider_unconfirmed: 'não confirmado no provedor', invalid: 'corpo inválido' }[r] || r)
         const esignRegisterWebhook = async () => {

@@ -618,7 +618,7 @@ e-mail ficam registradas como `failed: smtp not configured` e o painel mostra o 
 
 Em Assinatura, o painel mostra o endereço completo do webhook (cole no provedor), o horário e o resultado do último aviso recebido, e um alerta
 vermelho quando há pedidos sem resposta há mais de uma hora e nenhum aviso chegou. Para ZapSign há o botão "Cadastrar este webhook no ZapSign
-agora" (API do ZapSign; só aceita o endereço secreto do próprio site). Toda entrega fica no audit (`esign_webhook`) com o resultado (`accepted`,
+agora" (API do ZapSign; só aceita o endereço secreto do próprio site); o painel também o aciona sozinho ao salvar o token do ZapSign (cada dono tem o webhook na sua conta; se falhar, avisa e o botão fica como reparo). Toda entrega fica no audit (`esign_webhook`) com o resultado (`accepted`,
 `ignored`, `denied`, `unknown_document`, `provider_unconfirmed`, `invalid`), sem corpo nem token; acima de 20 por minuto elas só são contadas
 (`esign_webhook_stats`). O ZapSign repete tudo que não for `200`, então avisos de documentos que não são do site recebem `200` e são ignorados;
 token errado continua `401`. A conferência periódica (a cada `ESIGN_RECONCILE_SECONDS`, 600 por padrão) cobre avisos perdidos.

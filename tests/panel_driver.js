@@ -174,6 +174,8 @@ function wsUrl() {
     await set("pages", "index.html");
     await click('[data-action="esign-save"]');
     await waitFor("!!document.querySelector('[data-testid=esign-webhook]')", "webhook address");
+    await waitFor("(document.querySelector('[data-testid=flash]') || {innerText: ''}).innerText.includes('webhook')", "the webhook registration notice");
+    out.steps.save_notice = await evaluate("document.querySelector('[data-testid=flash]').innerText");
     out.steps.webhook = await evaluate("document.querySelector('[data-testid=esign-webhook]').innerText");
     out.steps.webhook_status = await evaluate("(document.querySelector('[data-testid=esign-webhook-status]') || {}).innerText || ''");
     out.steps.register_button = await evaluate("!!document.querySelector('[data-action=esign-register-webhook]')");
