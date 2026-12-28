@@ -1035,7 +1035,8 @@
                             </div>
                         </div>
                         <div class="border rounded p-3 mb-3">
-                            <h3 class="font-semibold mb-2">Documento a assinar</h3>
+                            <h3 class="font-semibold mb-2">Documento fixo <span class="text-xs font-normal text-gray-500">(opcional)</span></h3>
+                            <p class="text-xs text-gray-500 mb-2" data-testid="esign-doc-hint">Só é usado pelo botão padrão de assinatura e pelo gov.br manual. Páginas que geram o próprio documento no clique (como a procuração) não precisam dele.</p>
                             <p class="text-sm mb-2" data-testid="esign-doc-state">{{ esign.doc.configured ? esign.doc.name + ' · ' + crmSize(esign.doc.size) : 'Nenhum documento enviado.' }}</p>
                             <label class="text-sm block mb-2">Enviar PDF <input type="file" accept="application/pdf,.pdf" @change="esignUpload" class="block" data-field="document"></label>
                             <button v-if="esign.doc.configured" @click="esignRemoveDocument" class="text-red-700 hover:underline text-sm" data-action="esign-remove-doc">Remover documento</button>
