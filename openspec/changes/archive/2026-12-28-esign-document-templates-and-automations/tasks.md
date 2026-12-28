@@ -51,7 +51,7 @@
 - [x] 6.4 Guardar o `sign_url` cifrado; lembretes na conferência (intervalo, máximo, parada, descadastro)
 - [x] 6.5 Testes: execução única com webhook e conferência juntos, falha de uma ação, nenhum dado pessoal em e-mail ou chamada, IPs privados recusados (o bloqueio de endereços de rede interna usa a mesma checagem do importador de sites; ela fica desligada nos testes locais (modo de laboratório), então a recusa de IP privado não é exercida pelos testes de ponta a ponta)
 
-## 7. WhatsApp (opcional)
+## 7. WhatsApp (adiado: fora desta mudança, sem implementação; a spec não o promete)
 
 - [ ] 7.1 Definir o canal com o dono e a interface de canal; adaptador com credenciais cifradas e desligado por padrão
 - [ ] 7.2 Painel recusa configuração sem credenciais; teste com servidor falso

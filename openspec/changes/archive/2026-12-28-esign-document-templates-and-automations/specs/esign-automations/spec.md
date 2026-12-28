@@ -26,13 +26,6 @@ A plataforma SHALL enviar e-mail ao assinante e ao escritório (`notify_email` d
 - **WHEN** o site não tem `notify_email`
 - **THEN** só o assinante é avisado e nada falha
 
-### Requirement: Notify by WhatsApp
-Quando o dono configurar credenciais de um serviço de WhatsApp, a plataforma SHALL poder enviar a mesma mensagem mínima por esse canal. Sem credenciais o canal SHALL ficar desligado, e a plataforma SHALL NOT enviar mensagens de WhatsApp por conta própria. As credenciais SHALL ficar cifradas e nunca aparecer em resposta, audit ou log.
-
-#### Scenario: Channel not configured
-- **WHEN** o dono escolhe WhatsApp sem ter cadastrado credenciais
-- **THEN** o painel recusa a configuração e explica o que falta
-
 ### Requirement: Move the Record to a Stage
 A plataforma SHALL permitir configurar, para cada evento, a mudança da etapa da ficha (`contacted`, `qualified` ou `won`) e/ou uma etiqueta livre, por exemplo `procuracao-assinada`. A mudança SHALL gravar o audit com a etapa anterior e a nova, SHALL só avançar a etapa, e SHALL NOT alterar fichas `lost` ou `archived` nem sobrescrever uma etapa mais avançada escolhida pelo dono.
 
