@@ -139,3 +139,10 @@ Um elemento da página do dono marcado com `data-esign-trigger` SHALL abrir e fe
 - **WHEN** o dono pede ao agente que o botão "Assinar procuração" abra a assinatura
 - **THEN** o agente adiciona `data-esign-trigger` a esse botão, sem editar o bloco da plataforma
 
+### Requirement: Prefill From Several Candidate Fields
+`data-esign-name-from` e `data-esign-email-from` SHALL aceitar uma lista de seletores separados por vírgula. Ao abrir o formulário, o script SHALL usar o primeiro seletor que apontar para um campo não vazio.
+
+#### Scenario: Two forms, one visible
+- **WHEN** o botão tem `data-esign-name-from="#nome-empresa, #nome-pf"` e só `#nome-pf` foi preenchido
+- **THEN** "Nome completo" recebe o valor de `#nome-pf`
+
