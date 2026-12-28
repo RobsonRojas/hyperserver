@@ -1024,6 +1024,12 @@
                                 <button v-if="esign.cfg.configured" @click="esignRemove" class="text-red-700 hover:underline text-sm" data-action="esign-remove">Remover provedor</button>
                             </div>
                             <p v-if="esign.cfg.configured && esign.cfg.provider !== 'govbr'" class="text-xs text-gray-500 mt-2">Endereço do webhook (cole no painel do provedor): <code data-testid="esign-webhook">{{ esignOrigin() + esign.cfg.webhook_path }}</code></p>
+                            <div v-if="esign.cfg.configured && esign.cfg.provider !== 'govbr' && esign.cfg.webhook" class="text-xs mt-1" data-testid="esign-webhook-status">
+                                <p v-if="esign.cfg.webhook.last_epoch" class="text-gray-500">Último aviso recebido do provedor: {{ new Date(esign.cfg.webhook.last_epoch * 1000).toLocaleString('pt-BR') }} ({{ esignWebhookResult(esign.cfg.webhook.last_result) }}). Total: {{ esign.cfg.webhook.total }}.</p>
+                                <p v-else class="text-gray-500">Nenhum aviso recebido do provedor até agora.</p>
+                                <p v-if="!esign.cfg.webhook.last_epoch && esign.cfg.webhook.stale_pending > 0" class="text-red-700 mt-1" data-testid="esign-webhook-missing">Há {{ esign.cfg.webhook.stale_pending }} pedido(s) sem resposta há mais de uma hora e nenhum aviso chegou: o webhook parece não estar cadastrado no provedor. Enquanto isso, a conferência automática (a cada 10 minutos) atualiza os pedidos.</p>
+                                <button v-if="esign.cfg.can_register_webhook" @click="esignRegisterWebhook" class="mt-1 text-blue-700 hover:underline" data-action="esign-register-webhook">Cadastrar este webhook no ZapSign agora</button>
+                            </div>
                         </div>
                         <div class="border rounded p-3 mb-3">
                             <h3 class="font-semibold mb-2">Documento a assinar</h3>
@@ -2221,6 +2227,12 @@ const app = createApp({
             const result = await api('/api/sites/' + crm.site + '/crm/esign', { method: 'PUT', body: JSON.stringify(body) })
             if (result.ok) { notify('Provedor salvo e site publicado.'); await loadEsign() } else handleFailure(result)
         }
+        const esignWebhookResult = (r) => ({ accepted: 'estado atualizado', ignored: 'sem mudança', denied: 'recusado: endereço incorreto', unknown_document: 'documento que não é deste site', provider_unconfirmed: 'não confirmado no provedor', invalid: 'corpo inválido' }[r] || r)
+        const esignRegisterWebhook = async () => {
+            if (!window.confirm('Cadastrar o webhook deste site na conta do ZapSign? Se já existir um igual, o ZapSign pode avisar duas vezes (sem problema, o sistema ignora o repetido).')) return
+            const result = await api('/api/sites/' + crm.site + '/crm/esign/webhook', { method: 'POST', body: JSON.stringify({ url: esignOrigin() + esign.cfg.webhook_path }) })
+            if (result.ok) notify('Webhook cadastrado no ZapSign.'); else handleFailure(result)
+        }
         const esignRemove = async () => {
             if (!window.confirm('Remover o provedor? O botão do site ficará indisponível.')) return
             const result = await api('/api/sites/' + crm.site + '/crm/esign', { method: 'DELETE' })
@@ -2516,7 +2528,7 @@ const app = createApp({
             editor, editorUnavailable, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
             adminReview, resolveReferral,
-            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
+            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignWebhookResult, esignRegisterWebhook, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
             crmToggle, crmCreateForm, crmTriagemMissing, crmCreateTriagem, crmSize, crmDownload, crmSaveForm, crmDeleteForm, crmErase, crmVerifyChain, crmRotateMaster,
             affiliate, adminAff, applyAffiliate, decideAffiliate, closeAffiliateMonth, payAffiliate,
             trackingForm, trackingEnabled, seoPages, saveTracking, saveSeoPages,

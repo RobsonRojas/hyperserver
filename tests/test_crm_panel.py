@@ -157,6 +157,8 @@ class PanelTests(CrmBase):
         self.assertIn("Nenhum documento", out["doc_state_before"])
         self.assertTrue(out["token_is_password"])
         self.assertTrue(out["webhook"].endswith(call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]["webhook_path"]))
+        self.assertIn("Nenhum aviso recebido", out["webhook_status"])
+        self.assertTrue(out["register_button"])
         self.assertEqual(out["token_after_save"], "")
         self.assertFalse(out["token_in_page"])
         self.assertIn("Procuracao", out["doc_state_after"])

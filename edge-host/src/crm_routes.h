@@ -1365,6 +1365,7 @@ bool handle_crm_api(Storage& db, int sock, const std::string& method, const std:
         return true;
     }
     if (rest == "/esign/document") { esign_document_route(sock, main, who, domain, method, payload); return true; }
+    if (rest == "/esign/webhook" && method == "POST") { esign_register_webhook(sock, main, who, domain, payload, client_ip); return true; }
     if (rest == "/esign") {
         crm::SiteKeys keys;
         if (!crm::load_site_keys(main, domain, keys)) { crm_not_found(sock); return true; }

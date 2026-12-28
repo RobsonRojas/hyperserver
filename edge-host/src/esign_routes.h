@@ -25,12 +25,48 @@ inline bool esign_publish(store::Handle main, const crm::SiteKeys& keys, const s
     return rc == 0 && result.is_object() && result.contains("esign");
 }
 
+// Last webhook delivery seen for the site, and how many requests have been waiting for an answer for more than an hour:
+// together they tell the owner whether the provider's webhook is registered at all.
+inline json esign_webhook_status(store::Handle main, const std::string& domain) {
+    json out = {{"last_epoch", nullptr}, {"last_result", nullptr}, {"total", 0}, {"stale_pending", 0}};
+    {
+        crm::Stmt s(main, "SELECT last_epoch, last_result, total_count FROM esign_webhook_stats WHERE site_domain = ?");
+        if (s) { s.text(1, domain); if (s.row()) { out["last_epoch"] = s.col_i64(0); out["last_result"] = s.col_text(1); out["total"] = s.col_i64(2); } }
+    }
+    crm::Stmt c(main, "SELECT COUNT(*) FROM esign_requests WHERE site_domain = ? AND state = 'pending' AND external_id <> '' AND created_epoch < ?");
+    if (c) { c.text(1, domain); c.i64(2, api::now_epoch() - 3600); if (c.row()) out["stale_pending"] = c.col_i64(0); }
+    return out;
+}
+
 inline json esign_config_json(store::Handle main, const crm::SiteKeys& keys, const std::string& domain) {
     esign::Provider p = esign::get_provider(main, domain);
-    return json{{"configured", p.configured}, {"provider", p.configured ? json(p.provider) : json(nullptr)}, {"env", p.configured ? json(p.env) : json(nullptr)},
+    return json{{"webhook", esign_webhook_status(main, domain)}, {"can_register_webhook", p.configured && p.provider == "zapsign"}, {"configured", p.configured}, {"provider", p.configured ? json(p.provider) : json(nullptr)}, {"env", p.configured ? json(p.env) : json(nullptr)},
                 {"has_credentials", p.configured}, {"pages", p.pages},
                 {"webhook_path", "/api/esign/webhook/" + domain + "/" + esign_webhook_token(keys, domain)},
                 {"providers", json::array({"zapsign", "clicksign", "d4sign", "autentique", "docusign", "govbr"})}};
+}
+
+// POST .../crm/esign/webhook: registers the site's webhook address at ZapSign through its API, so the owner does not have to do it in the
+// provider's panel. The address must be https and end with this site's own secret path; nothing else is ever sent.
+inline void esign_register_webhook(int sock, store::Handle main, const CrmActor& who, const std::string& domain, const json& p, const std::string& ip) {
+    crm::SiteKeys keys;
+    if (!crm::load_site_keys(main, domain, keys)) { crm_not_found(sock); return; }
+    esign::Provider prov = esign::get_provider(main, domain);
+    if (!prov.configured || prov.provider != "zapsign") { crm_json(sock, "409 Conflict", json{{"error", "only ZapSign webhooks can be registered from here"}, {"code", "esign_webhook_unsupported"}}); return; }
+    std::string url = p.is_object() && p.value("url", json()).is_string() ? p["url"].get<std::string>() : "";
+    const std::string path = "/api/esign/webhook/" + domain + "/" + esign_webhook_token(keys, domain);
+    if (url.rfind("https://", 0) != 0 || url.size() <= path.size() || url.compare(url.size() - path.size(), path.size(), path) != 0 ||
+        url.find_first_of(" \r\n\"'<>?#", 0) != std::string::npos) {
+        crm_json(sock, "422 Unprocessable Entity", json{{"error", "the address must be https and end with this site's webhook path"}, {"code", "invalid_webhook_url"}});
+        return;
+    }
+    json creds;
+    if (!esign::load_credentials(main, keys, domain, creds)) { api::error(sock, 500, "the provider credentials could not be read"); return; }
+    std::string error;
+    json out = esign::call("register-webhook", json{{"provider", prov.provider}, {"env", prov.env}, {"creds", creds}, {"url", url}}, error);
+    crm::audit(main, who.id_text(), who.role, "esign_webhook_register", domain, "", out.empty() ? "failed" : "ok", ip, out.empty() ? "reason=" + error.substr(0, 120) : "provider=zapsign");
+    if (out.empty()) { crm_json(sock, "502 Bad Gateway", json{{"error", "the provider refused the webhook"}, {"code", "esign_webhook_register_failed"}}); return; }
+    crm_json(sock, "200 OK", json{{"ok", true}});
 }
 
 inline void esign_put_config(int sock, store::Handle main, const CrmActor& who, const std::string& domain, const json& p) {
@@ -518,6 +554,10 @@ inline void esign_webhook_note(store::Handle main, const std::string& domain, co
     if (in_minute < 20) crm::audit(main, "webhook", "public", "esign_webhook", domain, id, result == "accepted" || result == "ignored" ? "ok" : result == "denied" ? "denied" : "failed", "", "provider=" + provider + " result=" + result);
 }
 
+// ZapSign repeats a delivery whenever the answer is not 200 (docs.zapsign.com.br/webhooks/como-funciona). A delivery about a document
+// that is not ours, or an event with nothing to do, is therefore answered 200 and ignored; the other providers keep their own rules.
+inline bool esign_webhook_retries_on_error(const std::string& provider) { return provider == "zapsign"; }
+
 // Public webhook: POST /api/esign/webhook/<domain>/<token>. The token proves the sender knows the site's secret path; the
 // body is only a hint of which document changed, and the state is read back from the provider.
 inline void handle_esign_webhook(int sock, const std::string& raw_domain, const std::string& token, const std::string& body, const std::string& content_type) {
@@ -540,10 +580,15 @@ inline void handle_esign_webhook(int sock, const std::string& raw_domain, const 
     std::string error;
     json hint = esign::call("parse-webhook", json{{"provider", prov.provider}, {"body", fields}}, error);
     std::string site, id;
-    if (hint.empty() || !esign::find_by_external(main, prov.provider, hint.value("external_id", ""), site, id) || site != domain) { esign_webhook_note(main, domain, prov.provider, "unknown_document"); crm_not_found(sock); return; }
+    auto not_ours = [&]() {
+        esign_webhook_note(main, domain, prov.provider, "unknown_document");
+        if (esign_webhook_retries_on_error(prov.provider)) crm_json(sock, "200 OK", json{{"ok", true}, {"ignored", true}});
+        else crm_not_found(sock);
+    };
+    if (hint.empty() || !esign::find_by_external(main, prov.provider, hint.value("external_id", ""), site, id) || site != domain) { not_ours(); return; }
     esign::Request req = esign::get_request(main, keys, domain, id);
     json creds;
-    if (!req.found || !esign::load_credentials(main, keys, domain, creds)) { esign_webhook_note(main, domain, prov.provider, "unknown_document", id); crm_not_found(sock); return; }
+    if (!req.found || !esign::load_credentials(main, keys, domain, creds)) { not_ours(); return; }
     json st = esign::call("status", json{{"provider", prov.provider}, {"env", prov.env}, {"creds", creds}, {"external_id", req.external_id}}, error);
     if (st.empty()) { esign_webhook_note(main, domain, prov.provider, "provider_unconfirmed", id); api::error(sock, 502, "could not confirm the state with the provider"); return; }
     std::string to = st.value("state", "pending");

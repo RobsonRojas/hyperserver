@@ -42,7 +42,7 @@ Entregas duplicadas, fora de ordem ou simultâneas com a conferência periódica
 - **THEN** o estado continua `signed`
 
 ### Requirement: Webhook Address Is Shown and Checked
-O painel do CRM SHALL mostrar o endereço completo (com o domínio público da plataforma) a cadastrar no provedor, as instruções por provedor e o resultado da última entrega (instante e resultado). A plataforma SHALL oferecer a ação "testar webhook", que simula uma entrega sem criar pedido, para o dono conferir que o endereço é alcançável, e SHALL avisar quando houver pedidos `pending` com mais de uma hora e nenhuma entrega recebida.
+O painel do CRM SHALL mostrar o endereço completo (com o domínio público da plataforma) a cadastrar no provedor, as instruções por provedor e o resultado da última entrega (instante e resultado). Para ZapSign, a plataforma SHALL poder cadastrar o webhook na conta do provedor pela API, aceitando só o endereço secreto do próprio site, e SHALL avisar quando houver pedidos `pending` com mais de uma hora e nenhuma entrega recebida.
 
 #### Scenario: Owner copies the address
 - **WHEN** o dono abre a configuração de assinatura
@@ -60,7 +60,7 @@ Cada provedor SHALL ter sua leitura de webhook documentada e testada (campo do d
 - **THEN** o painel explica que sem o webhook o pedido não avança
 
 ### Requirement: Refusal and Expiry Are Handled Like Signature
-Os estados `refused` e `expired` SHALL seguir o mesmo caminho de confirmação, registro e automações do estado `signed`. Uma recusa SHALL parar os lembretes e permitir criar um novo pedido para a mesma ficha.
+Uma entrega sobre documento que não é do site, ou sem efeito, SHALL ser respondida com `200` e ignorada quando o provedor repete tudo que não for `200` (ZapSign); token errado SHALL continuar `401`. Os estados `refused` e `expired` SHALL seguir o mesmo caminho de confirmação, registro e automações do estado `signed`. Uma recusa SHALL parar os lembretes e permitir criar um novo pedido para a mesma ficha.
 
 #### Scenario: Signer refuses
 - **WHEN** o assinante recusa o documento na página do provedor

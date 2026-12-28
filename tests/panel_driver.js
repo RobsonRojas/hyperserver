@@ -175,6 +175,8 @@ function wsUrl() {
     await click('[data-action="esign-save"]');
     await waitFor("!!document.querySelector('[data-testid=esign-webhook]')", "webhook address");
     out.steps.webhook = await evaluate("document.querySelector('[data-testid=esign-webhook]').innerText");
+    out.steps.webhook_status = await evaluate("(document.querySelector('[data-testid=esign-webhook-status]') || {}).innerText || ''");
+    out.steps.register_button = await evaluate("!!document.querySelector('[data-action=esign-register-webhook]')");
     await sleep(500);
     out.steps.token_after_save = await evaluate("document.querySelector('[data-field=token]').value");
     out.steps.token_in_page = await evaluate(`document.documentElement.innerHTML.includes(${JSON.stringify(sc.token)})`);

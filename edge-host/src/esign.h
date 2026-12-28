@@ -297,6 +297,17 @@ inline json zapsign_call(const std::string& command, const json& p, std::string&
         if (external.empty() || url.rfind("https://", 0) != 0) return fail(error, "provider did not return a signing link");
         return json{{"external_id", external}, {"sign_url", url}};
     }
+    if (command == "register-webhook") {
+        // docs.zapsign.com.br/webhooks/criar-webhook: POST /user/company/webhook/ {url, type}; type "" is every event the panel's "Todos" covers.
+        std::string url = p.value("url", "");
+        if (url.rfind("https://", 0) != 0 || url.size() > 400) return fail(error, "invalid webhook address");
+        esign_http::Headers h = auth;
+        h.push_back({"Content-Type", "application/json"});
+        esign_http::Response r = esign_http::request("POST", base + "/user/company/webhook/", h, json{{"url", url}, {"type", ""}}.dump());
+        if (r.status == 0) return fail(error, r.error);
+        if (r.status != 200 && r.status != 201) return fail(error, "provider answered HTTP " + std::to_string(r.status));
+        return json{{"registered", true}};
+    }
     std::string external = p.value("external_id", "");
     if (external.empty()) return fail(error, "missing field external_id");
     if (command == "status") {

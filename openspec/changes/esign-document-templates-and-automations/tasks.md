@@ -34,13 +34,14 @@
 
 - [x] 5.1 Registrar toda entrega no audit com o resultado (sem corpo nem token), com contagem acima do limite por minuto
 - [x] 5.2 Tabela `esign_webhook_stats` e atualização a cada entrega
-- [ ] 5.3a Responder `200` (e não `404`) a aviso de documento desconhecido ou evento sem efeito, para o ZapSign não repetir; manter `401` só para token errado
-- [ ] 5.3 Responder `202` logo e confirmar com o provedor na fila de tarefas; manter a conferência periódica como rede de segurança
-- [ ] 5.4 Garantir idempotência e ordem: duplicata responde `200` sem repetir coleta ou automações; `pending` atrasado não desfaz `signed`
-- [ ] 5.5 Tratar `refused` e `expired` como `signed`: confirmação, audit, automações e parada dos lembretes
-- [ ] 5.6 Verificação da assinatura do aviso nos provedores que a oferecem (conforme 4.4)
-- [ ] 5.7 Painel: URL completa, instruções por provedor, resultado da última entrega, "testar webhook", aviso de webhook ausente e cadastro automático do webhook no ZapSign (API, com cabeçalho secreto)
-- [ ] 5.8 Testes: token errado, aviso falso confirmado como `pending`, duplicata, fora de ordem, provedor fora do ar, inundação de entregas inválidas
+- [x] 5.3a Responder `200` (e não `404`) a aviso de documento desconhecido ou evento sem efeito, para o ZapSign não repetir (só ZapSign: os outros provedores não foram verificados); manter `401` só para token errado
+- [x] 5.3 Manter a confirmação com o provedor na própria entrega e responder `200` (não `202`: o ZapSign repete tudo que não for `200`); se o provedor não responde, a entrega recebe `502` e o ZapSign repete; a conferência periódica segue como rede de segurança
+- [x] 5.4 Garantir idempotência e ordem: duplicata responde `200` sem repetir coleta ou automações; `pending` atrasado não desfaz `signed`
+- [x] 5.5 Tratar `refused` e `expired` como `signed`: confirmação, audit, automações e parada dos lembretes
+- [x] 5.6 Assinatura do aviso: o ZapSign não assina os avisos (conferido na documentação); a proteção é o caminho secreto do endereço mais a confirmação no provedor. Os outros provedores não foram verificados nesta mudança
+- [x] 5.7 Painel: último aviso recebido e seu resultado, aviso de webhook ausente (pedidos pendentes há mais de uma hora e nenhum aviso) e cadastro do webhook no ZapSign pela API (só aceita o endereço secreto do próprio site). O botão "testar webhook" foi **retirado**: uma simulação feita pelo próprio servidor não provaria que o ZapSign alcança a URL; o sinal real é o último aviso recebido
+- [ ] 5.7b Instruções por provedor no painel (hoje só Autentique e Clicksign têm texto; falta ZapSign, D4Sign e DocuSign)
+- [x] 5.8 Testes: token errado, aviso falso confirmado como `pending`, duplicata, fora de ordem, provedor fora do ar, inundação de entregas inválidas
 
 ## 6. Automações: ações
 

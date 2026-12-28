@@ -40,6 +40,7 @@ class Stub(BaseHTTPRequestHandler):
     last_body: dict = {}
     fail_create = False
     counter = 0
+    webhooks: list = []
 
     def log_message(self, *a):
         pass
@@ -53,7 +54,13 @@ class Stub(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        Stub.last_body = json.loads(self.rfile.read(n))
+        raw_body = self.rfile.read(n)
+        if self.path.endswith("/user/company/webhook/"):
+            if self.headers.get("Authorization") != "Bearer " + TOKEN:
+                return self._send(403, {"detail": "no"})
+            Stub.webhooks.append(json.loads(raw_body))
+            return self._send(200, {"id": len(Stub.webhooks)})
+        Stub.last_body = json.loads(raw_body)
         Stub.seen_auth.append(self.headers.get("Authorization"))
         if Stub.fail_create or self.headers.get("Authorization") != "Bearer " + TOKEN:
             return self._send(500, {"detail": "boom " + TOKEN})
@@ -610,9 +617,9 @@ class EsignTests(CrmBase):
         self.assertEqual(status, 401)
         self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "pending")
 
-    def test_09_unknown_document_is_404_and_creates_nothing(self):
+    def test_09_unknown_document_is_ignored_and_creates_nothing(self):
         token, domain, record = self.mk()
-        self.assertEqual(self.webhook(domain, "nope")[0], 404)
+        self.assertEqual(self.webhook(domain, "nope")[0], 200)  # ZapSign repeats anything that is not 200, so a delivery that is not ours is acknowledged and ignored
         self.assertEqual(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,)), [])
 
     def test_10_signed_event_stores_the_pdf_once_and_the_owner_can_download_it(self):
@@ -702,7 +709,8 @@ class EsignTests(CrmBase):
         for body in ("{}", "not json", json.dumps({"token": 5}), ""):
             status, _, _ = raw_call("POST", f"/api/esign/webhook/{domain}/{self.webhook_token(domain)}", raw=body,
                                     headers={"Content-Type": "application/json"}, port=PORT)
-            self.assertIn(status, (400, 404), body)  # the router itself refuses a body that is not JSON
+            self.assertIn(status, (200, 400, 404), body)  # not JSON: refused by the router; JSON without a usable document: acknowledged and ignored
+            self.assertEqual(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,)), [])
 
     def test_33b_every_webhook_delivery_is_recorded_without_its_body_or_token(self):
         token, domain, record = self.mk()
@@ -710,7 +718,7 @@ class EsignTests(CrmBase):
         doc = self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
         hook = self.webhook_token(domain)
         self.assertEqual(self.webhook(domain, doc, token="0" * 32)[0], 401)
-        self.assertEqual(self.webhook(domain, "nope")[0], 404)
+        self.assertEqual(self.webhook(domain, "nope")[0], 200)
         Stub.docs[doc] = "signed"
         self.assertEqual(self.webhook(domain, doc)[0], 200)
         self.assertEqual(self.webhook(domain, doc)[0], 200)  # a repeated delivery changes nothing
@@ -729,6 +737,59 @@ class EsignTests(CrmBase):
         audited = self.rows("SELECT COUNT(*) FROM crm_audit WHERE site = ? AND action = 'esign_webhook'", (domain,))[0][0]
         self.assertLessEqual(audited, 20)
         self.assertEqual(self.rows("SELECT total_count FROM esign_webhook_stats WHERE site_domain = ?", (domain,))[0][0], 40)
+
+    def test_33d_a_late_pending_notice_does_not_undo_a_signature_and_a_refusal_is_final(self):
+        token, domain, record = self.mk()
+        self.request(token, domain, record)
+        doc = self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
+        Stub.docs[doc] = "signed"
+        self.assertEqual(self.webhook(domain, doc)[0], 200)
+        Stub.docs[doc] = "pending"  # a stale answer from the provider, as a late or out-of-order notice would find
+        self.assertEqual(self.webhook(domain, doc)[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,))[0][0], "signed")
+        token2, domain2, record2 = self.mk()
+        self.request(token2, domain2, record2)
+        doc2 = self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain2,))[0][0]
+        Stub.docs[doc2] = "refused"
+        self.assertEqual(self.webhook(domain2, doc2)[0], 200)
+        self.assertEqual(self.rows("SELECT state, attach_pending FROM esign_requests WHERE site_domain = ?", (domain2,))[0], ("refused", 0))
+        self.assertEqual(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ?", (domain2,)), [])  # nothing is collected for a refusal
+        Stub.docs[doc2] = "signed"
+        self.assertEqual(self.webhook(domain2, doc2)[0], 200)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain2,))[0][0], "refused")
+
+    def test_33e_the_panel_sees_the_last_delivery_and_a_missing_webhook_warning(self):
+        token, domain, record = self.mk()
+        _, cfg = call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)
+        self.assertEqual(cfg["webhook"]["total"], 0)
+        self.assertIsNone(cfg["webhook"]["last_epoch"])
+        self.assertTrue(cfg["can_register_webhook"])
+        self.request(token, domain, record)
+        conn = self.db()
+        conn.execute("UPDATE esign_requests SET created_epoch = created_epoch - 7200 WHERE site_domain = ?", (domain,))
+        conn.commit(); conn.close()
+        _, cfg = call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)
+        self.assertEqual(cfg["webhook"]["stale_pending"], 1)  # an hour old, no delivery ever: the webhook is probably not registered
+        doc = self.rows("SELECT external_id FROM esign_requests WHERE site_domain = ?", (domain,))[0][0]
+        self.webhook(domain, doc)
+        _, cfg = call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)
+        self.assertEqual((cfg["webhook"]["total"], cfg["webhook"]["last_result"]), (1, "ignored"))
+
+    def test_33f_the_webhook_can_be_registered_at_zapsign_only_with_this_sites_address(self):
+        token, domain, record = self.mk()
+        hook = self.webhook_token(domain)
+        path = f"/api/esign/webhook/{domain}/{hook}"
+        Stub.webhooks.clear()
+        for bad in ("http://x.example" + path, "https://x.example/other", "https://x.example" + path + "?a=1", "", "https://x.example/api/esign/webhook/other/" + hook):
+            status, _ = call("POST", f"/api/sites/{domain}/crm/esign/webhook", {"url": bad}, token, port=PORT)
+            self.assertEqual(status, 422, bad)
+        self.assertEqual(Stub.webhooks, [])
+        status, data = call("POST", f"/api/sites/{domain}/crm/esign/webhook", {"url": "https://x.example" + path}, token, port=PORT)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(Stub.webhooks, [{"url": "https://x.example" + path, "type": ""}])
+        audit = self.rows("SELECT outcome, detail FROM crm_audit WHERE site = ? AND action = 'esign_webhook_register'", (domain,))
+        self.assertEqual(audit, [("ok", "provider=zapsign")])
+        self.assertNotIn(hook, json.dumps(audit))
 
     # ---- the site's document and the public button (4.0) ----
 
