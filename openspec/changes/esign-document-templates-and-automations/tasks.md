@@ -1,15 +1,15 @@
 ## 1. Preparação
 
-- [ ] 1.1 Medir o que a página do Desmultado envia hoje e quais limites de corpo a rota `/document` aplica (8 MB), para fixar os novos limites de anexo
+- [x] 1.1 Medir o que a página do Desmultado envia hoje e quais limites de corpo a rota `/document` aplica (8 MB), para fixar os novos limites de anexo (resultado: o corpo global de 8 MB não cabe Word + fotos; a rota `/document` passa a aceitar até 32 MB, as demais seguem em 8 MB; anexos: até 5, 8 MB cada, 20 MB no total; a página reduz fotos a JPEG de no máximo 1600 px antes de enviar)
 - [ ] 1.2 Confirmar como o `status` da ficha é validado e listado no CRM, e como representar a ordem das etapas
 - [ ] 1.3 Extrair o envio de SMTP da recuperação de conta para um módulo `mailer` reutilizável, sem mudar o comportamento atual (teste de regressão)
 
 ## 2. Anexos do visitante no CRM
 
-- [ ] 2.1 Aceitar `attachments` em `esign_page_document`: quantidade, tamanho, tipo por bytes, cota do site
-- [ ] 2.2 Gravar ficha e anexos na mesma transação; recusar o pedido inteiro se um anexo falhar
-- [ ] 2.3 Garantir que nenhum anexo vai ao provedor e que aparecem no CRM para download
-- [ ] 2.4 Ajustar o `esign.js`/Desmultado-assinatura.html para enviar CNH, CRLV e QSA; testes de ponta a ponta (anexo falso, cota, desistência)
+- [x] 2.1 Aceitar `attachments` em `esign_page_document`: quantidade, tamanho, tipo por bytes, cota do site
+- [x] 2.2 Gravar ficha e anexos na mesma transação; recusar o pedido inteiro se um anexo falhar
+- [x] 2.3 Garantir que nenhum anexo vai ao provedor e que aparecem no CRM para download
+- [x] 2.4 Ajustar o `esign.js`/Desmultado-assinatura.html para enviar CNH, CRLV e QSA; testes de ponta a ponta (anexo falso, cota, desistência)
 
 ## 3. Modelos de documento
 

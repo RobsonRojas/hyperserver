@@ -386,6 +386,36 @@ inline std::string esign_page_data_text(const json& dados) {
 // POST /api/esign/<domain>/document: the page sends the document it built ({document:{name, docx_b64|pdf_b64}, signer, consent,
 // dados?, t?}); it is signed at the provider; the answer is {sign_url, state} (or embed). Needs no fixed document on the site.
 // The `dados` of the page stay in the site's CRM record and are never sent to the provider.
+// Files the visitor attaches on the page (ID photos, vehicle papers): at most 5, 8 MiB each and 20 MiB together, and the type is
+// decided from the bytes (PDF, PNG, JPEG or Word), never from the name. They are stored sealed on the record and are never sent to
+// the provider. A bad file refuses the whole request, so no record is ever left half done.
+struct EsignAttachment { std::string field, kind, name, content; };
+
+inline bool esign_page_attachments(const json& p, std::vector<EsignAttachment>& out, std::string& why) {
+    const json att = p.value("attachments", json::array());
+    if (att.is_null() || (att.is_array() && att.empty())) return true;
+    if (!att.is_array() || att.size() > 5) { why = "at most 5 attachments"; return false; }
+    size_t total = 0;
+    for (const json& a : att) {
+        if (!a.is_object() || !a.value("b64", json()).is_string()) { why = "an attachment is not valid"; return false; }
+        EsignAttachment f;
+        f.field = a.value("field", json()).is_string() ? a["field"].get<std::string>() : "";
+        if (f.field.empty() || f.field.size() > 40 || f.field.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos) { why = "an attachment has no valid field"; return false; }
+        const std::string& b64 = a["b64"].get_ref<const std::string&>();
+        if (b64.empty() || b64.size() > 8u * 1024u * 1024u * 4u / 3u + 8u || !core::base64::decode(b64, f.content) || f.content.empty() || f.content.size() > 8u * 1024u * 1024u) { why = "an attachment is empty or too large"; return false; }
+        total += f.content.size();
+        if (total > 20u * 1024u * 1024u) { why = "the attachments are too large together"; return false; }
+        const std::string kind = core::multipart::detect(f.content).kind;
+        if (kind != "pdf" && kind != "png" && kind != "jpeg" && kind != "docx") { why = "an attachment is not a PDF, image or Word file"; return false; }
+        f.kind = kind;
+        f.name = a.value("name", json()).is_string() ? a["name"].get<std::string>() : f.field + "." + kind;
+        for (char& c : f.name) if (static_cast<unsigned char>(c) < 32 || c == '/' || c == '\\') c = '_';
+        if (f.name.size() > 120) f.name.resize(120);
+        out.push_back(std::move(f));
+    }
+    return true;
+}
+
 inline void esign_page_document(int sock, store::Handle main, const crm::SiteKeys& keys, const std::string& domain, const json& p,
                                 const std::string& client_ip, const std::string& user_agent) {
     auto reject = [&](const char* status, const char* code, const char* msg) { crm_json(sock, status, json{{"error", msg}, {"code", code}}); };
@@ -419,6 +449,18 @@ inline void esign_page_document(int sock, store::Handle main, const crm::SiteKey
                  json{{"error", "this signature provider does not accept that kind of document from the page"}, {"code", "esign_document_type_unsupported"}});
         return;
     }
+    std::vector<EsignAttachment> files;
+    std::string why;
+    if (!esign_page_attachments(p, files, why)) { crm_json(sock, "422 Unprocessable Entity", json{{"error", why}, {"code", "esign_attachment_invalid"}}); return; }
+    if (!files.empty()) {
+        long long incoming = 0;
+        for (const EsignAttachment& f : files) incoming += static_cast<long long>(f.content.size());
+        if (crm::attachment_bytes(main, domain) + incoming > crm::site_storage_limit()) {
+            crm::audit(main, "visitor", "visitor", "esign_request", domain, "", "failed", client_ip, "attachment storage limit");
+            crm_json(sock, "507 Insufficient Storage", json{{"error", "this site cannot accept files right now"}, {"code", "esign_attachment_storage"}});
+            return;
+        }
+    }
     if (esign_hourly_capped(sock, main, domain, client_ip, now)) return;
     if (!token.empty() && !esign_token_spend(sock, main, domain, token, now)) return;
 
@@ -434,7 +476,13 @@ inline void esign_page_document(int sock, store::Handle main, const crm::SiteKey
     json meta = {{"source", "esign-page"}, {"user_agent", user_agent.substr(0, 120)}};
     std::string record_id;
     int rc = 0;
-    if (!crm::insert_record(main, keys, domain, "esign", 1, values, consent, meta, {}, 365, record_id, rc)) { api::error(sock, 503, "storage is busy, try again"); return; }
+    {   // the record and its attachments are stored together or not at all
+        crm::Tx tx(main);
+        bool stored = tx.ok && crm::insert_record(main, keys, domain, "esign", 1, values, consent, meta, {}, 365, record_id, rc);
+        for (size_t i = 0; stored && i < files.size(); ++i)
+            stored = crm::insert_attachment(main, keys, domain, "esign", record_id, files[i].field, files[i].kind, files[i].name, files[i].content, rc);
+        if (!stored || !tx.commit()) { api::error(sock, 503, "storage is busy, try again"); return; }
+    }
     crm::Rec rec;
     bool found = false;
     if (!crm::read_record(main, keys, domain, record_id, rec, found, false) || !found) { api::error(sock, 500, "could not store the request"); return; }

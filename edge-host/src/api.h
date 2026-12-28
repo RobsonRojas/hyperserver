@@ -454,6 +454,18 @@ inline size_t max_body_bytes() {
     return env_size("EDGE_MAX_BODY_BYTES", 8u * 1024u * 1024u);
 }
 
+// The page that signs its own document sends the Word file and the signer's attachments (ID photos) in one JSON body, which is
+// larger than any other public request. Only that route gets the bigger limit (ESIGN_PAGE_MAX_BODY_BYTES, 32 MiB by default);
+// every other route keeps EDGE_MAX_BODY_BYTES. `request` is what has been read so far: the decision needs only its first line.
+inline size_t max_body_bytes_for(const std::string& request) {
+    size_t eol = request.find("\r\n");
+    if (eol == std::string::npos) return max_body_bytes();
+    const std::string line = request.substr(0, eol);
+    if (line.rfind("POST /api/esign/", 0) == 0 && line.find("/document ") != std::string::npos && line.find("/webhook/") == std::string::npos)
+        return std::max(max_body_bytes(), env_size("ESIGN_PAGE_MAX_BODY_BYTES", 32u * 1024u * 1024u));
+    return max_body_bytes();
+}
+
 inline long read_timeout_seconds() {
     return static_cast<long>(env_size("EDGE_READ_TIMEOUT_SECONDS", 10));
 }

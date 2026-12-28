@@ -355,7 +355,7 @@ void worker_process(int server_fd, int worker_slot) {
         http::Request req;
         http::ParseStatus status = http::ParseStatus::Incomplete;
         const size_t max_header = api::max_header_bytes();
-        const size_t max_body = api::max_body_bytes();
+        size_t max_body = api::max_body_bytes();
 
         while (true) {
             ssize_t n = read(new_socket, buffer, sizeof(buffer));
@@ -365,6 +365,7 @@ void worker_process(int server_fd, int worker_slot) {
             }
             if (n == 0) break; // peer closed before the request was complete
             request.append(buffer, static_cast<size_t>(n));
+            max_body = api::max_body_bytes_for(request);
             status = http::parse(request, req, max_header, max_body);
             if (status != http::ParseStatus::Incomplete) break;
         }

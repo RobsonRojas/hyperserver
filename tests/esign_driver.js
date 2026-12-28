@@ -108,6 +108,11 @@ function wsUrl() {
     for (const [id, value] of Object.entries(scenario.page_values)) {
       await evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
     }
+    for (const [id, file] of Object.entries(scenario.upload_files || {})) {   // files chosen the way a person does: through the file input
+      const root = await send("DOM.getDocument", {});
+      const node = await send("DOM.querySelector", { nodeId: root.result.root.nodeId, selector: "#" + id });
+      await send("DOM.setFileInputFiles", { nodeId: node.result.nodeId, files: [file] });
+    }
     const shot = async (name) => {
       if (!scenario.screenshot_dir) return;
       try { const r = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });

@@ -297,12 +297,24 @@ $("go").addEventListener("click",async()=>{
 /* Assinatura: a plataforma (o bloco data-esign-button, escondido por CSS) informa o domínio do site; o documento vai para o endereço dela. */
 const ESIGN_DOMAIN=(document.querySelector("[data-esign-button]")||{getAttribute:()=>""}).getAttribute("data-esign-domain")||"";
 const SIGN_URL=ESIGN_DOMAIN?"/api/esign/"+encodeURIComponent(ESIGN_DOMAIN)+"/document":"";
-const SIGN_ERRORS={esign_rate_limited:"Muitos pedidos agora. Tente de novo em alguns minutos.",esign_provider_missing:"A assinatura não está disponível neste site.",esign_document_type_unsupported:"A assinatura não está disponível neste site.",esign_unavailable:"A assinatura não está disponível agora. Tente de novo em alguns minutos.",invalid_signer:"Confira o nome e o e-mail informados.",esign_file_invalid:"Não foi possível gerar a procuração. Tente de novo."};
+const SIGN_ERRORS={esign_attachment_invalid:"Um dos arquivos enviados (CNH, CRLV ou QSA) não é aceito. Use foto JPG ou PNG, PDF ou Word, de até 8 MB.",esign_attachment_storage:"Não foi possível guardar os arquivos agora. Tente de novo mais tarde.",esign_rate_limited:"Muitos pedidos agora. Tente de novo em alguns minutos.",esign_provider_missing:"A assinatura não está disponível neste site.",esign_document_type_unsupported:"A assinatura não está disponível neste site.",esign_unavailable:"A assinatura não está disponível agora. Tente de novo em alguns minutos.",invalid_signer:"Confira o nome e o e-mail informados.",esign_file_invalid:"Não foi possível gerar a procuração. Tente de novo."};
 function missing(){
   const val=id=>$(id).value.trim();
   const c=[["rua","endereço"],["num","número"],["bairro","bairro"],["mun","município"],["cep","CEP"],["tel","telefone"],["email","e-mail"]];
   const b=mode==="pf"?[["nome","nome"],["civil","estado civil"],["prof","profissão"],["cpf","CPF"]]:[["razao","razão social"],["cnpj","CNPJ"],["nome","nome do representante"],["civil","estado civil"],["prof","profissão"],["cpf","CPF"],["rua2","endereço do representante"],["num2","número do representante"],["bairro2","bairro do representante"],["mun2","município do representante"],["cep2","CEP do representante"]];
   return b.concat(c).filter(x=>!val(x[0])).map(x=>x[1]);
+}
+async function attachments(){
+  const out=[],names={1:"cnh",2:"crlv",3:"qsa"};
+  for(const n of [1,2,3]){
+    const f=files[n]; if(!f)continue;
+    if(n===3&&mode!=="pj")continue;
+    let blob=f,ext=(f.name.split(".").pop()||"").toLowerCase();
+    if(/^image\//.test(f.type)){blob=await shrink(f);ext="jpg"}
+    if(blob.size>8*1024*1024)throw new Error("O arquivo "+f.name+" passa de 8 MB. Envie uma versão menor.");
+    out.push({field:names[n],name:names[n]+"."+ext,b64:await b64(blob)});
+  }
+  return out;
 }
 function b64(blob){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(String(r.result).split(",")[1]);r.onerror=()=>rej(new Error("arquivo"));r.readAsDataURL(blob)})}
 async function buildDocx(){
@@ -343,7 +355,7 @@ $("sign").addEventListener("click",async()=>{
   if(need.length){d.className="err";d.textContent="Faltam: "+need.join(", ")+".";return}
   d.className="info";d.textContent="Preparando a assinatura…";$("sign").disabled=true;
   try{
-    const dados=rowData(),docx=await b64(await buildDocx());
+    const dados=rowData(),docx=await b64(await buildDocx()),anexos=await attachments();
     let link="";
     if(SIGN_URL){
       let r;
@@ -352,6 +364,7 @@ $("sign").addEventListener("click",async()=>{
           signer:{name:$("nome").value.trim(),email:$("email").value.trim()},
           consent:true,
           document:{name:"Procuração - "+$("nome").value.trim(),docx_b64:docx},
+          attachments:anexos,
           dados:dados})});
       }catch(e){throw new Error("Sem conexão com o servidor. Confira a internet e tente de novo.")}
       let j={};try{j=await r.json()}catch(e){}

@@ -464,7 +464,7 @@ class EsignTests(CrmBase):
         threading.Thread(target=cls.ds_stub.serve_forever, daemon=True).start()
         cls.workdir = tempfile.mkdtemp(prefix="esign-")
         cls.log = os.path.join(cls.workdir, "edge.log")
-        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_API_BASE_DOCUSIGN": f"http://127.0.0.1:{DS_STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "LEAD_RETENTION_INTERVAL_SECONDS": "3600", "ESIGN_SITE_HOURLY": "5", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
+        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_API_BASE_DOCUSIGN": f"http://127.0.0.1:{DS_STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "LEAD_RETENTION_INTERVAL_SECONDS": "3600", "ESIGN_SITE_HOURLY": "5", "CRM_SITE_STORAGE_BYTES": "9000000", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
         cls.addClassCleanup(stop_edge, cls.proc)
         _, login = call("POST", "/api/login", {"username": ADMIN[0], "password": ADMIN[1]}, port=PORT)
         cls.admin = login["token"]
@@ -1901,6 +1901,90 @@ class EsignTests(CrmBase):
         self.assertEqual(Stub.counter, before, "nothing may be sent to the provider")
         self.assertEqual(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,)), [])
 
+    # ---- visitor attachments (esign-document-templates-and-automations, 2) ----
+
+    JPEG = b"\xff\xd8\xff\xe0" + b"\x00\x10JFIF\x00" + b"cnh-foto-SECRETA" * 20
+    PNGB = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+    def att(self, field, data, name=None):
+        return {"field": field, "name": name or field, "b64": base64.b64encode(data).decode()}
+
+    def no_new_records(self, domain):
+        self.assertEqual(self.rows("SELECT id FROM crm_records WHERE site_domain = ?", (domain,)), [])
+        self.assertEqual(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ?", (domain,)), [])
+        self.assertEqual(self.rows("SELECT id FROM esign_requests WHERE site_domain = ?", (domain,)), [])
+
+    def test_138_the_visitors_attachments_are_stored_sealed_on_the_record_and_never_reach_the_provider(self):
+        token, domain = self.page_site()
+        Stub.last_body = {}
+        body = self.page_body(attachments=[self.att("cnh", self.JPEG, "cnh.jpg"), self.att("crlv", PDF, "crlv.pdf")])
+        status, data = self.visitor(domain, "POST", "document", body)
+        self.assertEqual(status, 201, data)
+        rows = self.rows("SELECT field_key, kind, size, data FROM crm_attachments WHERE site_domain = ? ORDER BY field_key", (domain,))
+        self.assertEqual([(r[0], r[1]) for r in rows], [("cnh", "jpeg"), ("crlv", "pdf")])
+        self.assertNotIn(b"cnh-foto-SECRETA", rows[0][3])                                       # sealed with the site key
+        self.assertNotIn("cnh-foto-SECRETA", json.dumps(Stub.last_body))                        # the provider only gets the document
+        self.assertNotIn(base64.b64encode(self.JPEG).decode()[:40], json.dumps(Stub.last_body))
+        record = self.rows("SELECT id FROM crm_records WHERE site_domain = ? AND form_id = 'esign'", (domain,))[0][0]
+        status, got = call("GET", f"/api/sites/{domain}/crm/records/{record}", token=token, port=PORT)
+        self.assertEqual(status, 200, got)
+        listed = got["record"]["attachments"]
+        self.assertEqual(sorted((a["field"], a["name"]) for a in listed), [("cnh", "cnh.jpg"), ("crlv", "crlv.pdf")])
+        att_id = [a["id"] for a in listed if a["field"] == "cnh"][0]
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM crm_attachments WHERE site_domain = ?", (domain,))[0][0], 2)
+
+    def test_139_a_file_that_is_not_what_its_name_says_refuses_the_whole_request(self):
+        token, domain = self.page_site()
+        Stub.counter_before = Stub.counter
+        for bad in (self.att("cnh", b"this is plain text, not a picture", "cnh.jpg"), self.att("x", b"MZ\x90\x00 executable", "x.pdf"), self.att("Bad Field!", self.JPEG)):
+            status, data = self.visitor(domain, "POST", "document", self.page_body(attachments=[self.att("ok", self.PNGB), bad]))
+            self.assertEqual(status, 422, data)
+            self.assertEqual(data["code"], "esign_attachment_invalid")
+        self.no_new_records(domain)
+        self.assertEqual(Stub.counter, Stub.counter_before)                                      # nothing was created at the provider either
+
+    def test_140_count_and_size_limits_refuse_the_whole_request(self):
+        token, domain = self.page_site()
+        status, data = self.visitor(domain, "POST", "document", self.page_body(attachments=[self.att(f"f{i}", self.PNGB) for i in range(6)]))
+        self.assertEqual((status, data["code"]), (422, "esign_attachment_invalid"))
+        big = b"\xff\xd8\xff\xe0" + b"x" * (8 * 1024 * 1024)
+        status, data = self.visitor(domain, "POST", "document", self.page_body(attachments=[self.att("a", big)]))
+        self.assertEqual((status, data["code"]), (422, "esign_attachment_invalid"))
+        self.no_new_records(domain)
+
+    def test_141_the_site_storage_limit_refuses_the_request_with_a_clear_answer(self):
+        token, domain = self.page_site()
+        photo = b"\xff\xd8\xff\xe0" + b"x" * (3 * 1024 * 1024)
+        self.assertEqual(self.visitor(domain, "POST", "document", self.page_body(attachments=[self.att("a", photo)]))[0], 201)
+        self.assertEqual(self.visitor(domain, "POST", "document", self.page_body(attachments=[self.att("a", photo)]))[0], 201)
+        status, data = self.visitor(domain, "POST", "document", self.page_body(attachments=[self.att("a", photo)]))
+        self.assertEqual((status, data["code"]), (507, "esign_attachment_storage"))
+        self.assertEqual(len(self.rows("SELECT id FROM crm_records WHERE site_domain = ?", (domain,))), 2)
+
+    def test_142_a_body_larger_than_the_usual_limit_is_taken_only_on_this_route(self):
+        token, domain = self.page_site()
+        photo = b"\xff\xd8\xff\xe0" + b"y" * (3200 * 1024)
+        body = self.page_body(attachments=[self.att("a", photo), self.att("b", photo)], dados={"pad": "x" * 100})
+        self.assertGreater(len(json.dumps(body)), 8 * 1024 * 1024)                               # over EDGE_MAX_BODY_BYTES
+        status, data = self.visitor(domain, "POST", "document", body)
+        self.assertEqual(status, 201, str(data)[:200])
+        try:                                                                                     # the same size elsewhere is still refused
+            status, _ = self.visitor(domain, "POST", "request", {"pad": "x" * (9 * 1024 * 1024)})
+            self.assertIn(status, (400, 413))
+        except OSError:
+            pass
+
+    def test_143_a_signer_who_leaves_keeps_the_record_and_the_files_with_the_request_failed_or_pending(self):
+        token, domain = self.page_site()
+        Stub.fail_create = True
+        try:
+            status, data = self.visitor(domain, "POST", "document", self.page_body(attachments=[self.att("a", self.PNGB)]))
+        finally:
+            Stub.fail_create = False
+        self.assertEqual(status, 502, data)
+        self.assertEqual(len(self.rows("SELECT id FROM crm_attachments WHERE site_domain = ?", (domain,))), 1)
+        self.assertEqual(self.rows("SELECT state FROM esign_requests WHERE site_domain = ?", (domain,)), [("error",)])
+
     def test_123_a_big_document_within_the_limits_works_and_one_over_them_is_refused(self):
         token, domain = self.page_site()
         ok = b"%PDF-" + b"x" * (5 * 1024 * 1024)                   # 5 MB: about 6.7 MB in base64, still inside the 8 MB body limit
@@ -2112,6 +2196,29 @@ class EsignTests(CrmBase):
         self.assertEqual(Stub.last_body["signers"][0]["name"], "Maria Souza")
         self.assertTrue(Stub.last_body["name"].startswith("Procuração - Maria Souza"))
         self.assertNotIn("123.456.789-09", json.dumps({k: v for k, v in Stub.last_body.items() if k != "base64_docx"}))   # the CPF stays in the document and the CRM
+
+    def test_144_the_signing_page_sends_the_chosen_cnh_and_crlv_and_they_land_on_the_crm_record(self):
+        import struct
+        import tempfile
+        import zlib
+        token, domain, jszip = self.signing_page_site()
+        def png(w=64, h=48):
+            raw = b"".join(b"\x00" + b"\xc8\x20\x20" * w for _ in range(h))
+            def chunk(t, d):
+                return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+        with tempfile.TemporaryDirectory() as tmp:
+            cnh, crlv = os.path.join(tmp, "minha-cnh.png"), os.path.join(tmp, "crlv.pdf")
+            with open(cnh, "wb") as fh: fh.write(png())
+            with open(crlv, "wb") as fh: fh.write(PDF)
+            before = Stub.counter
+            out = self.run_signing_page(domain, jszip, "pf", self.PF_VALUES, upload_files={"f1": cnh, "f2": crlv})
+        self.assertEqual(len(out["opened"]), 1, out)
+        self.assertEqual(Stub.counter, before + 1)
+        rows = self.rows("SELECT field_key, kind FROM crm_attachments WHERE site_domain = ? ORDER BY field_key", (domain,))
+        self.assertEqual(rows, [("cnh", "jpeg"), ("crlv", "pdf")])                              # the picture is shrunk to a JPEG by the page, the PDF goes as it is
+        self.assertNotIn("attachments", Stub.last_body)
+        self.assertNotIn(base64.b64encode(PDF).decode(), json.dumps({k: v for k, v in Stub.last_body.items() if k != "base64_docx"}))
 
     def test_134_legal_entity_the_same_flow_with_the_company_and_its_representative(self):
         token, domain, jszip = self.signing_page_site()
