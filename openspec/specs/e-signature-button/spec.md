@@ -2,9 +2,7 @@
 
 ## Purpose
 Lets a site page send a document and the signer to the configured e-signature provider and take the visitor to the provider's signing page, keeping the page data in the site CRM.
-
 ## Requirements
-
 ### Requirement: Sign the Document Sent by the Page
 A plataforma SHALL oferecer `POST /api/esign/<domínio>/document`, que recebe do visitante, pela página do site, um documento (`document.name` e `document.docx_b64` ou `document.pdf_b64`), o signatário (`signer.name`, `signer.email`) e o consentimento, cria o pedido de assinatura no provedor configurado com esse documento e responde `{"sign_url": ..., "state": "pending"}` (ou `embed`, quando o provedor não tem link). A rota SHALL funcionar sem que o dono tenha cadastrado um documento fixo.
 
@@ -68,3 +66,76 @@ A rota do documento da página SHALL aceitar anexos do visitante (`attachments`:
 #### Scenario: Visitor leaves before signing
 - **WHEN** o visitante fecha a página do provedor sem assinar
 - **THEN** a ficha e os anexos continuam no CRM com o pedido `pending`
+
+### Requirement: Botão padronizado
+O sistema SHALL renderizar um botão "Assinar documento" idêntico para todos os provedores, com rótulo, acessibilidade e estilo do tema do site, sem expor o nome do provedor no HTML estático.
+
+#### Scenario: Qualquer provedor
+- **WHEN** o site usa ZapSign, e depois o dono troca para Clicksign
+- **THEN** o HTML do botão não muda
+
+#### Scenario: Acessibilidade
+- **WHEN** o botão é renderizado
+- **THEN** ele é um elemento focável com rótulo textual e funciona por teclado
+
+### Requirement: Abrir o assinador
+Ao ser acionado, o botão SHALL pedir uma solicitação de assinatura ao sistema e abrir o assinador do provedor com o link devolvido, mostrando estado de carregamento e mensagem de erro.
+
+#### Scenario: Sucesso
+- **WHEN** o visitante clica no botão e a solicitação é criada
+- **THEN** o assinador do provedor abre na mesma janela ou em nova janela
+
+#### Scenario: Provedor sem link direto
+- **WHEN** o provedor não devolve um link de assinatura e oferece um assinador embutido (Clicksign)
+- **THEN** o botão carrega o script do assinador a partir de um endereço fixo no código da página, mostra o assinador dentro da própria página e nunca carrega script indicado pela resposta do servidor
+
+#### Scenario: Página de assinatura embutida
+- **WHEN** o provedor oferece a página de assinatura para ser exibida em um quadro (D4Sign)
+- **THEN** o botão monta o quadro a partir de um host fixo no código, do id do documento validado e do nome e e-mail que o visitante digitou, aceita mensagens só da origem do quadro e mostra a conclusão, sem tratar a mensagem como prova de assinatura
+
+#### Scenario: Falha
+- **WHEN** a solicitação falha
+- **THEN** o botão mostra uma mensagem clara e permite tentar de novo, sem expor detalhes internos
+
+#### Scenario: Duplo clique
+- **WHEN** o visitante clica duas vezes
+- **THEN** só uma solicitação é criada
+
+### Requirement: Botão indisponível sem provedor
+O sistema SHALL mostrar o botão como indisponível, sem acionar nada, quando o site não tem provedor ativo.
+
+#### Scenario: Site sem provedor
+- **WHEN** a página é publicada sem provedor configurado
+- **THEN** o botão aparece desabilitado com uma explicação
+
+### Requirement: Inserção em páginas
+O sistema SHALL permitir inserir o botão em qualquer página do site e no template `triagem`, informando o documento a assinar.
+
+#### Scenario: Página com o botão
+- **WHEN** o dono inclui o botão em uma página
+- **THEN** a página publicada contém o botão e nenhum segredo do provedor
+
+#### Scenario: Sem JavaScript
+- **WHEN** o navegador não executa JavaScript
+- **THEN** a página mostra um aviso de que a assinatura exige JavaScript
+
+### Requirement: Owner Button As Signature Trigger
+Um elemento da página do dono marcado com `data-esign-trigger` SHALL abrir e fechar o formulário de assinatura do bloco da plataforma. Quando a página contém esse marcador, a plataforma SHALL inserir o bloco sem o seu próprio botão "Assinar documento". Sem marcador, o comportamento atual SHALL ser mantido.
+
+#### Scenario: Owner button opens the form
+- **WHEN** a página tem `<button data-esign-trigger>Assinar procuração</button>` e a assinatura está ativa
+- **THEN** o bloco da plataforma não mostra o botão "Assinar documento"
+- **AND** clicar no botão do dono mostra o formulário (nome, e-mail, consentimento)
+
+#### Scenario: No marker keeps the platform button
+- **WHEN** a página não tem `data-esign-trigger`
+- **THEN** o bloco traz o botão "Assinar documento" como antes
+
+#### Scenario: Marker added after the block exists
+- **WHEN** o dono adiciona o marcador a uma página que já tem o bloco e a assinatura é republicada
+- **THEN** o bloco é regravado sem o botão próprio, e repetir a operação não muda a página
+
+#### Scenario: Agent adds the marker
+- **WHEN** o dono pede ao agente que o botão "Assinar procuração" abra a assinatura
+- **THEN** o agente adiciona `data-esign-trigger` a esse botão, sem editar o bloco da plataforma
+

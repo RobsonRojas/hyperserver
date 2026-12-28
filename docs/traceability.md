@@ -114,6 +114,7 @@ faltar entrada.
 | Abrir o assinador | add-e-signature-providers | `ai-landing-engine/esign.js` | `tests/test_esign.py` (Chrome), `ai-landing-engine/tests/test_esign_button.py` |
 | Botão indisponível sem provedor | add-e-signature-providers | `ai-landing-engine/esign_button.py` | `ai-landing-engine/tests/test_esign_button.py`, `tests/test_esign.py` |
 | Inserção em páginas | add-e-signature-providers | `ai-landing-engine/esign_button.py`, `edge-host/src/esign_routes.h` (`esign_publish`) | `ai-landing-engine/tests/test_esign_button.py`, `tests/test_esign.py` |
+| Owner Button As Signature Trigger | esign-trigger-on-existing-button | `ai-landing-engine/esign_button.py`, `ai-landing-engine/esign.js` | `tests/test_esign.py`, `ai-landing-engine/tests/test_esign_button.py` |
 | Password visibility toggle | add-show-password-toggle | `admin-panel/index.html` | `tests/browser/password_toggle_check.mjs` |
 | Locate the Target Text in Large Files | ai-locate-text-in-large-files | `ai-landing-engine/site_locate.py`, `ai-landing-engine/llm_adapter.py` | `ai-landing-engine/tests/test_site_locate.py`, `ai-landing-engine/tests/test_large_upload_editing.py` |
 | Unambiguous Replacement in Uploaded Files | ai-locate-text-in-large-files | `ai-landing-engine/site_agent.py` (`replace_in_uploaded_file`) | `ai-landing-engine/tests/test_large_upload_editing.py`, `ai-landing-engine/tests/test_uploaded_static_agent.py` |
