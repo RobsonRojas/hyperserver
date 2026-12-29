@@ -44,7 +44,7 @@
 ## 7. Religar a IA
 
 - [x] 7.1 `LLM_ALLOWED_SITES` para ligar por site; documentar em `ops/DEPLOY.md`
-- [ ] 7.2 Em `desmultado-teste-u2`: pedir a procuração a partir de uma página sem assinatura e conferir o resultado real; reverter o teste depois, se o dono pedir
+- [x] 7.2 Em `desmultado-teste-u2` (2026-12-29, pela rota real do admin, no servidor): a página `Desmultado.html` sem assinatura foi publicada no site de teste, o modelo "Procuração (pessoa física)" foi copiado e a IA recebeu o pedido do dono. Resultado com `claude-haiku-4-5`: 24 passos, US$ 0,51, 15 alterações; a ligação fechou (`verify` sem pendências): 8 campos ligados, RG/UF/procurador/poderes como texto fixo, CNH e CRLV como anexos, botão `#sign` como envio, `esign-wire.js` na página e o texto original intacto. Não cliquei em Assinar (nenhum documento criado no ZapSign). Achados: (a) com o limite comum a tarefa estourava, e a página real precisou de 36 passos e US$ 0,60 (corrigido, `53541d9`); (b) a IA escolheu sozinha "Santa Catarina" para o UF, que o dono não disse (o dono deve revisar o texto fixo antes de usar); (c) a chave do Gemini do `edge.env` é do plano gratuito e esgotou a cota diária de requisições com a avaliação (`GenerateRequestsPerDayPerProjectPerModel-FreeTier`), então o teste usou o Haiku temporariamente. Tudo revertido ao fim: página restaurada byte a byte, modelo removido, `edge.env` de volta (IA desligada, provedor Gemini).
 - [ ] 7.3 Ligar para os demais sites só com autorização expressa do dono da plataforma
 
 ## 8. Documentação
