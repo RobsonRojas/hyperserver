@@ -136,6 +136,59 @@ class PromptCaching(LoopBase):
         self.assertEqual(got["tokens_in"], 1000 + 10000 + 2000)       # 1.25x to write, 0.1x to read
 
 
+class ProviderFallback(LoopBase):
+    def setUp(self):
+        super().setUp()
+        extra = {"GOOGLE_AI_API_KEY": "g", "LLM_PROVIDER_PRIMARY": "gemini", "LLM_MODEL_PRIMARY": "gemini-3.5-flash-lite",
+                 "LLM_PROVIDER_FALLBACK": "anthropic", "LLM_MODEL_FALLBACK": "claude-haiku-4-5"}
+        patcher = mock.patch.dict(os.environ, extra)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def post(self, google_status, claude):
+        seen = []
+        def fake(url, *, headers, json_body, timeout):
+            seen.append("google" if "generativelanguage" in url else "anthropic")
+            if "generativelanguage" in url:
+                return FakeResponse(google_status, {"error": {"message": "x"}})
+            return claude.pop(0)
+        return fake, seen
+
+    def test_a_provider_out_of_quota_is_replaced_by_the_configured_fallback(self):
+        fake, seen = self.post(429, [turn(("search_in_files", {"query": "Multa"})), turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Multa</h1>"})), turn(("finish", {"summary": "feito"}))])
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=fake):
+            result = site_agent.apply_instruction(self.site, "acrescente (teste) ao título")
+        self.assertEqual(result["status"], "preview")
+        self.assertIn("anthropic", seen)
+        self.assertEqual(seen[-1], "anthropic")
+        self.assertTrue(seen.count("google") >= 1)
+
+    def test_a_refused_key_also_falls_back_but_the_budget_does_not(self):
+        fake, seen = self.post(403, [turn(("finish", {"summary": "nada"}))])
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=fake):
+            with self.assertRaises(site_agent.CustomizationError) as raised:
+                site_agent.apply_instruction(self.site, "faça algo")
+        self.assertIn("anthropic", seen)
+        self.assertNotEqual(getattr(raised.exception, "code", ""), "llm_unavailable")   # the fallback answered: a plain "could not do it"
+        with open(os.environ["LLM_BUDGET_STATE_PATH"], "w") as fh:
+            json.dump({"month": __import__("time").strftime("%Y-%m"), "spent_usd": 99}, fh)
+        fake, seen = self.post(200, [])
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=fake):
+            with self.assertRaises(site_agent.CustomizationError) as raised:
+                site_agent.apply_instruction(self.site, "faça algo")
+        self.assertEqual((raised.exception.code, raised.exception.reason), ("llm_unavailable", "budget"))
+        self.assertEqual(seen, [])
+
+    def test_without_a_fallback_the_failure_is_reported(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+            fake, seen = self.post(429, [])
+            with mock.patch.object(llm_adapter, "_http_post", side_effect=fake):
+                with self.assertRaises(site_agent.CustomizationError) as raised:
+                    site_agent.apply_instruction(self.site, "faça algo")
+        self.assertEqual((raised.exception.code, raised.exception.reason), ("llm_unavailable", "server"))
+        self.assertEqual(set(seen), {"google"})
+
+
 class ReadTools(LoopBase):
     def test_search_finds_text_inside_a_script_and_read_range_returns_the_surroundings(self):
         found = json.loads(agent_loop.tool_search(self.site, {"query": "sócio administrador"}))

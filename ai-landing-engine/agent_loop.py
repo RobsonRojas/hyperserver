@@ -750,11 +750,12 @@ def _names_to_look_for(instruction: str) -> bool:
     return bool(_SEARCHABLE_NAME.search(instruction or ""))
 
 
-def _provider(strong: bool = False) -> dict | None:
-    """The configured primary provider that has a key (Anthropic or Google); with ``strong``, the same provider on the stronger model."""
-    for pcfg in llm_adapter._providers():
-        if pcfg["provider"] not in _TURNS:
-            continue
+def _provider(strong: bool = False, skip: tuple = (), prefer: str = "") -> dict | None:
+    """The configured primary provider that has a key (Anthropic or Google); with ``strong``, the same provider on the stronger model.
+    ``skip`` leaves providers out (one that just failed); ``prefer`` puts one first (the one a session already started with)."""
+    candidates = [c for c in llm_adapter._providers() if c["provider"] in _TURNS and c["provider"] not in skip]
+    candidates.sort(key=lambda c: c["provider"] != prefer)
+    for pcfg in candidates:
         if strong:
             model = os.environ.get("LLM_AGENT_STRONG_MODEL", "").strip()
             if not model:
@@ -992,15 +993,38 @@ def start(site_dir: str, instruction: str, kind: str, esign_ready: bool | None =
     return _run_attempts(site_dir, session, kind, instruction)
 
 
+# A provider that is down, out of quota or refusing its key is replaced by the next configured one (LLM_PROVIDER_FALLBACK); a bad request
+# of ours, the budget and "the AI is off" are not the provider's fault and are not retried elsewhere.
+_FALLBACK_REASONS = ("server", "unreachable", "auth", "config")
+
+
 def _run_attempts(site_dir: str, session: dict, kind: str, instruction: str) -> dict:
+    skipped: tuple = ()
+    while True:
+        pcfg = _provider(skip=skipped, prefer=session.get("provider", ""))
+        if pcfg is None:
+            raise llm_adapter.LLMUnavailable("no provider configured (missing API key)", "no_key")
+        try:
+            session["provider"] = pcfg["provider"]
+            return _run_with(site_dir, session, kind, instruction, pcfg)
+        except llm_adapter.LLMUnavailable as exc:
+            # Only a provider that has not made progress can be swapped without confusing the next one: a Gemini conversation carries
+            # thought signatures that Claude does not need and Claude's turns lack the ones Gemini asks for, so Gemini never takes over a started
+            # conversation; Claude can (its messages are rebuilt from the neutral history).
+            nxt = _provider(skip=skipped + (pcfg["provider"],))
+            if exc.reason not in _FALLBACK_REASONS or nxt is None or (session["steps"] and nxt["provider"] != "anthropic"):
+                raise
+            skipped += (pcfg["provider"],)
+
+
+def _run_with(site_dir: str, session: dict, kind: str, instruction: str, pcfg: dict) -> dict:
     import site_agent
-    pcfg = _provider()
     try:
         with _working_copy(site_dir) as copy:
             _replay(copy, session["edits"])
             return _drive(site_dir, copy, session, pcfg, kind, instruction)
     except site_agent.CustomizationError as exc:
-        strong = _provider(strong=True)
+        strong = _provider(strong=True, prefer=pcfg["provider"])
         # Only a plain "could not do it" is worth one more try with the stronger model, inside the same cost ceiling.
         if strong is None or session["edits"] or getattr(exc, "code", "") != "not_understood" or getattr(exc, "specific", False) \
                 or session["cost"] >= max_usd() or session.get("strong"):

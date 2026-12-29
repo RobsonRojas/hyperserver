@@ -660,6 +660,10 @@ No laço do agente (sites enviados com assinatura ativa) o modelo ganhou, além 
   diz quantas ligações foram feitas e o que faltava, para o dono dividir o pedido.
 - A IA continua **desligada em produção** (`LLM_ENABLED=false`) até o dono da plataforma religar (ver "Ligar a IA por site").
 
+### Provedor reserva (`LLM_PROVIDER_FALLBACK`)
+
+Produção: primário `gemini` (`LLM_MODEL_PRIMARY=gemini-3.5-flash-lite`), reserva `anthropic` (`LLM_MODEL_FALLBACK=claude-haiku-4-5`). O loop do agente troca para o reserva quando o primário falha por cota/limite (429), erro 5xx, rede, chave recusada ou modelo inexistente; orçamento esgotado e IA desligada não trocam. Gemini nunca assume uma conversa já iniciada (as assinaturas de pensamento dele não existem nos turnos do Claude); o Claude pode assumir a do Gemini. Custo no reserva: cerca de US$ 0,10 por pedido na página grande (com o cache de prompt); conta no mesmo `LLM_MONTHLY_BUDGET_USD`.
+
 ### Ligar a IA por site (`LLM_ALLOWED_SITES`)
 
 `LLM_ENABLED` segue sendo a chave geral (`false` desliga tudo e vence qualquer lista). `LLM_ALLOWED_SITES` limita a IA a certos sites:
