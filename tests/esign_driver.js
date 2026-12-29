@@ -108,6 +108,24 @@ function wsUrl() {
     if (scenario.mode === "wire") await waitFor(`!!document.getElementById(${JSON.stringify(BTN)})`, "the wired page");
     else if (scenario.mode !== "template") await evaluate(`document.getElementById(${JSON.stringify(scenario.mode === "pj" ? "mpj" : "mpf")}).click(), true`);
     else await waitFor("!!document.getElementById('esign-send')", "the generated form");
+    // Steps a person does before the form is filled: choose a file, tick a box, type (trusted keystrokes), wait, and note what the page shows.
+    for (const st of scenario.pre_steps || []) {
+      if (st.op === "upload") {
+        const root = await send("DOM.getDocument", {});
+        const node = await send("DOM.querySelector", { nodeId: root.result.root.nodeId, selector: st.selector });
+        await send("DOM.setFileInputFiles", { nodeId: node.result.nodeId, files: [st.file] });
+      } else if (st.op === "click") {
+        await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(st.selector)}); e.click(); return true; })()`);
+      } else if (st.op === "type") {
+        await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(st.selector)}); e.focus(); e.select && e.select(); return true; })()`);
+        await send("Input.insertText", { text: st.text });
+      } else if (st.op === "wait") {
+        await waitFor(st.expr, st.expr);
+      } else if (st.op === "snapshot") {
+        out.steps[st.key] = await evaluate(st.expr);
+      }
+      await sleep(st.pause || 150);
+    }
     for (const k of scenario.pre_clicks || []) { await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(k)}); e.click(); e.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`); await sleep(100); }
     for (const [id, value] of Object.entries(scenario.page_values)) {
       await evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);

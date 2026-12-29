@@ -179,6 +179,12 @@ function wsUrl() {
     out.steps.webhook = await evaluate("document.querySelector('[data-testid=esign-webhook]').innerText");
     out.steps.webhook_status = await evaluate("(document.querySelector('[data-testid=esign-webhook-status]') || {}).innerText || ''");
     out.steps.register_button = await evaluate("!!document.querySelector('[data-action=esign-register-webhook]')");
+    out.steps.reading_before = await evaluate("document.querySelector('[data-testid=esign-reading-usage]').innerText");
+    out.steps.reading_checked_before = await evaluate("document.querySelector('[data-action=esign-reading-toggle]').checked");
+    await evaluate("window.confirm = () => true; true");
+    await click('[data-action="esign-reading-toggle"]');
+    await waitFor("document.querySelector('[data-action=esign-reading-toggle]').checked === true", "reading turned on");
+    out.steps.reading_checked_after = await evaluate("document.querySelector('[data-action=esign-reading-toggle]').checked");
     out.steps.provider_notes = {};
     for (const [prov, id] of [["zapsign", "esign-zapsign-note"], ["d4sign", "esign-d4sign-note"], ["docusign", "esign-docusign-note"], ["autentique", "esign-autentique-note"]]) {
       await set("provider", prov);

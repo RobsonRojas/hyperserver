@@ -1041,6 +1041,13 @@
                             <label class="text-sm block mb-2">Enviar PDF <input type="file" accept="application/pdf,.pdf" @change="esignUpload" class="block" data-field="document"></label>
                             <button v-if="esign.doc.configured" @click="esignRemoveDocument" class="text-red-700 hover:underline text-sm" data-action="esign-remove-doc">Remover documento</button>
                         </div>
+                        <div class="border rounded p-3 mb-3" data-testid="esign-reading">
+                            <h3 class="font-semibold mb-2">Leitura de documentos por IA <span class="text-xs font-normal text-gray-500">(opcional)</span></h3>
+                            <p class="text-xs text-gray-500 mb-2">Preenche o formulário a partir da foto ou do PDF de uma CNH, CRLV, cartão CNPJ ou QSA, nas páginas que declaram <code>data-esign-read-as</code>. A imagem é enviada a um provedor de IA, não é guardada, e o visitante concorda antes de enviar.</p>
+                            <p v-if="esign.reading.loaded && !esign.reading.ai_enabled" class="text-xs text-red-700 mb-2" data-testid="esign-reading-ai-off">A IA está desligada na plataforma: enquanto isso, o visitante preenche à mão.</p>
+                            <label class="text-sm"><input type="checkbox" :checked="esign.reading.enabled" @change="esignReadingToggle" data-action="esign-reading-toggle"> Ler documentos neste site</label>
+                            <p class="text-xs text-gray-600 mt-1" data-testid="esign-reading-usage">Neste mês: {{ esign.reading.reads }} leitura(s), custo estimado US$ {{ Number(esign.reading.cost_usd || 0).toFixed(4) }}.</p>
+                        </div>
                         <div class="border rounded p-3 mb-3" data-testid="esign-automations">
                             <h3 class="font-semibold mb-2">Automações da assinatura</h3>
                             <p class="text-xs text-gray-500 mb-2">O que acontece quando um documento é assinado, recusado ou expira, e lembretes para quem não assinou. Cada mudança dispara cada automação uma vez só.</p>
@@ -2294,7 +2301,7 @@ const app = createApp({
         // E-signature (openspec: add-e-signature-providers, group 5). The token is write-only: the API never returns it.
         const esignProviders = [['zapsign', 'ZapSign'], ['clicksign', 'Clicksign'], ['d4sign', 'D4Sign'], ['autentique', 'Autentique'], ['docusign', 'DocuSign'], ['govbr', 'gov.br (manual)']]
         const esignStates = { pending: 'Aguardando assinatura', signed: 'Assinado', refused: 'Recusado', expired: 'Expirado', error: 'Erro' }
-        const esign = reactive({ auto: { loaded: false, list: [], runs: [], secret: '', email_ready: false, form: { kind: 'signed|email', signer: true, office: false, officeEmail: '', status: '', tag: '', url: '', days: 3, max: 2 } }, templates: [], library: [], libraryPick: '', newTpl: { name: '', fields: '', docx_b64: '' }, cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', integrationKey: '', userId: '', accountId: '', privateKey: '', pages: 'index.html' } })
+        const esign = reactive({ reading: { loaded: false, enabled: false, reads: 0, cost_usd: 0, ai_enabled: true }, auto: { loaded: false, list: [], runs: [], secret: '', email_ready: false, form: { kind: 'signed|email', signer: true, office: false, officeEmail: '', status: '', tag: '', url: '', days: 3, max: 2 } }, templates: [], library: [], libraryPick: '', newTpl: { name: '', fields: '', docx_b64: '' }, cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', integrationKey: '', userId: '', accountId: '', privateKey: '', pages: 'index.html' } })
         const esignOrigin = () => window.location.origin
         const loadEsign = async () => {
             if (!crm.site) return
@@ -2307,6 +2314,8 @@ const app = createApp({
                 esign.form.token = ''; esign.form.cryptKey = ''; esign.form.privateKey = ''
             } else handleFailure(cfg)
             if (doc.ok) esign.doc = doc.data
+            const reading = await api(base + '/reading')
+            if (reading.ok) esign.reading = Object.assign({ loaded: true }, reading.data)
             const auto = await api(base + '/automations')
             if (auto.ok) { esign.auto.list = auto.data.automations || []; esign.auto.secret = auto.data.call_secret || ''; esign.auto.email_ready = !!auto.data.email_ready; esign.auto.loaded = true }
             const [tpls, lib] = await Promise.all([api(base + '/templates'), api(base + '/templates/library')])
@@ -2328,6 +2337,12 @@ const app = createApp({
                 : action === 'call' ? { url: f.url.trim() } : { after_days: f.days, max: f.max }
             const result = await api('/api/sites/' + crm.site + '/crm/esign/automations', { method: 'POST', body: JSON.stringify({ event, action, params }) })
             if (result.ok) { notify('Automação salva.'); await loadEsign() } else handleFailure(result)
+        }
+        const esignReadingToggle = async () => {
+            const on = !esign.reading.enabled
+            if (on && !window.confirm('Ligar a leitura de documentos? A imagem que o visitante enviar (CNH, CRLV, cartão CNPJ) vai a um provedor de IA para preencher o formulário; ela não é guardada, e o visitante precisa concordar antes. Cada leitura tem custo.')) return
+            const result = await api('/api/sites/' + crm.site + '/crm/esign/reading', { method: 'PUT', body: JSON.stringify({ enabled: on }) })
+            if (result.ok) { esign.reading = Object.assign({ loaded: true }, result.data); notify(on ? 'Leitura de documentos ligada.' : 'Leitura de documentos desligada.') } else handleFailure(result)
         }
         const esignAutoToggle = async (a) => {
             const result = await api('/api/sites/' + crm.site + '/crm/esign/automations/' + a.id, { method: 'PUT', body: JSON.stringify({ enabled: !a.enabled }) })
@@ -2694,7 +2709,7 @@ const app = createApp({
             editor, editorUnavailable, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
             adminReview, resolveReferral,
-            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignAutoText, esignAutoAdd, esignAutoToggle, esignAutoRemove, esignAutoRuns, esignTplFromLibrary, esignTplFile, esignTplUpload, esignTplRemove, esignWebhookResult, esignRegisterWebhook, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
+            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignAutoText, esignAutoAdd, esignReadingToggle, esignAutoToggle, esignAutoRemove, esignAutoRuns, esignTplFromLibrary, esignTplFile, esignTplUpload, esignTplRemove, esignWebhookResult, esignRegisterWebhook, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
             crmToggle, crmCreateForm, crmTriagemMissing, crmCreateTriagem, crmSize, crmDownload, crmSaveForm, crmDeleteForm, crmErase, crmVerifyChain, crmRotateMaster,
             affiliate, adminAff, applyAffiliate, decideAffiliate, closeAffiliateMonth, payAffiliate,
             trackingForm, trackingEnabled, seoPages, saveTracking, saveSeoPages,

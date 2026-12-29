@@ -647,6 +647,126 @@ inline bool esign_page_attachments(const json& p, std::vector<EsignAttachment>& 
     return true;
 }
 
+// ---- reading of personal documents (openspec: ai-edit-reaches-desmultado-quality, platform-document-reading) ---------------------
+// POST /api/esign/<site>/read {type, consent, file: {mime, b64}} -> {fields}. The engine (document_reader.py) asks the AI provider to read the
+// CNH, CRLV, cartão CNPJ or QSA and gives back one short checked text per field. The image and the values are never stored or logged
+// here: the audit has the site, the type, the result and the cost; the table keeps how many reads were made this month.
+inline bool esign_reading_enabled(store::Handle main, const std::string& domain) {
+    crm::Stmt s(main, "SELECT enabled FROM esign_reading WHERE site_domain = ?");
+    if (!s) return false;
+    s.text(1, domain);
+    return s.row() && s.col_i64(0) != 0;
+}
+
+inline json esign_reading_json(store::Handle main, const std::string& domain) {
+    const std::string month = api::now_string().substr(0, 7);
+    json out = {{"enabled", false}, {"month", month}, {"reads", 0}, {"cost_usd", 0.0}};
+    crm::Stmt s(main, "SELECT enabled, month, reads, cost_micros FROM esign_reading WHERE site_domain = ?");
+    if (s) {
+        s.text(1, domain);
+        if (s.row()) {
+            out["enabled"] = s.col_i64(0) != 0;
+            if (s.col_text(1) == month) { out["reads"] = s.col_i64(2); out["cost_usd"] = static_cast<double>(s.col_i64(3)) / 1e6; }
+        }
+    }
+    const char* llm = std::getenv("LLM_ENABLED");
+    out["ai_enabled"] = !(llm && (std::string(llm) == "false" || std::string(llm) == "0" || std::string(llm) == "no" || std::string(llm) == "off"));
+    return out;
+}
+
+// Owner: GET/PUT .../crm/esign/reading ({enabled}). Off until the owner turns it on; turning it on is audited.
+inline void esign_reading_route(int sock, store::Handle main, const CrmActor& who, const std::string& domain, const std::string& method, const json& p, const std::string& ip) {
+    if (method == "GET") { crm_json(sock, "200 OK", esign_reading_json(main, domain)); return; }
+    if (method != "PUT" || !p.is_object() || !p.value("enabled", json()).is_boolean()) {
+        crm_json(sock, "422 Unprocessable Entity", json{{"error", "enabled must be true or false"}, {"code", "invalid_reading"}});
+        return;
+    }
+    const bool on = p["enabled"].get<bool>();
+    crm::Stmt ins(main, store::sql::insert_ignore("esign_reading (site_domain, enabled) VALUES (?, 0)"));
+    if (ins) { ins.text(1, domain); ins.step(); }
+    crm::Stmt u(main, "UPDATE esign_reading SET enabled = ? WHERE site_domain = ?");
+    if (!u) { api::error(sock, 500, "could not save"); return; }
+    u.i64(1, on ? 1 : 0); u.text(2, domain); u.run();
+    crm::audit(main, who.id_text(), who.role, "esign_reading_config", domain, "", on ? "enabled" : "disabled", ip, "");
+    crm_json(sock, "200 OK", esign_reading_json(main, domain));
+}
+
+inline bool esign_read_magic_ok(const std::string& mime, const std::string& b) {
+    if (mime == "image/jpeg") return b.size() > 3 && b.compare(0, 3, "\xff\xd8\xff") == 0;
+    if (mime == "image/png") return b.size() > 8 && b.compare(0, 8, "\x89PNG\r\n\x1a\n") == 0;
+    if (mime == "application/pdf") return b.compare(0, 5, "%PDF-") == 0;
+    return esign_docx_looks_valid(b);
+}
+
+inline void esign_page_read(int sock, store::Handle main, const std::string& domain, const json& p, const std::string& client_ip) {
+    auto reject = [&](const char* status, const char* code, const char* msg) { crm_json(sock, status, json{{"error", msg}, {"code", code}}); };
+    if (!p.is_object()) { reject("422 Unprocessable Entity", "esign_read_file_invalid", "a JSON body is required"); return; }
+    if (!(p.value("consent", json()).is_boolean() && p["consent"].get<bool>())) { reject("422 Unprocessable Entity", "esign_read_consent_required", "the visitor must agree to the reading"); return; }
+    const std::string type = p.value("type", json()).is_string() ? p["type"].get<std::string>() : "";
+    if (type != "cnh" && type != "crlv" && type != "cnpj" && type != "qsa") { reject("422 Unprocessable Entity", "esign_read_type_invalid", "unknown document type"); return; }
+    if (!esign_reading_enabled(main, domain)) { reject("409 Conflict", "esign_read_off", "reading documents is not turned on for this site"); return; }
+    const json file = p.value("file", json());
+    const std::string mime = file.is_object() && file.value("mime", json()).is_string() ? file["mime"].get<std::string>() : "";
+    const std::string b64 = file.is_object() && file.value("b64", json()).is_string() ? file["b64"].get<std::string>() : "";
+    static const size_t kMax = 8u * 1024u * 1024u;
+    std::string bytes;
+    const bool mime_ok = mime == "image/jpeg" || mime == "image/png" || mime == "application/pdf" ||
+                         mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    if (!mime_ok || b64.empty() || b64.size() > kMax * 4 / 3 + 8 || !core::base64::decode(b64, bytes) || bytes.empty() || bytes.size() > kMax || !esign_read_magic_ok(mime, bytes)) {
+        reject("422 Unprocessable Entity", "esign_read_file_invalid", "send a JPG, PNG, PDF or Word file of up to 8 MB");
+        return;
+    }
+    // Limits: one visitor (a hash of the address) and the whole site. The attempt is counted before the provider is asked, so failures count too.
+    const long long now = api::now_epoch();
+    const std::string who = crm::audit_ip_hash(client_ip);
+    {
+        crm::Stmt old(main, "DELETE FROM esign_read_log WHERE ts_epoch < ?");
+        if (old) { old.i64(1, now - 86400); old.run(); }
+        crm::Stmt a(main, "SELECT COUNT(*) FROM esign_read_log WHERE site_domain = ? AND ip_hash = ? AND ts_epoch > ?");
+        crm::Stmt b(main, "SELECT COUNT(*) FROM esign_read_log WHERE site_domain = ? AND ts_epoch > ?");
+        bool capped = false;
+        if (a) { a.text(1, domain); a.text(2, who); a.i64(3, now - 3600); capped = a.row() && a.col_i64(0) >= esign_env_int("ESIGN_READ_HOURLY", 12); }
+        if (!capped && b) { b.text(1, domain); b.i64(2, now - 86400); capped = b.row() && b.col_i64(0) >= esign_env_int("ESIGN_READ_SITE_DAILY", 300); }
+        if (capped) {
+            crm::audit(main, "visitor", "visitor", "esign_read", domain, "", "denied", client_ip, "type=" + type + " limit");
+            reject("429 Too Many Requests", "esign_read_rate_limited", "too many readings, try again later");
+            return;
+        }
+        crm::Stmt ins(main, "INSERT INTO esign_read_log (site_domain, ip_hash, ts_epoch) VALUES (?, ?, ?)");
+        if (ins) { ins.text(1, domain); ins.text(2, who); ins.i64(3, now); ins.run(); }
+    }
+    std::string engine = api::engine_dir();
+    if (engine.empty()) { reject("503 Service Unavailable", "esign_reading_unavailable", "reading documents is not available right now"); return; }
+    int rc = -1;
+    std::string out = api::run_process({"python3", engine + "/document_reader.py", "read"}, 75, rc, 64 * 1024,
+                                       json{{"type", type}, {"mime", mime}, {"b64", b64}, {"site", domain}}.dump());
+    json result = json::parse(out, nullptr, false);
+    if (rc == 0 && result.is_object() && result.value("fields", json()).is_object()) {
+        const double cost = result.value("cost_usd", 0.0);
+        const std::string month = api::now_string().substr(0, 7);
+        crm::Stmt ins(main, store::sql::insert_ignore("esign_reading (site_domain, enabled) VALUES (?, 1)"));
+        if (ins) { ins.text(1, domain); ins.step(); }
+        crm::Stmt u(main, "UPDATE esign_reading SET reads = CASE WHEN month = ? THEN reads + 1 ELSE 1 END, "
+                          "cost_micros = CASE WHEN month = ? THEN cost_micros + ? ELSE ? END, month = ? WHERE site_domain = ?");
+        if (u) { const long long micros = static_cast<long long>(cost * 1e6 + 0.5); u.text(1, month); u.text(2, month); u.i64(3, micros); u.i64(4, micros); u.text(5, month); u.text(6, domain); u.run(); }
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.6f", cost);
+        crm::audit(main, "visitor", "visitor", "esign_read", domain, "", "ok", client_ip, "type=" + type + " cost=" + buf);
+        crm_json(sock, "200 OK", json{{"fields", result["fields"]}});
+        return;
+    }
+    // Only a fixed word about what went wrong: never the engine's or the provider's text, which could carry part of the document.
+    if (rc == 10) {
+        crm::audit(main, "visitor", "visitor", "esign_read", domain, "", "failed", client_ip, "type=" + type + " ai unavailable");
+        reject("503 Service Unavailable", "esign_reading_unavailable", "reading documents is not available right now");
+    } else if (rc == 11) {
+        reject("422 Unprocessable Entity", "esign_read_file_invalid", "send a JPG, PNG, PDF or Word file of up to 8 MB");
+    } else {
+        crm::audit(main, "visitor", "visitor", "esign_read", domain, "", "failed", client_ip, "type=" + type + " provider failed");
+        reject("502 Bad Gateway", "esign_reading_failed", "the document could not be read, fill the form by hand");
+    }
+}
+
 inline void esign_page_document(int sock, store::Handle main, const crm::SiteKeys& keys, const std::string& domain, const json& p,
                                 const std::string& client_ip, const std::string& user_agent) {
     auto reject = [&](const char* status, const char* code, const char* msg) { crm_json(sock, status, json{{"error", msg}, {"code", code}}); };
@@ -784,6 +904,7 @@ inline void handle_esign_public(int sock, const std::string& raw_domain, const s
     };
     if (!esign::get_provider(main, domain).configured) { unavailable("esign_provider_missing"); return; }
     if (method == "POST" && action == "document") { esign_page_document(sock, main, keys, domain, p, client_ip, user_agent); return; }
+    if (method == "POST" && action == "read") { esign_page_read(sock, main, domain, p, client_ip); return; }
     if (method == "GET" && action.rfind("template.", 0) == 0) { esign_template_public(sock, main, domain, action.substr(9)); return; }
     if (!esign::load_document(main, keys, domain, false).found) { unavailable("esign_document_missing"); return; }
     if (download || (method == "POST" && action.rfind("upload.", 0) == 0)) {

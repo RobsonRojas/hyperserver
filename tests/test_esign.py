@@ -511,6 +511,31 @@ NODE = _shutil.which("node")
 DRIVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "esign_driver.js")
 
 
+VISION_PORT = int(os.environ.get("TEST_ESIGN_VISION_PORT", "18580"))
+
+
+class FakeVision(BaseHTTPRequestHandler):
+    """The AI provider that reads documents: answers with the fields in `fields` (the shape of an Anthropic tool call) and remembers what it was sent."""
+    fields: dict = {}
+    status = 200
+    seen: list = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        FakeVision.seen.append(body)
+        payload = json.dumps({"error": "SEGREDO-DO-PROVEDOR"} if FakeVision.status != 200 else
+                             {"content": [{"type": "tool_use", "id": "t1", "name": "report_fields", "input": FakeVision.fields}],
+                              "usage": {"input_tokens": 1200, "output_tokens": 150}}).encode()
+        self.send_response(FakeVision.status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
 class EsignTests(CrmBase):
     port = PORT
     workdir = ""
@@ -534,9 +559,12 @@ class EsignTests(CrmBase):
         threading.Thread(target=cls.smtp.serve_forever, daemon=True).start()
         cls.receiver = HTTPServer(("127.0.0.1", RECEIVER_PORT), Receiver)
         threading.Thread(target=cls.receiver.serve_forever, daemon=True).start()
+        cls.vision = HTTPServer(("127.0.0.1", VISION_PORT), FakeVision)
+        threading.Thread(target=cls.vision.serve_forever, daemon=True).start()
         cls.workdir = tempfile.mkdtemp(prefix="esign-")
+        cls.budget_file = os.path.join(cls.workdir, "llm_budget.json")
         cls.log = os.path.join(cls.workdir, "edge.log")
-        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_API_BASE_DOCUSIGN": f"http://127.0.0.1:{DS_STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "LEAD_RETENTION_INTERVAL_SECONDS": "3600", "ESIGN_SITE_HOURLY": "5", "CRM_SITE_STORAGE_BYTES": "9000000", "SMTP_HOST": "127.0.0.1", "SMTP_PORT": str(SMTP_FAKE_PORT), "SMTP_TLS": "none", "SMTP_FROM_EMAIL": "assinaturas@example.test", "EDGE_PUBLIC_HOST": "plataforma.example.test", "IMPORT_ALLOW_LOOPBACK": "1"}, log_path=cls.log)
+        cls.proc = start_edge(PORT, cls.workdir, {"ESIGN_API_BASE_ZAPSIGN": f"http://127.0.0.1:{STUB_PORT}", "ESIGN_API_BASE_CLICKSIGN": f"http://127.0.0.1:{CLICK_STUB_PORT}/api/v3", "ESIGN_API_BASE_D4SIGN": f"http://127.0.0.1:{D4_STUB_PORT}/api/v1", "ESIGN_API_BASE_AUTENTIQUE": f"http://127.0.0.1:{AU_STUB_PORT}/v2/graphql", "ESIGN_API_BASE_DOCUSIGN": f"http://127.0.0.1:{DS_STUB_PORT}", "ESIGN_RECONCILE_SECONDS": "3", "LEAD_RETENTION_INTERVAL_SECONDS": "3600", "ESIGN_SITE_HOURLY": "5", "CRM_SITE_STORAGE_BYTES": "9000000", "SMTP_HOST": "127.0.0.1", "SMTP_PORT": str(SMTP_FAKE_PORT), "SMTP_TLS": "none", "SMTP_FROM_EMAIL": "assinaturas@example.test", "EDGE_PUBLIC_HOST": "plataforma.example.test", "IMPORT_ALLOW_LOOPBACK": "1", "LLM_ENABLED": "true", "LLM_PROVIDER_PRIMARY": "anthropic", "ANTHROPIC_API_KEY": "test-key", "GOOGLE_AI_API_KEY": "", "LLM_ANTHROPIC_BASE_URL": f"http://127.0.0.1:{VISION_PORT}", "LLM_USAGE_LOG_PATH": os.path.join(cls.workdir, "llm_usage.jsonl"), "LLM_BUDGET_STATE_PATH": cls.budget_file, "LLM_MONTHLY_BUDGET_USD": "50", "ESIGN_READ_HOURLY": "6"}, log_path=cls.log)
         cls.addClassCleanup(stop_edge, cls.proc)
         _, login = call("POST", "/api/login", {"username": ADMIN[0], "password": ADMIN[1]}, port=PORT)
         cls.admin = login["token"]
@@ -550,6 +578,7 @@ class EsignTests(CrmBase):
         cls.ds_stub.shutdown()
         cls.smtp.shutdown()
         cls.receiver.shutdown()
+        cls.vision.shutdown()
         stop_edge(cls.proc)
         for domain in cls.domains:
             shutil.rmtree(os.path.join(OUTPUT, domain), ignore_errors=True)
@@ -565,6 +594,10 @@ class EsignTests(CrmBase):
         DsStub.consent_missing = DsStub.evil_base = DsStub.reject_next_api_with_401 = DsStub.fail_view = DsStub.lenient = False
         AuStub.requests.clear()
         AuStub.graphql_errors = AuStub.link_in_create = AuStub.link_fails = False
+        FakeVision.fields, FakeVision.status = {}, 200
+        FakeVision.seen.clear()
+        if os.path.exists(self.budget_file):
+            os.unlink(self.budget_file)
 
     def site_with_record(self, provider=True):
         token, domain = self.owner_site()
@@ -2816,6 +2849,132 @@ class EsignTests(CrmBase):
         self.assertEqual(Stub.last_body["signers"][0]["name"], "Carlos Diretor")
         record = self.rows("SELECT id FROM crm_records WHERE site_domain = ? AND form_id = 'esign' ORDER BY created_epoch DESC", (domain,))[0][0]
         self.assertEqual([r[0] for r in self.rows("SELECT field_key FROM crm_attachments WHERE site_domain = ? AND record_id = ?", (domain, record))], ["qsa"])
+
+    # ---- reading of personal documents (platform-document-reading) ----
+    READ_FIELDS = {"nome": "MARIA SOUZA SIGILOSA", "cpf": "52998224725", "nascimento": "3/4/1990", "cnh": "01234567890", "categoria": "b", "validade": "01/02/2030"}
+
+    def read_body(self, kind="cnh", mime="application/pdf", raw=PDF, **over):
+        body = {"type": kind, "consent": True, "file": {"mime": mime, "b64": base64.b64encode(raw).decode()}}
+        body.update(over)
+        return body
+
+    def reading_url(self, domain):
+        return f"/api/sites/{domain}/crm/esign/reading"
+
+    def reading_site(self, on=True):
+        token, domain = self.page_site()
+        if on:
+            self.assertEqual(call("PUT", self.reading_url(domain), {"enabled": True}, token, port=PORT)[0], 200)
+        return token, domain
+
+    def test_165_reading_is_off_until_the_owner_turns_it_on_and_only_the_owner_can(self):
+        token, domain = self.reading_site(on=False)
+        status, data = self.visitor(domain, "POST", "read", self.read_body())
+        self.assertEqual((status, data["code"]), (409, "esign_read_off"))
+        self.assertEqual(len(FakeVision.seen), 0)
+        status, cfg = call("GET", self.reading_url(domain), token=token, port=PORT)
+        self.assertEqual((status, cfg["enabled"], cfg["reads"], cfg["ai_enabled"]), (200, False, 0, True))
+        self.assertIn(call("PUT", self.reading_url(domain), {"enabled": True}, port=PORT)[0], (401, 403))
+        self.assertEqual(call("PUT", self.reading_url(domain), {"enabled": "yes"}, token, port=PORT)[0], 422)
+        self.assertEqual(call("PUT", self.reading_url(domain), {"enabled": True}, token, port=PORT)[1]["enabled"], True)
+        self.assertEqual(call("PUT", self.reading_url(domain), {"enabled": False}, token, port=PORT)[1]["enabled"], False)
+        outcomes = [r[0] for r in self.rows("SELECT outcome FROM crm_audit WHERE site = ? AND action = 'esign_reading_config' ORDER BY id", (domain,))]
+        self.assertEqual(outcomes, ["enabled", "disabled"])
+
+    def test_166_a_document_is_read_into_checked_fields_and_nothing_read_is_kept(self):
+        token, domain = self.reading_site()
+        FakeVision.fields = dict(self.READ_FIELDS, extra="x")
+        status, data = self.visitor(domain, "POST", "read", self.read_body())
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["fields"], {"nome": "MARIA SOUZA SIGILOSA", "cpf": "529.982.247-25", "nascimento": "03/04/1990", "cnh": "01234567890",
+                                          "categoria": "B", "validade": "01/02/2030"})
+        sent = FakeVision.seen[0]
+        self.assertEqual(sent["messages"][0]["content"][0]["type"], "document")                    # the PDF went as the provider's document block
+        self.assertEqual(sent["tool_choice"], {"type": "tool", "name": "report_fields"})
+        cfg = call("GET", self.reading_url(domain), token=token, port=PORT)[1]
+        self.assertEqual(cfg["reads"], 1)
+        self.assertGreater(cfg["cost_usd"], 0)
+        note = self.rows("SELECT outcome, detail FROM crm_audit WHERE site = ? AND action = 'esign_read'", (domain,))
+        self.assertEqual(note[0][0], "ok")
+        self.assertRegex(note[0][1], r"^type=cnh cost=0\.\d+$")
+        everywhere = json.dumps(self.rows("SELECT * FROM crm_audit WHERE site = ?", (domain,)))
+        logged = open(self.log, encoding="utf-8", errors="replace").read() + open(os.path.join(self.workdir, "llm_usage.jsonl"), encoding="utf-8").read()
+        for secret in ("SIGILOSA", "529.982.247", "52998224725", base64.b64encode(PDF).decode()):
+            self.assertNotIn(secret, everywhere)
+            self.assertNotIn(secret, logged)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM crm_records WHERE site_domain = ?", (domain,)), [(0,)])   # nothing was stored as a record either
+
+    def test_167_what_is_not_a_clear_request_never_reaches_the_provider(self):
+        token, domain = self.reading_site()
+        cases = {"no consent": (self.read_body(consent=False), "esign_read_consent_required"), "consent as text": (self.read_body(consent="true"), "esign_read_consent_required"),
+                 "unknown type": (self.read_body(kind="rg"), "esign_read_type_invalid"),
+                 "mime not accepted": (self.read_body(mime="image/gif", raw=b"GIF89a.."), "esign_read_file_invalid"),
+                 "png that is a pdf": (self.read_body(mime="image/png"), "esign_read_file_invalid"),
+                 "word that is not": (self.read_body(mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", raw=b"PK\x03\x04x"), "esign_read_file_invalid"),
+                 "empty file": (self.read_body(raw=b""), "esign_read_file_invalid"),
+                 "not an object": ([1], "esign_read_file_invalid")}
+        for label, (body, code) in cases.items():
+            status, data = self.visitor(domain, "POST", "read", body)
+            self.assertEqual((status, data.get("code")), (422, code), label)
+        self.assertEqual(len(FakeVision.seen), 0)
+        self.assertEqual(call("GET", self.reading_url(domain), token=token, port=PORT)[1]["reads"], 0)
+
+    def test_168_a_provider_that_fails_the_ai_off_or_the_budget_gone_say_so_with_a_fixed_code(self):
+        token, domain = self.reading_site()
+        FakeVision.status = 500
+        status, data = self.visitor(domain, "POST", "read", self.read_body())
+        self.assertEqual((status, data["code"]), (502, "esign_reading_failed"))
+        self.assertNotIn("SEGREDO", json.dumps(data))                                              # the provider's own text never reaches the page
+        FakeVision.status = 200
+        FakeVision.fields = {"nome": "Ana"}
+        with open(self.budget_file, "w", encoding="utf-8") as fh:                                  # this month's budget is already spent
+            json.dump({"month": time.strftime("%Y-%m"), "spent_usd": 999.0}, fh)
+        before = len(FakeVision.seen)
+        status, data = self.visitor(domain, "POST", "read", self.read_body())
+        self.assertEqual((status, data["code"]), (503, "esign_reading_unavailable"))
+        self.assertEqual(len(FakeVision.seen), before)                                             # not even asked
+        os.unlink(self.budget_file)
+        self.assertEqual(self.visitor(domain, "POST", "read", self.read_body())[0], 200)           # and it works again when the budget does
+        self.assertEqual(call("GET", self.reading_url(domain), token=token, port=PORT)[1]["reads"], 1)   # only the successful one is counted
+
+    def test_169_one_visitor_cannot_read_without_limit_and_the_failed_attempts_count(self):
+        token, domain = self.reading_site()
+        FakeVision.fields = {"nome": "Ana"}
+        codes = [self.visitor(domain, "POST", "read", self.read_body())[0] for _ in range(7)]       # ESIGN_READ_HOURLY is 6 in this suite
+        self.assertEqual(codes, [200] * 6 + [429])
+        status, data = self.visitor(domain, "POST", "read", self.read_body())
+        self.assertEqual((status, data["code"]), (429, "esign_read_rate_limited"))
+        self.assertEqual(len(FakeVision.seen), 6)
+        denied = self.rows("SELECT outcome FROM crm_audit WHERE site = ? AND action = 'esign_read' AND outcome = 'denied'", (domain,))
+        self.assertGreaterEqual(len(denied), 1)
+
+    def test_170_the_page_asks_for_the_visitors_agreement_reads_and_fills_only_empty_fields(self):
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        token, domain = self.reading_site()
+        tid = self.library_template(token, domain, "procuracao-pf")
+        body = ('<input id="nome" data-esign-bind="NOME" data-esign-read="cnh.nome"><input id="cpf" data-esign-bind="CPF" data-esign-read="cnh.cpf">'
+                '<input id="rg" data-esign-bind="RG"><input type="file" id="doc" data-esign-read-as="cnh">')
+        self.wired_page(token, domain, tid, body)
+        FakeVision.fields = {"nome": "Maria da CNH", "cpf": "52998224725"}
+        pdf = self.pdf_file("cnh.pdf")
+        steps = [{"op": "type", "selector": "#nome", "text": "Ana Digitada"},
+                 {"op": "upload", "selector": "#doc", "file": pdf},
+                 {"op": "snapshot", "key": "before_agreement", "expr": "document.getElementById('msg').textContent"},
+                 {"op": "snapshot", "key": "reads_before", "expr": "document.querySelectorAll('.esign-read-consent input').length"},
+                 {"op": "click", "selector": ".esign-read-consent input"},
+                 {"op": "wait", "expr": "document.getElementById('cpf').value !== '' || /Não consegui|não está/.test(document.getElementById('msg').textContent)"},
+                 {"op": "snapshot", "key": "after", "expr": "({nome: nome.value, cpf: cpf.value, msg: msg.textContent, cls: msg.className, filled: [...document.querySelectorAll('.esign-read-filled')].map(e => e.id)})"}]
+        out = self.drive(domain, {"expect": "page_redirect", "mode": "wire", "button_id": "go", "status_id": "msg", "preview_id": "pv", "page_values": {}, "no_click": True, "pre_steps": steps})
+        self.assertIn("Marque a caixa", out["steps"]["before_agreement"])
+        self.assertEqual(out["steps"]["reads_before"], 1)
+        self.assertEqual(len(FakeVision.seen), 1)                                                  # nothing was sent before the visitor agreed, and one reading after
+        after = out["steps"]["after"]
+        self.assertEqual(after["nome"], "Ana Digitada")                                            # what the visitor typed is kept
+        self.assertEqual(after["cpf"], "529.982.247-25")
+        self.assertEqual(after["filled"], ["cpf"])
+        self.assertIn("Pronto", after["msg"])
+        self.assertRegex(after["cls"], r"\bok\b")
 
     def test_134_legal_entity_the_same_flow_with_the_company_and_its_representative(self):
         token, domain, jszip = self.signing_page_site()

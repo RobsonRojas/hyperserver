@@ -11,6 +11,10 @@
  *   data-esign-mode-from        on the button: the field that says the mode of the page (a select, an input or a radio group [name=x])
  *   data-esign-consent          on the button: the checkbox the visitor must tick (#id); without it the page's own text authorises
  *   data-esign-message          on the button: where the messages go (#id); without it a box is added after the button
+ *   data-esign-read-as="cnh"    an <input type="file"> holding a CNH, CRLV, cartão CNPJ ("cnpj") or QSA: after the visitor agrees (a box this
+ *                               script adds, with the notice that the image goes to an AI provider and is not kept), the server reads it
+ *   data-esign-read="cnh.nome, qsa.administrador"   on any field: filled with the first of these readings that has text, but only when the
+ *                               field is still empty and the visitor has not typed in it
  * The Word file is filled by the platform's server, so the page needs no library. Nothing here is written by the site's owner.
  */
 (function () {
@@ -28,10 +32,17 @@
     esign_file_invalid: "O documento não pôde ser enviado. Confira os dados e tente de novo.",
     esign_template_invalid: "O modelo do documento não está disponível. Avise o responsável pelo site.",
     esign_token_invalid: "A página expirou. Recarregue e tente de novo.",
-    esign_unavailable: "A assinatura não está disponível agora. Tente de novo em alguns minutos."
+    esign_unavailable: "A assinatura não está disponível agora. Tente de novo em alguns minutos.",
+    esign_read_rate_limited: "Muitas leituras agora. Preencha os campos à mão ou tente mais tarde.",
+    esign_read_file_invalid: "Esse arquivo não pôde ser lido. Use foto JPG ou PNG, PDF ou Word, de até 8 MB.",
+    esign_read_consent_required: "Marque a caixa de autorização para ler o documento.",
+    esign_read_off: "A leitura automática não está ligada neste site. Preencha os campos à mão.",
+    esign_reading_unavailable: "A leitura automática não está disponível agora. Preencha os campos à mão.",
+    esign_reading_failed: "Não consegui ler o documento. Preencha os campos à mão."
   };
   var style = document.createElement("style");
   style.textContent = ".esign-wire-msg:empty{display:none}.esign-wire-msg.info,.esign-wire-msg.err,.esign-wire-msg.ok{display:block;margin-top:12px;padding:12px 14px;border-radius:10px;border:1.5px solid;font-weight:600}" +
+    ".esign-read-consent{margin:8px 0;font-size:.9em}.esign-read-filled{background:#fff8d6 !important}" +
     ".esign-wire-msg.info{color:#0b4a8f;background:#e8f1fc;border-color:#7fb0ea}.esign-wire-msg.err{color:#8a1212;background:#fdeaea;border-color:#e57373}.esign-wire-msg.ok{color:#0b5a2c;background:#e6f6ec;border-color:#6fc28b}";
   document.head.appendChild(style);
 
@@ -156,6 +167,65 @@
       say("ok", "Assinatura criada. Abrindo a página do provedor…");
       setTimeout(function () { location.href = j.sign_url; }, 150);
     } catch (e) { say("err", (e && e.message) || "Não foi possível enviar."); send.disabled = false; }
+  }
+
+
+  // ---- reading of documents: the server reads the file the visitor chose, the page only declares where each value goes ----
+  var readers = Array.prototype.filter.call(document.querySelectorAll("input[type=file][data-esign-read-as]"), outside);
+  var readBox = null, readDone = {}, readPending = {};
+  function targets() { return Array.prototype.filter.call(document.querySelectorAll("[data-esign-read]"), outside); }
+  function fillFrom() {
+    targets().forEach(function (el) {
+      if (String(el.value == null ? "" : el.value).trim() || el.getAttribute("data-esign-typed")) return;   // never over what the visitor wrote
+      var parts = (el.getAttribute("data-esign-read") || "").split(","), i, pair, got;
+      for (i = 0; i < parts.length; i++) {
+        pair = parts[i].trim().split(".");
+        got = readDone[pair[0]] && readDone[pair[0]][pair[1]];
+        if (got) {
+          el.value = got; el.classList.add("esign-read-filled");
+          el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true }));
+          return;
+        }
+      }
+    });
+  }
+  async function readOne(input) {
+    var f = input.files && input.files[0], kind = input.getAttribute("data-esign-read-as");
+    if (!f) { delete readPending[kind]; return; }
+    if (!counts(input, mode())) return;
+    var consent = readBox && readBox.querySelector("input");
+    if (!consent || !consent.checked) { readPending[kind] = input; say("info", "Marque a caixa de autorização para ler o documento, ou preencha os campos à mão."); return; }
+    delete readPending[kind];
+    say("info", "Lendo o documento…");
+    try {
+      var blob = f, mime = f.type;
+      if (/^image\//.test(f.type)) { blob = await shrink(f); mime = "image/jpeg"; }
+      else if (!mime && /\.docx$/i.test(f.name)) mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+      if (blob.size > 8 * 1024 * 1024) throw new Error("O arquivo " + f.name + " passa de 8 MB. Envie uma versão menor.");
+      var r;
+      try {
+        r = await fetch(base + "/read", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: kind, consent: true, file: { mime: mime, b64: await blobB64(blob) } }) });
+      } catch (e) { throw new Error("Sem conexão com o servidor. Confira a internet e tente de novo."); }
+      var j = {}; try { j = await r.json(); } catch (e) { /* not JSON */ }
+      if (!r.ok || !j.fields) throw new Error(ERR[j.code] || "Não consegui ler o documento. Preencha os campos à mão.");
+      readDone[kind] = j.fields;
+      fillFrom();
+      say("ok", "Pronto. Confira os campos preenchidos antes de enviar.");
+    } catch (e) { say("err", (e && e.message) || "Não consegui ler o documento. Preencha os campos à mão."); }
+  }
+  if (readers.length) {
+    readBox = document.createElement("div");
+    readBox.className = "esign-read-consent";
+    readBox.innerHTML = '<label><input type="checkbox"> Concordo que a imagem do documento seja enviada a um provedor de inteligência artificial para ler os dados e preencher este formulário. A imagem não é guardada.</label>';
+    readers[0].parentNode.insertBefore(readBox, readers[0].nextSibling);
+    readBox.querySelector("input").addEventListener("change", function () {
+      Object.keys(readPending).forEach(function (k) { readOne(readPending[k]); });
+    });
+    readers.forEach(function (input) { input.addEventListener("change", function () { readOne(input); }); });
+    document.addEventListener("input", function (e) {
+      if (e.isTrusted && e.target.getAttribute && e.target.getAttribute("data-esign-read")) { e.target.setAttribute("data-esign-typed", "1"); e.target.classList.remove("esign-read-filled"); }
+    });
   }
 
   var target = send.getAttribute("data-esign-message") ? one(send.getAttribute("data-esign-message")) : null;

@@ -625,6 +625,23 @@ da página tem esse valor; o modo vem de `data-esign-mode-from` no botão), `dat
 (erro) ou verde (sucesso) e envia `{template, attachments}` à rota `/document`: o Word é montado no servidor. O arquivo é da plataforma
 (a IA e o dono não o editam) e nunca contém o par de chaves duplas que o validador de envio recusa.
 
+## Leitura de documentos por IA (CNH, CRLV, cartão CNPJ, QSA)
+
+`POST /api/esign/<site>/read` `{type, consent: true, file: {mime, b64}}` devolve `{fields}` com um texto curto e conferido por campo
+(CPF e CNPJ com dígito errado, datas e placas inválidas voltam vazios). Quem lê é `ai-landing-engine/document_reader.py`: o modelo só
+pode responder por uma função com os campos do tipo, então o que o documento disser ao modelo é dado, nunca instrução. Regras:
+- **Desligada por padrão em cada site.** O dono liga na aba Assinatura ("Leitura de documentos por IA"; `PUT /crm/esign/reading`), que mostra
+  as leituras e o custo do mês. Sem a IA (`LLM_ENABLED=false`, sem chave ou sem orçamento do mês) a rota responde 503
+  `esign_reading_unavailable` sem chamar o provedor e a página mostra que o preenchimento é à mão. Hoje a IA está desligada em produção.
+- **Sem registro do que foi lido.** Nem a imagem nem os valores vão a disco, log ou audit: o audit `esign_read` guarda o tipo, o resultado e
+  o custo; o log de uso da IA guarda tokens, custo e um hash do site; o log de prompts nunca é usado para documentos. Tabela
+  `esign_reading` (migração 042): ligado/desligado e a contagem do mês; `esign_read_log`: tentativas recentes por visitante (hash do endereço).
+- **Limites:** `ESIGN_READ_HOURLY` (12 por visitante por hora) e `ESIGN_READ_SITE_DAILY` (300 por site por dia), 429 `esign_read_rate_limited`;
+  a tentativa conta antes de chamar o provedor. Arquivo de até 8 MB (JPG, PNG, PDF ou Word); o corpo da rota usa o mesmo limite maior da `/document`.
+- **Na página:** `data-esign-read-as="cnh|crlv|cnpj|qsa"` no campo de arquivo e `data-esign-read="cnh.nome, qsa.administrador"` nos campos a
+  preencher. O `esign-wire.js` acrescenta sozinho o aviso e a caixa de concordância (a leitura só começa depois dela), preenche apenas campo
+  vazio que o visitante não digitou e destaca o que preencheu. Provedores de teste: `LLM_ANTHROPIC_BASE_URL`, `LLM_GEMINI_BASE_URL`.
+
 ## Automações da assinatura (e-mail, etapa da ficha, próximo passo, lembretes)
 
 O dono configura no CRM (Assinatura > Automações da assinatura): ao assinar, recusar ou expirar, avisar por e-mail (assinante e/ou escritório),

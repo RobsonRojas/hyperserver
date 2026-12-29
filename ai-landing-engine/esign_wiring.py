@@ -14,12 +14,18 @@ Attributes (all on the owner's own elements, never inside the platform's signatu
   data-esign-name-from / data-esign-email-from   on the send button: selectors (#id or [name=x]) of the signer's name and e-mail fields
   data-esign-mode-from         on the send button: the field that says the page's mode (needed when something uses data-esign-when)
   data-esign-consent           on the send button, optional: the checkbox the visitor must tick
+  data-esign-read-as="cnh"     an <input type=file> that holds a CNH, CRLV, cartão CNPJ ("cnpj") or QSA the server may read
+  data-esign-read="cnh.nome"   on a field: the readings (type.field, comma separated) that may fill it
   data-esign-message           on the send button, optional: where the messages go
 The script that acts on them is esign-wire.js (written by the platform).
 """
 import html.parser
 import re
 
+try:
+    from document_reader import TYPES as READ_TYPES
+except ImportError:   # pragma: no cover
+    READ_TYPES = {}
 try:
     from site_fields import mask_platform_block
 except ImportError:   # pragma: no cover
@@ -45,7 +51,7 @@ state = {"templates": None, "deferred": 0}
 class _Page(html.parser.HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.binds, self.attaches, self.sends = [], [], []
+        self.binds, self.attaches, self.sends, self.readers, self.reads = [], [], [], [], []
         self.ids, self.names = set(), set()
 
     def handle_starttag(self, tag, attrs):
@@ -61,6 +67,10 @@ class _Page(html.parser.HTMLParser):
             self.attaches.append(item)
         if "data-esign-send" in a:
             self.sends.append(item)
+        if "data-esign-read-as" in a:
+            self.readers.append(item)
+        if "data-esign-read" in a:
+            self.reads.append(item)
 
     handle_startendtag = handle_starttag
 
@@ -129,6 +139,23 @@ def _page_problems(rel, page, templates):
         bound.add(key)
     for key in sorted(need - bound):
         p.append(where + f"o marcador {key} do modelo está sem campo e sem valor fixo")
+    for r in page.readers:
+        kind = r["attrs"].get("data-esign-read-as", "")
+        if r["type"] != "file" or r["tag"] != "input":
+            p.append(where + f"data-esign-read-as precisa estar em um campo de arquivo (input type=file)")
+        elif kind not in READ_TYPES:
+            p.append(where + f"não sei ler documentos do tipo “{kind[:20]}” (use {', '.join(READ_TYPES)})")
+    readable = {t: set(v[1]) for t, v in READ_TYPES.items()}
+    for r in page.reads:
+        if r["tag"] not in FIELD_TAGS or r["type"] in ("file", "checkbox", "radio"):
+            p.append(where + "data-esign-read só vale em campos de texto, lista ou área de texto")
+            continue
+        for entry in [e.strip() for e in r["attrs"].get("data-esign-read", "").split(",") if e.strip()]:
+            kind, _, name = entry.partition(".")
+            if name not in readable.get(kind, set()):
+                p.append(where + f"a leitura “{entry[:40]}” não existe (use tipo.campo, por exemplo cnh.nome)")
+    if page.reads and not page.readers:
+        p.append(where + "há campos com data-esign-read, mas nenhum campo de arquivo com data-esign-read-as")
     seen = set()
     for f in page.attaches:
         a = f["attrs"]
@@ -166,10 +193,10 @@ def verify(files, templates):
         if not rel.lower().endswith(".html"):
             continue
         source = mask_platform_block(files[rel] or "")
-        if "data-esign-bind" not in source and "data-esign-attach" not in source and "data-esign-send" not in source:
+        if not any(w in source for w in ("data-esign-bind", "data-esign-attach", "data-esign-send", "data-esign-read")):
             continue
         page = _parse(source)
-        if not (page.binds or page.attaches or page.sends):
+        if not (page.binds or page.attaches or page.sends or page.readers or page.reads):
             continue
         pages.append(rel)
         problems.extend(_page_problems(rel, page, by_id))

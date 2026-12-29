@@ -461,7 +461,8 @@ inline size_t max_body_bytes_for(const std::string& request) {
     size_t eol = request.find("\r\n");
     if (eol == std::string::npos) return max_body_bytes();
     const std::string line = request.substr(0, eol);
-    if (line.rfind("POST /api/esign/", 0) == 0 && line.find("/document ") != std::string::npos && line.find("/webhook/") == std::string::npos)
+    if (line.rfind("POST /api/esign/", 0) == 0 && (line.find("/document ") != std::string::npos || line.find("/read ") != std::string::npos) &&
+        line.find("/webhook/") == std::string::npos)
         return std::max(max_body_bytes(), env_size("ESIGN_PAGE_MAX_BODY_BYTES", 32u * 1024u * 1024u));
     return max_body_bytes();
 }

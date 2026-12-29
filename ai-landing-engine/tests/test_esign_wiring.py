@@ -83,6 +83,16 @@ class VerifyTests(unittest.TestCase):
         extra = with_mode.replace('data-esign-mode-from="#tipo"', 'data-esign-mode-from="#tipo" data-esign-consent="#aceito" data-esign-message="#msg"')
         self.assertEqual(len([p for p in problems(extra)["problems"] if "autorização" in p or "mensagens" in p]), 2)
 
+    def test_document_reading_is_declared_on_a_file_field_with_a_known_type_and_known_targets(self):
+        reading = GOOD.replace('<input id="nome" name="nome" data-esign-bind="NOME"', '<input id="nome" name="nome" data-esign-read="cnh.nome, qsa.administrador" data-esign-bind="NOME"') \
+                      .replace("</form>", '<input type="file" id="doc" data-esign-read-as="cnh"></form>')
+        self.assertEqual(problems(reading)["problems"], [])
+        self.assertTrue(any("cnh.fantasma" in p for p in problems(reading.replace("cnh.nome", "cnh.fantasma"))["problems"]))
+        self.assertTrue(any("tipo" in p and "rg" in p for p in problems(reading.replace('read-as="cnh"', 'read-as="rg"'))["problems"]))
+        self.assertTrue(any("campo de arquivo" in p for p in problems(reading.replace('type="file" id="doc"', 'type="text" id="doc"'))["problems"]))
+        self.assertTrue(any("nenhum campo de arquivo" in p for p in problems(reading.replace(' data-esign-read-as="cnh"', ""))["problems"]))
+        self.assertTrue(any("só vale em campos" in p for p in problems(reading.replace("</form>", '<input type="checkbox" data-esign-read="cnh.nome"></form>'))["problems"]))
+
     def test_case_can_only_be_upper(self):
         self.assertTrue(any("upper" in p for p in problems(GOOD.replace('"upper"', '"lower"'))["problems"]))
 

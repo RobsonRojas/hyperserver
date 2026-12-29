@@ -18,12 +18,12 @@
 
 ## 4. Leitura de documentos
 
-- [ ] 4.1 Comando `document_reader.py` com os quatro tipos e prompts fixos; saída só com os campos do tipo; CPF e CNPJ conferidos
-- [ ] 4.2 Rota pública de leitura (origem do site, aceite do visitante, tipos e tamanho, 429 por visitante, 503 sem IA ou sem orçamento)
-- [ ] 4.3 Contabilidade no orçamento de IA; audit com site, tipo, resultado e custo, sem valores
-- [ ] 4.4 `data-read-as` no campo de arquivo preenche os campos ligados sem sobrescrever o digitado; aviso de privacidade na página
-- [ ] 4.5 Testes com imagens sintéticas e provedor falso (nada de documento real); teste de que log e audit não têm valores
-- [ ] 4.6 Ligar e desligar a leitura por site no painel, com o consumo do mês
+- [x] 4.1 Comando `document_reader.py` com os quatro tipos e prompts fixos; saída só com os campos do tipo; CPF e CNPJ conferidos
+- [x] 4.2 Rota pública de leitura (origem do site, aceite do visitante, tipos e tamanho, 429 por visitante, 503 sem IA ou sem orçamento)
+- [x] 4.3 Contabilidade no orçamento de IA; audit com site, tipo, resultado e custo, sem valores
+- [x] 4.4 `data-read-as` no campo de arquivo preenche os campos ligados sem sobrescrever o digitado; aviso de privacidade na página
+- [x] 4.5 Testes com imagens sintéticas e provedor falso (nada de documento real); teste de que log e audit não têm valores
+- [x] 4.6 Ligar e desligar a leitura por site no painel, com o consumo do mês
 
 ## 5. Ferramentas do agente
 
