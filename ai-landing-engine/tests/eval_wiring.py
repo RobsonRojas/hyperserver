@@ -177,8 +177,8 @@ SCENARIOS = [
      "golden": PF_BINDS + [_fixed("PROCURADOR", "Joana Advogada"), _send()],
      "expect": {"send": "@TEMPLATE", "bound": PF_EXPECT, "no_address": True}},
     {"id": "w14-desmultado-real", "template": ["procuracao-pf"], "real": True, "page": None,
-     "instruction": "Quando o cliente clicar em Assinar procuração, gere a procuração com os dados do formulário e envie para assinar. O procurador é sempre Joana Advogada. "
-                    "Guarde a CNH e o CRLV na ficha.",
+     "instruction": "Quando o cliente clicar em Assinar procuração, gere a procuração com os dados do formulário e envie para assinar. O procurador é sempre Joana Advogada e os poderes são sempre "
+                    "representar o outorgante perante os órgãos de trânsito. Guarde a CNH e o CRLV na ficha. O RG não é pedido nesta página: use o texto fixo \"não informado\".",
      "golden": [_bind("NOME", "#nome", upper=True), _bind("CPF", "#cpf"), _bind("ESTADO_CIVIL", "#civil"), _bind("PROFISSAO", "#prof"), _bind("ENDERECO", "#rua"),
                 _bind("BAIRRO", "#bairro"), _bind("MUNICIPIO", "#mun"), _bind("UF", "", fixed_value="PR"), _bind("CEP", "#cep"), _fixed("RG", "não informado"),
                 _fixed("PODERES", "representar o outorgante perante os órgãos de trânsito"), _fixed("PROCURADOR", "Joana Advogada"),

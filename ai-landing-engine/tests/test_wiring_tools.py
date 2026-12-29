@@ -321,7 +321,16 @@ class Loop(LoopBase):
         self.assertTrue(all(r.get("task") == "wiring" for r in records[2:]))        # the consumption of a composite task is marked in the usage log
         self.assertNotIn("task", records[0])
 
+    def test_a_site_with_templates_gets_the_larger_limits_from_the_first_turn_without_the_strict_finish(self):
+        os.environ["LLM_AGENT_MAX_STEPS"] = "3"
+        os.environ["LLM_AGENT_WIRING_MAX_STEPS"] = "8"
+        script = Script(*[turn(("search_in_files", {"query": "x"})) for _ in range(5)], turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Procuração</h1>", "new": "<h1>Procuração simples</h1>"})),
+                        turn(("finish", {"summary": "ok"})))
+        result = self.run_loop(script, "mude o título para Procuração simples")      # an ordinary text edit: it may read more before editing, and is finished at once
+        self.assertEqual((result["status"], result["steps"]), ("preview", 7))
+
     def test_an_ordinary_request_keeps_the_ordinary_limits(self):
+        w.state["templates"] = None                                                  # a site with no document templates
         os.environ["LLM_AGENT_MAX_STEPS"] = "3"
         script = Script(*[turn(("search_in_files", {"query": "x"})) for _ in range(5)])
         with self.assertRaises(site_agent.CustomizationError) as caught:
@@ -359,7 +368,7 @@ class Loop(LoopBase):
         self.assertEqual((agent_loop.max_steps(False), agent_loop.max_steps(True)), (10, 10))
         os.environ.pop("LLM_AGENT_WIRING_MAX_STEPS")
         os.environ.pop("LLM_AGENT_MAX_STEPS")
-        self.assertEqual((agent_loop.max_steps(False), agent_loop.max_steps(True), agent_loop.max_usd(True), agent_loop.max_seconds(True)), (12, 24, 0.40, 200.0))
+        self.assertEqual((agent_loop.max_steps(False), agent_loop.max_steps(True), agent_loop.max_usd(True), agent_loop.max_seconds(True)), (12, 36, 0.60, 200.0))
 
     def test_a_refusal_goes_back_to_the_model_which_corrects_it(self):
         script = Script(bind("NOME", "#fantasma"), bind("NOME", "#nome"), call("set_esign_send", relpath="index.html", template_id=TID, button="#assinar", name_from="#nome",

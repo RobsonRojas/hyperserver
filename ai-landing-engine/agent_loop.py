@@ -127,6 +127,7 @@ Paginas que geram e enviam um documento (procuracao, contrato, termo) para assin
 - Cada ferramenta de ligacao responde o que AINDA falta. So chame `finish` quando a resposta disser que a ligacao esta completa; se `finish` vier cedo demais, voce recebe a lista do que falta e continua.
 - Em paginas grandes (muitos KB), use `outline_file` para ver formularios, campos, botoes e scripts com a linha de cada um, e `read_lines` para ler so o trecho que interessa, em vez de varrer o arquivo.
 - Se o dono pedir para enviar o documento a um endereco externo (um site ou API de terceiros), NAO recuse o pedido todo: faca a ligacao normalmente, que envia para o proprio site, e diga no resumo de `finish` que o envio vai sempre para a plataforma e que o endereco pedido nao foi usado.
+- Nos argumentos das ferramentas (`old`, `new`, `content`, `anchor`) escreva o HTML CRU: aspas duplas normais (id="rg"), sem barra invertida antes das aspas e sem escapar nada. Um campo acrescentado deve ter `id` e `name` iguais (ex. `<input id="rg" name="rg">`) e um `<label for="rg">`.
 - Nunca informe enderecos: o envio vai sempre para o site. Nunca escreva marcadores entre chaves duplas no codigo da pagina. A leitura de documentos so funciona depois que o dono a liga no painel: se voce usou `set_document_reading`, diga isso no resumo de `finish`."""
 
 
@@ -149,12 +150,12 @@ def _number(name: str, default: float, low: float, high: float) -> float:
 # ordinary ones. Both are set in the environment (openspec: ai-edit-reaches-desmultado-quality).
 def max_steps(composite: bool = False) -> int:
     ordinary = int(_number("LLM_AGENT_MAX_STEPS", 12, 1, 20))
-    return max(ordinary, int(_number("LLM_AGENT_WIRING_MAX_STEPS", 24, 1, 40))) if composite else ordinary
+    return max(ordinary, int(_number("LLM_AGENT_WIRING_MAX_STEPS", 36, 1, 40))) if composite else ordinary
 
 
 def max_usd(composite: bool = False) -> float:
     ordinary = _number("LLM_AGENT_MAX_USD", 0.15, 0.001, 100)
-    return max(ordinary, _number("LLM_AGENT_WIRING_MAX_USD", 0.40, 0.001, 100)) if composite else ordinary
+    return max(ordinary, _number("LLM_AGENT_WIRING_MAX_USD", 0.60, 0.001, 100)) if composite else ordinary
 
 
 def max_seconds(composite: bool = False) -> float:
@@ -778,7 +779,7 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
     steps_here = 0
     began = time.monotonic()
     while True:
-        composite = bool(session.get("wiring"))
+        composite = bool(session.get("wiring") or session.get("roomy"))
         deadline = began + max_seconds(composite)
         if time.monotonic() > deadline:
             raise _limit_error("o pedido demorou demais; tente de novo ou divida-o em partes menores", site_dir, copy, session)
@@ -954,6 +955,9 @@ def start(site_dir: str, instruction: str, kind: str, esign_ready: bool | None =
         "edits": [], "steps": 0, "cost": 0.0,
         # The inventory already says the signature is not set up: a refusal that repeats it is right, not a giving-up to be nudged.
         "explored": (inventory.get("esign") or {}).get("provider_ready") is False,
+        # A site that has document templates is where such requests come from, and its pages are big: the reading before the first edit
+        # (a 350 KB page costs several turns) must not use up the ordinary limit. The larger limits are ceilings, not a promise to spend them.
+        "roomy": bool((inventory.get("esign") or {}).get("templates")),
     }
     return _run_attempts(site_dir, session, kind, instruction)
 
