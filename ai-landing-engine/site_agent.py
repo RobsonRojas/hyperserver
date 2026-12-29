@@ -1030,11 +1030,12 @@ def apply_instruction(site_dir: str, instruction: str, customization_mode: str |
     try:
         return _apply_static_deterministic(site_dir, text) if static_site else _apply_deterministic(site_dir, text)
     except CustomizationError as deterministic_error:
-        if not llm_adapter.is_enabled():
-            # Kill switch: never even build the inventory.
+        why = llm_adapter.unavailable_reason(site_dir)
+        if why:
+            # Kill switch, or the AI is not turned on for this site: never even build the inventory.
             if getattr(deterministic_error, "code", "") == "not_understood":
                 deterministic_error.code = "llm_unavailable"
-                deterministic_error.reason = "disabled"
+                deterministic_error.reason = why
             raise deterministic_error
         try:
             return _apply_llm(site_dir, text, esign_ready)

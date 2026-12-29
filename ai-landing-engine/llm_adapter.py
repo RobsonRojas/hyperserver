@@ -312,6 +312,28 @@ def is_enabled() -> bool:
     return _env("LLM_ENABLED", "true").lower() in ("1", "true", "yes", "on")
 
 
+def allowed_sites() -> set[str] | None:
+    """The sites the AI may work on: ``LLM_ALLOWED_SITES`` is a comma-separated list of site domains. Unset, empty or ``*`` means every site
+    (the behaviour before this existed); a list restricts the AI to those sites, so it can be turned on for one site and widened later
+    (openspec: ai-edit-reaches-desmultado-quality). ``LLM_ENABLED=false`` stays the master switch and wins over the list."""
+    raw = _env("LLM_ALLOWED_SITES").strip()
+    names = {x.strip().lower() for x in raw.split(",") if x.strip()}
+    return None if not names or "*" in names else names
+
+
+def site_allowed(site: str) -> bool:
+    allowed = allowed_sites()
+    return allowed is None or os.path.basename(str(site or "").rstrip("/")).strip().lower() in allowed
+
+
+def unavailable_reason(site: str = "") -> str:
+    """Why the AI cannot be used for this site, as the fixed reason the panel understands: ``disabled`` (the platform's switch is off),
+    ``not_allowed`` (on, but not yet for this site) or "" (it can be used)."""
+    if not is_enabled():
+        return "disabled"
+    return "" if site_allowed(site) else "not_allowed"
+
+
 def _timeout() -> float:
     return max(1.0, _env_number("LLM_TIMEOUT_SECONDS", 10.0))
 
@@ -716,8 +738,9 @@ def interpret(instruction: str, inventory: dict, site_dir: str = "") -> dict:
     deterministic error) and ``LLMInterpretError`` when the answer is not
     executable (schema reject).
     """
-    if not is_enabled():
-        raise LLMUnavailable("LLM_ENABLED=false", "disabled")
+    why = unavailable_reason(site_dir)
+    if why:
+        raise LLMUnavailable("LLM_ENABLED=false" if why == "disabled" else "the AI is not turned on for this site", why)
     providers = _providers()
     if not providers:
         raise LLMUnavailable("no provider configured (missing API key)", "no_key")

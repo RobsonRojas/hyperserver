@@ -275,7 +275,7 @@ def read_document(payload: dict) -> dict:
     if not raw or len(raw) > MAX_BYTES or not _magic_ok(mime, raw):
         raise Refused("invalid", 11)
     text = docx_text(raw) if mime == DOCX_MIME else ""
-    if not llm.is_enabled():
+    if llm.unavailable_reason(str(payload.get("site", ""))):
         raise Refused("unavailable", 10)
     providers = llm._providers()
     if not providers:

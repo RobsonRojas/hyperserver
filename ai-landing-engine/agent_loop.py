@@ -935,8 +935,9 @@ def _replay(copy: str, edits: list[dict]) -> None:
 
 def start(site_dir: str, instruction: str, kind: str, esign_ready: bool | None = None) -> dict:
     """Begin a request: returns a preview or a question, or raises ``CustomizationError`` / ``LLMUnavailable``."""
-    if not llm_adapter.is_enabled():
-        raise llm_adapter.LLMUnavailable("LLM_ENABLED=false", "disabled")
+    why = llm_adapter.unavailable_reason(site_dir)
+    if why:
+        raise llm_adapter.LLMUnavailable("LLM_ENABLED=false" if why == "disabled" else "the AI is not turned on for this site", why)
     pcfg = _provider()
     if pcfg is None:
         raise llm_adapter.LLMUnavailable("no provider configured (missing API key)", "no_key")

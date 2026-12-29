@@ -2123,9 +2123,11 @@ const app = createApp({
                 if (code === 'llm_unavailable') {
                     // disabled / no_key: the platform has no AI configured. Anything else: the AI is configured but did not answer
                     // (credentials refused, provider down, over budget). The provider's text never reaches the panel.
-                    hint = (!reason || reason === 'disabled' || reason === 'no_key')
-                        ? ' O modo de IA está desligado ou sem chave neste servidor, então só algumas frases simples são aceitas.'
-                        : ' A IA está indisponível no momento, então só algumas frases simples são aceitas. Tente de novo em alguns minutos.'
+                    hint = reason === 'not_allowed'
+                        ? ' A edição por IA ainda não foi liberada para este site, então só algumas frases simples são aceitas.'
+                        : (!reason || reason === 'disabled' || reason === 'no_key')
+                            ? ' O modo de IA está desligado ou sem chave neste servidor, então só algumas frases simples são aceitas.'
+                            : ' A IA está indisponível no momento, então só algumas frases simples são aceitas. Tente de novo em alguns minutos.'
                 }
                 if (code === 'session') agentPending.value = null
                 if (code === 'not_understood' || code === 'llm_unavailable') hint += ' Exemplos: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”.'

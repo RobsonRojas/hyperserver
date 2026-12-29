@@ -658,7 +658,17 @@ No laço do agente (sites enviados com assinatura ativa) o modelo ganhou, além 
   a primeira ligação; depois valem `LLM_AGENT_WIRING_MAX_STEPS` (24, máx. 40), `LLM_AGENT_WIRING_MAX_USD` (0,40) e `LLM_AGENT_WIRING_MAX_SECONDS`
   (200), nunca menores que os comuns. Os passos seguintes entram no log de uso com `"task": "wiring"`. Ao esgotar, nada é gravado e a mensagem
   diz quantas ligações foram feitas e o que faltava, para o dono dividir o pedido.
-- A IA continua **desligada em produção** (`LLM_ENABLED=false`); estas ferramentas só valem quando ela for religada (bloco 7).
+- A IA continua **desligada em produção** (`LLM_ENABLED=false`) até o dono da plataforma religar (ver "Ligar a IA por site").
+
+### Ligar a IA por site (`LLM_ALLOWED_SITES`)
+
+`LLM_ENABLED` segue sendo a chave geral (`false` desliga tudo e vence qualquer lista). `LLM_ALLOWED_SITES` limita a IA a certos sites:
+lista de domínios separados por vírgula em `/etc/superserver/edge.env`, por exemplo `LLM_ALLOWED_SITES=desmultado-teste-u2`. Vazia, ausente ou
+`*` = todos os sites (o comportamento de antes), então **ao ligar a IA pela primeira vez, defina a lista ANTES de pôr `LLM_ENABLED=true`**.
+Vale para a edição por IA (laço e interpretador de uma chamada) e para a leitura de documentos do visitante; as edições simples por regra
+(trocar texto, cor do cabeçalho) não dependem dela. Um site fora da lista recebe a resposta simples de sempre, com o motivo `not_allowed`
+("A edição por IA ainda não foi liberada para este site"), e nenhuma chamada vai ao provedor. Para ligar ou ampliar: edite o arquivo e
+`systemctl restart superserver-edge`. Para desligar um site, tire-o da lista; para desligar tudo, `LLM_ENABLED=false`.
 
 ### Avaliação "nível Desmultado" (cenários de página que gera e envia um documento)
 

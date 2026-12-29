@@ -43,7 +43,7 @@
 
 ## 7. Religar a IA
 
-- [ ] 7.1 `LLM_ALLOWED_SITES` para ligar por site; documentar em `ops/DEPLOY.md`
+- [x] 7.1 `LLM_ALLOWED_SITES` para ligar por site; documentar em `ops/DEPLOY.md`
 - [ ] 7.2 Em `desmultado-teste-u2`: pedir a procuração a partir de uma página sem assinatura e conferir o resultado real; reverter o teste depois, se o dono pedir
 - [ ] 7.3 Ligar para os demais sites só com autorização expressa do dono da plataforma
 
