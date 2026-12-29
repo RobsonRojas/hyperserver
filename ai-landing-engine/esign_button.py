@@ -13,6 +13,7 @@ import os
 import re
 
 SCRIPT = "esign.js"
+WIRE_SCRIPT = "esign-wire.js"   # reads the data-esign-bind/attach/send attributes of an owner's page; written only for pages that use them
 FORM_SCRIPT = "esign-form.js"   # the generic form of a document template; shipped with esign.js, used only if the page includes it
 MARKER = "data-esign-button"
 MAX_PAGES = 20
@@ -100,11 +101,21 @@ def inject(domain: str, data: dict, pages: dict[str, str]) -> dict[str, str]:
     return out
 
 _BLOCK_RE = re.compile(r'<section class="esign" data-esign-button\b.*?</section>', re.S)
+_WIRE_RE = re.compile(r'<script src="(?:\.\./)*' + re.escape(WIRE_SCRIPT) + r'" defer></script>')
 _SCRIPT_RE = re.compile(r'<script src="(?:\.\./)*' + re.escape(SCRIPT) + r'" defer></script>')
 
 
 def _has_trigger(content: str) -> bool:
     return "data-esign-trigger" in _BLOCK_RE.sub("", content)
+
+
+def _place_wire_script(content: str, page: str) -> tuple[str, bool]:
+    """Keeps exactly one tag of the wiring script on a page that declares a send button (outside the platform's block), and none otherwise."""
+    content = _WIRE_RE.sub("", content)
+    if "data-esign-send" not in _BLOCK_RE.sub("", content) or "</body>" not in content:
+        return content, False
+    src = "../" * page.count("/") + WIRE_SCRIPT
+    return content.replace("</body>", f'<script src="{src}" defer></script></body>', 1), True
 
 
 def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, str]:
@@ -117,7 +128,7 @@ def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, 
     if not state or not state.get("pages"):
         return pages
     out = dict(pages)
-    used = form_used = False
+    used = form_used = wire_used = False
     for page in state["pages"]:
         content = out.get(page)
         if content is None:
@@ -139,6 +150,10 @@ def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, 
         if state.get("available") and "</body>" in content:
             src = "../" * page.count("/") + SCRIPT
             content = content.replace("</body>", f'<script src="{src}" defer></script></body>', 1)
+        wire = False
+        if state.get("available") or state.get("provider_ready"):
+            content, wire = _place_wire_script(content, page)
+        wire_used = wire_used or wire
         out[page] = content
         used = used or bool(state.get("available"))
         form_used = form_used or bool(state.get("available") or state.get("provider_ready"))
@@ -148,4 +163,7 @@ def inject_static(domain: str, state: dict, pages: dict[str, str]) -> dict[str, 
     if form_used:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), FORM_SCRIPT), encoding="utf-8") as fh:
             out[FORM_SCRIPT] = fh.read()
+    if wire_used:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), WIRE_SCRIPT), encoding="utf-8") as fh:
+            out[WIRE_SCRIPT] = fh.read()
     return out

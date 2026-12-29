@@ -12,9 +12,9 @@
 
 ## 3. Script da plataforma e atributos
 
-- [ ] 3.1 Atributos `data-esign-bind`, `data-esign-attach`, `data-esign-send` lidos por um script da plataforma (arquivo novo em `PLATFORM_FILES`), sem marcador de chaves duplas no código
-- [ ] 3.2 Validação de campos obrigatórios, mensagens por resultado (mesmas cores do Desmultado) e erros `esign_attachment_*`
-- [ ] 3.3 Teste de navegador: página com ligações gera o Word esperado, anexa e abre a assinatura
+- [x] 3.1 Atributos `data-esign-bind`, `data-esign-attach`, `data-esign-send` lidos por um script da plataforma (arquivo novo em `PLATFORM_FILES`), sem marcador de chaves duplas no código
+- [x] 3.2 Validação de campos obrigatórios, mensagens por resultado (mesmas cores do Desmultado) e erros `esign_attachment_*`
+- [x] 3.3 Teste de navegador: página com ligações gera o Word esperado, anexa e abre a assinatura
 
 ## 4. Leitura de documentos
 

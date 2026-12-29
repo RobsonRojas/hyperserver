@@ -616,6 +616,15 @@ espera o estado final (uma ligação pela metade é normal no meio): ao chamar `
 continua; ao confirmar a prévia, a conferência roda de novo no site de verdade e, se falhar, nada é alterado. Operador (`put-file`) e
 páginas sem esses atributos não passam pela conferência.
 
+**Script da ligação (`esign-wire.js`).** A página que declara um botão `data-esign-send="<id do modelo>"` recebe, sozinha, a tag
+`<script src="esign-wire.js" defer>` (uma só, refeita a cada gravação do provedor ou edição) e o arquivo é escrito na raiz do site; páginas
+sem esse botão não recebem nada. O script lê `data-esign-bind` (campo→marcador; `data-esign-case="upper"`, `data-esign-value` para texto
+fixo), `data-esign-attach` (campo de arquivo→anexo da ficha; `required` o torna obrigatório), `data-esign-when` (só vale quando o modo
+da página tem esse valor; o modo vem de `data-esign-mode-from` no botão), `data-esign-name-from`/`-email-from`, `data-esign-consent` e
+`data-esign-message`. Valida (obrigatório, CPF, CNPJ, e-mail, CEP, data) antes de enviar, mostra a mensagem em azul (andamento), vermelho
+(erro) ou verde (sucesso) e envia `{template, attachments}` à rota `/document`: o Word é montado no servidor. O arquivo é da plataforma
+(a IA e o dono não o editam) e nunca contém o par de chaves duplas que o validador de envio recusa.
+
 ## Automações da assinatura (e-mail, etapa da ficha, próximo passo, lembretes)
 
 O dono configura no CRM (Assinatura > Automações da assinatura): ao assinar, recusar ou expirar, avisar por e-mail (assinante e/ou escritório),

@@ -105,7 +105,8 @@ function wsUrl() {
     // The page that signs its own procuração: fill the form of one kind of client, read the preview, press the page's own button, and see where
     // the browser goes (the provider's signing page is faked, so a navigation to it is observable).
     const BTN = scenario.button_id || "sign", STATUS = scenario.status_id || "sst", PREVIEW = scenario.preview_id || "pv";
-    if (scenario.mode !== "template") await evaluate(`document.getElementById(${JSON.stringify(scenario.mode === "pj" ? "mpj" : "mpf")}).click(), true`);
+    if (scenario.mode === "wire") await waitFor(`!!document.getElementById(${JSON.stringify(BTN)})`, "the wired page");
+    else if (scenario.mode !== "template") await evaluate(`document.getElementById(${JSON.stringify(scenario.mode === "pj" ? "mpj" : "mpf")}).click(), true`);
     else await waitFor("!!document.getElementById('esign-send')", "the generated form");
     for (const k of scenario.pre_clicks || []) { await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(k)}); e.click(); e.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`); await sleep(100); }
     for (const [id, value] of Object.entries(scenario.page_values)) {
@@ -144,6 +145,7 @@ function wsUrl() {
     out.steps.landed = await evaluate("location.href").catch(() => "(navigated)");
     out.steps.landed_title = await evaluate("document.title").catch(() => "");
     out.steps.landed_text = await evaluate("document.body ? document.body.innerText.slice(0, 600) : ''").catch(() => "");
+    out.steps.status_class = await evaluate(`document.getElementById(${JSON.stringify(STATUS)}) ? document.getElementById(${JSON.stringify(STATUS)}).className : ''`).catch(() => "");
     out.steps.status_text = await evaluate(`document.getElementById(${JSON.stringify(STATUS)}) ? document.getElementById(${JSON.stringify(STATUS)}).textContent : ''`).catch(() => "");
     out.errors = errors; out.api = api; out.opened = opened;
     return done(0, out);

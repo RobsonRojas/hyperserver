@@ -233,5 +233,40 @@ class PageReadyBlock(unittest.TestCase):
         self.assertIn("Assinar documento", active)
 
 
+
+class WiringScript(unittest.TestCase):
+    """The script that acts on data-esign-bind/attach/send is added only to a page that declares a send button."""
+    STATE = {"pages": ["index.html"], "available": False, "provider_ready": True}
+    WIRED = '<!DOCTYPE html><html><body><main><button id="go" data-esign-send="' + "a" * 32 + '">Assinar</button></main></body></html>'
+
+    def test_a_page_with_a_send_button_gets_one_script_tag_and_the_file(self):
+        out = esign_button.inject_static("a.example", self.STATE, {"index.html": self.WIRED})
+        self.assertEqual(out["index.html"].count('<script src="esign-wire.js" defer></script>'), 1)
+        self.assertIn("data-esign-send", out["esign-wire.js"])
+        again = esign_button.inject_static("a.example", self.STATE, {"index.html": out["index.html"]})
+        self.assertEqual(again["index.html"], out["index.html"])                      # repeatable on its own output
+
+    def test_a_nested_page_uses_a_relative_path(self):
+        out = esign_button.inject_static("a.example", {**self.STATE, "pages": ["a/b.html"]}, {"a/b.html": self.WIRED})
+        self.assertIn('<script src="../esign-wire.js" defer>', out["a/b.html"])
+
+    def test_a_page_without_one_gets_nothing_and_a_removed_button_takes_the_tag_with_it(self):
+        plain = esign_button.inject_static("a.example", self.STATE, {"index.html": PAGE})
+        self.assertNotIn("esign-wire.js", plain)
+        self.assertNotIn("esign-wire", plain["index.html"])
+        wired = esign_button.inject_static("a.example", self.STATE, {"index.html": self.WIRED})["index.html"]
+        without = esign_button.inject_static("a.example", self.STATE, {"index.html": wired.replace(' data-esign-send="' + "a" * 32 + '"', "")})
+        self.assertNotIn("esign-wire", without["index.html"])
+        self.assertNotIn("esign-wire.js", without)
+
+    def test_without_a_provider_nothing_is_added(self):
+        out = esign_button.inject_static("a.example", {"pages": ["index.html"], "available": False, "provider_ready": False}, {"index.html": self.WIRED})
+        self.assertNotIn("esign-wire.js", out)
+
+    def test_the_script_never_contains_the_marker_sequence_the_upload_validator_refuses(self):
+        with open(os.path.join(os.path.dirname(esign_button.__file__), "esign-wire.js"), encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertNotIn("{" + "{", source)
+
 if __name__ == "__main__":
     unittest.main()

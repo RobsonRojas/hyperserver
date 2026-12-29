@@ -2652,13 +2652,13 @@ class EsignTests(CrmBase):
             self.webhook(domain, doc)
             self.settle(domain, "signed")
             deadline = time.time() + 15
-            while time.time() < deadline and len(self.runs(domain)) < 2:
+            while time.time() < deadline and (len(self.runs(domain)) < 2 or any(r[2] == "running" for r in self.runs(domain))):   # a run is claimed first, its result comes after the failed delivery
                 time.sleep(0.3)
         finally:
             type(self).smtp = FakeSmtp(("127.0.0.1", SMTP_FAKE_PORT), FakeSmtp.Handler)
             threading.Thread(target=self.smtp.serve_forever, daemon=True).start()
         self.assertEqual(self.runs(domain), [("email", "signed", "failed: delivery"), ("stage", "signed", "ok")])
-        self.assertEqual(self.rows("SELECT outcome FROM crm_audit WHERE site = ? AND action = 'esign_automation' ORDER BY id", (domain,)), [("failed",), ("ok",)])
+        self.assertEqual(sorted(self.rows("SELECT outcome FROM crm_audit WHERE site = ? AND action = 'esign_automation'", (domain,))), [("failed",), ("ok",)])   # the order depends on how long the failed delivery takes
 
     def template_body(self, tid, values, **over):
         body = {"signer": {"name": "Maria Souza", "email": "maria@example.com"}, "consent": True, "template": {"id": tid, "values": values}}
@@ -2717,6 +2717,105 @@ class EsignTests(CrmBase):
         status, data = self.visitor(domain, "POST", "document", self.template_body(tid, {"NOME": "Maria"}))
         self.assertEqual((status, data["code"]), (422, "esign_template_invalid"))
         self.no_new_records(domain)
+
+    # ---- a page that only declares its wiring with attributes; the platform's script does the rest (ai-edit-reaches-desmultado-quality) ----
+    def wired_page(self, token, domain, tid, body, send_extra=""):
+        page = ('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Procuração</title></head><body><main>'
+                '<select id="tipo" name="tipo"><option value="pf">Pessoa física</option><option value="pj">Empresa</option></select>'
+                + body + f'<input id="email" type="email"><button id="go" data-esign-send="{tid}" data-esign-name-from="#nome, #responsavel" '
+                'data-esign-email-from="#email" data-esign-mode-from="#tipo" data-esign-message="#msg"' + send_extra + '>Assinar procuração</button>'
+                '<div id="msg"></div><div id="pv"></div></main></body></html>')
+        with open(os.path.join(OUTPUT, domain, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write(page)
+        self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)    # saving the provider again puts the script on the page
+        html = open(os.path.join(OUTPUT, domain, "index.html"), encoding="utf-8").read()
+        self.assertEqual(html.count('<script src="esign-wire.js" defer></script>'), 1)
+        self.assertTrue(os.path.isfile(os.path.join(OUTPUT, domain, "esign-wire.js")))
+
+    PF_BINDS = "".join(f'<input id="{k.lower()}" data-esign-bind="{k}"{up}>' for k, up in (
+        ("NOME", ' data-esign-case="upper"'), ("CPF", ""), ("RG", ""), ("ESTADO_CIVIL", ""), ("PROFISSAO", ""), ("ENDERECO", ""), ("BAIRRO", ""),
+        ("MUNICIPIO", ""), ("UF", ""), ("CEP", ""))) + (
+        '<input type="hidden" data-esign-bind="PROCURADOR" data-esign-value="Joana Advogada"><textarea id="poderes" data-esign-bind="PODERES"></textarea>'
+        '<input type="file" id="cnh" data-esign-attach="cnh" required><input type="file" id="qsa" data-esign-attach="qsa" data-esign-when="pj">')
+    WIRED_VALUES = {"tipo": "pf", "nome": "maria souza", "cpf": "529.982.247-25", "rg": "1234567", "estado_civil": "solteira", "profissao": "analista",
+                    "endereco": "Rua das Flores, 10", "bairro": "Centro", "municipio": "Curitiba", "uf": "PR", "cep": "80730-360",
+                    "poderes": "representar em juízo", "email": "maria@example.com"}
+
+    def pdf_file(self, name="cnh.pdf"):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(prefix="wire-"), name)
+        with open(path, "wb") as fh:
+            fh.write(PDF)
+        self.addCleanup(_shutil.rmtree, os.path.dirname(path), True)
+        return path
+
+    def run_wired(self, domain, values, files, **extra):
+        scenario = {"expect": "page_redirect", "mode": "wire", "button_id": "go", "status_id": "msg", "preview_id": "pv", "page_values": values, "upload_files": files}
+        scenario.update(extra)
+        return self.drive(domain, scenario)
+
+    def test_162_a_page_that_only_declares_its_wiring_fills_the_template_attaches_the_file_and_goes_to_the_provider(self):
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        token, domain = self.page_site()
+        tid = self.library_template(token, domain, "procuracao-pf")
+        self.wired_page(token, domain, tid, self.PF_BINDS)
+        before = Stub.counter
+        out = self.run_wired(domain, self.WIRED_VALUES, {"cnh": self.pdf_file(), "qsa": self.pdf_file("qsa.pdf")})
+        self.assertEqual(len(out["opened"]), 1, out)
+        self.assertRegex(out["opened"][0], r"^https://app\.zapsign\.example/sign/doc\d+$")
+        self.assertEqual(Stub.counter, before + 1)
+        text = self.word_text(Stub.last_body["base64_docx"])
+        for expected in ("MARIA SOUZA", "529.982.247-25", "Rua das Flores, 10", "Curitiba", "80730-360", "Joana Advogada", "representar em juízo"):
+            self.assertIn(expected, text)
+        self.assertNotIn("{{", text)
+        self.assertEqual(Stub.last_body["signers"][0]["email"], "maria@example.com")
+        record = self.rows("SELECT id FROM crm_records WHERE site_domain = ? AND form_id = 'esign' ORDER BY created_epoch DESC", (domain,))[0][0]
+        kept = sorted(r[0] for r in self.rows("SELECT field_key FROM crm_attachments WHERE site_domain = ? AND record_id = ?", (domain, record)))
+        self.assertEqual(kept, ["cnh"])                       # the QSA field only counts in the "pj" mode, so the file chosen there is left out
+
+    def test_163_a_wrong_or_missing_value_stops_the_sending_with_a_message_in_the_error_colour(self):
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        token, domain = self.page_site()
+        tid = self.library_template(token, domain, "procuracao-pf")
+        self.wired_page(token, domain, tid, self.PF_BINDS)
+        before = Stub.counter
+        out = self.run_wired(domain, dict(self.WIRED_VALUES, cpf="111.111.111-11", poderes=""), {})
+        self.assertEqual(out["opened"], [])
+        self.assertEqual(Stub.counter, before)
+        said = out["steps"]["status_text"]
+        self.assertIn("CPF (CPF inválido)", said)
+        self.assertIn("Poderes concedidos (obrigatório)", said)
+        self.assertRegex(out["steps"]["status_class"], r"\berr\b")
+        out = self.run_wired(domain, self.WIRED_VALUES, {})                 # everything typed, but the required file was not chosen
+        self.assertEqual(out["opened"], [])
+        self.assertIn("(envie o arquivo)", out["steps"]["status_text"])
+        self.assertEqual(Stub.counter, before)
+
+    def test_164_the_mode_of_the_page_decides_which_fields_and_files_count(self):
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        token, domain = self.page_site()
+        tid = self.library_template(token, domain, "contrato-servicos")
+        body = "".join(f'<input id="{k.lower()}" data-esign-bind="{k}"{w}>' for k, w in (
+            ("NOME", ' data-esign-when="pf"'), ("CPF", ' data-esign-when="pf"'), ("RAZAO_SOCIAL", ' data-esign-when="pj"'), ("CNPJ", ' data-esign-when="pj"'),
+            ("ENDERECO", ""), ("MUNICIPIO", ""), ("CONTRATADA", ""), ("VALOR", ""), ("PRAZO", ""))) + (
+            '<textarea id="servico" data-esign-bind="SERVICO"></textarea><input id="responsavel">'
+            '<input type="file" id="qsa" data-esign-attach="qsa" data-esign-when="pj" required>')
+        self.wired_page(token, domain, tid, body)
+        values = {"tipo": "pj", "razao_social": "Empresa Exemplo", "cnpj": "11.222.333/0001-81", "endereco": "Av. Central, 100", "municipio": "Curitiba",
+                  "contratada": "Servicos Ltda", "valor": "1000", "prazo": "12", "servico": "consultoria", "responsavel": "Carlos Diretor", "email": "carlos@example.com"}
+        before = Stub.counter
+        out = self.run_wired(domain, values, {"qsa": self.pdf_file("qsa.pdf")})
+        self.assertEqual(len(out["opened"]), 1, out)             # NOME and CPF are for the "pf" mode and are not asked for in "pj"
+        self.assertEqual(Stub.counter, before + 1)
+        text = self.word_text(Stub.last_body["base64_docx"])
+        self.assertIn("Empresa Exemplo", text)
+        self.assertIn("11.222.333/0001-81", text)
+        self.assertEqual(Stub.last_body["signers"][0]["name"], "Carlos Diretor")
+        record = self.rows("SELECT id FROM crm_records WHERE site_domain = ? AND form_id = 'esign' ORDER BY created_epoch DESC", (domain,))[0][0]
+        self.assertEqual([r[0] for r in self.rows("SELECT field_key FROM crm_attachments WHERE site_domain = ? AND record_id = ?", (domain, record))], ["qsa"])
 
     def test_134_legal_entity_the_same_flow_with_the_company_and_its_representative(self):
         token, domain, jszip = self.signing_page_site()

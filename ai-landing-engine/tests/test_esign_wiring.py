@@ -19,7 +19,7 @@ GOOD = """<html><body><form>
 <input id="email" name="email">
 <input type="file" id="f1" data-esign-attach="cnh">
 <input type="file" id="f2" data-esign-attach="crlv" data-esign-when="pf">
-<button id="go" data-esign-send="%s" data-esign-name-from="#nome" data-esign-email-from="[name=email]">Assinar</button>
+<select id="tipo" name="tipo"><option>pf</option></select>\n<button id="go" data-esign-mode-from="#tipo" data-esign-send="%s" data-esign-name-from="#nome" data-esign-email-from="[name=email]">Assinar</button>
 </form></body></html>""" % TID
 
 
@@ -73,6 +73,15 @@ class VerifyTests(unittest.TestCase):
     def test_a_marker_bound_to_a_file_field_or_to_something_unreadable_is_refused(self):
         self.assertTrue(any("data-esign-attach" in p for p in problems(GOOD.replace("</form>", '<input type="file" id="z" data-esign-bind="COMPL"></form>'))["problems"]))
         self.assertTrue(any("não é um campo" in p for p in problems(GOOD.replace("</form>", '<div data-esign-bind="COMPL">x</div></form>'))["problems"]))
+
+    def test_a_mode_is_needed_when_something_depends_on_it_and_the_optional_selectors_must_exist(self):
+        without = GOOD.replace(' data-esign-mode-from="#tipo"', "")
+        self.assertTrue(any("data-esign-mode-from" in p for p in problems(without)["problems"]))      # GOOD has an attachment with data-esign-when
+        with_mode = GOOD
+        self.assertEqual(problems(with_mode)["problems"], [])
+        self.assertTrue(any("#fantasma" in p for p in problems(with_mode.replace("#tipo", "#fantasma"))["problems"]))
+        extra = with_mode.replace('data-esign-mode-from="#tipo"', 'data-esign-mode-from="#tipo" data-esign-consent="#aceito" data-esign-message="#msg"')
+        self.assertEqual(len([p for p in problems(extra)["problems"] if "autorização" in p or "mensagens" in p]), 2)
 
     def test_case_can_only_be_upper(self):
         self.assertTrue(any("upper" in p for p in problems(GOOD.replace('"upper"', '"lower"'))["problems"]))

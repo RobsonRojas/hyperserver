@@ -12,6 +12,10 @@ Attributes (all on the owner's own elements, never inside the platform's signatu
   data-esign-when="pf"         optional, with bind/attach: the element only counts in this mode of the page
   data-esign-send="TEMPLATE"   the button that fills the template, sends it and opens the signature (exactly one per page)
   data-esign-name-from / data-esign-email-from   on the send button: selectors (#id or [name=x]) of the signer's name and e-mail fields
+  data-esign-mode-from         on the send button: the field that says the page's mode (needed when something uses data-esign-when)
+  data-esign-consent           on the send button, optional: the checkbox the visitor must tick
+  data-esign-message           on the send button, optional: where the messages go
+The script that acts on them is esign-wire.js (written by the platform).
 """
 import html.parser
 import re
@@ -138,6 +142,14 @@ def _page_problems(rel, page, templates):
         elif "data-esign-when" in a and not WHEN_RE.match(a["data-esign-when"]):
             p.append(where + f"data-esign-when do anexo {name} não é válido")
         seen.add(name)
+    mode_from = send.get("data-esign-mode-from", "")
+    if mode_from:
+        p.extend(where + x for x in _selector_problems(mode_from, page, "o campo que diz o modo da página"))
+    elif any("data-esign-when" in x["attrs"] for x in page.binds + page.attaches):
+        p.append(where + "data-esign-when precisa de data-esign-mode-from no botão de envio")
+    for attr, what in (("data-esign-consent", "a caixa de autorização"), ("data-esign-message", "o lugar das mensagens")):
+        if send.get(attr):
+            p.extend(where + x for x in _selector_problems(send[attr], page, what))
     p.extend(where + x for x in _selector_problems(send.get("data-esign-name-from", ""), page, "o nome de quem assina"))
     p.extend(where + x for x in _selector_problems(send.get("data-esign-email-from", ""), page, "o e-mail de quem assina"))
     return p
