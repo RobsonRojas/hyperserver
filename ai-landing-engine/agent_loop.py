@@ -685,6 +685,43 @@ def _retry_delays() -> list[float]:
         return [3.0, 8.0, 15.0]
 
 
+EXHAUSTED_SECONDS = 600
+
+
+def _cooldown_path() -> str:
+    explicit = os.environ.get("LLM_PROVIDER_COOLDOWN_PATH", "").strip()
+    if explicit:
+        return explicit
+    budget = os.environ.get("LLM_BUDGET_STATE_PATH", "").strip()
+    return os.path.join(os.path.dirname(budget), "llm_provider_cooldown.json") if budget else ""
+
+
+def _read_cooldowns() -> dict:
+    path = _cooldown_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _remember_exhausted(provider: str) -> None:
+    """A provider whose daily quota is gone is left out for a few minutes. Each request is a new process, so the memory is a small file."""
+    path = _cooldown_path()
+    if not path:
+        return
+    data = {k: v for k, v in _read_cooldowns().items() if isinstance(v, (int, float)) and v > time.time()}
+    data[provider] = time.time() + EXHAUSTED_SECONDS
+    try:
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass   # only an optimisation: without it each request pays one quick refusal
+
+
 def _turn(pcfg: dict, tools: dict[str, dict], history: list[dict], deadline: float | None = None) -> dict:
     """One model turn. A provider that answers 429 or 5xx (or is unreachable) is asked again after a short wait, as long as the request's
     time budget allows: the loop makes several calls in a row, which is exactly when a per-minute limit bites. Bad keys or settings are
@@ -695,6 +732,9 @@ def _turn(pcfg: dict, tools: dict[str, dict], history: list[dict], deadline: flo
         try:
             return _TURNS[pcfg["provider"]](pcfg, tools, history)
         except llm_adapter.LLMUnavailable as exc:
+            if getattr(exc, "exhausted", False):
+                _remember_exhausted(pcfg["provider"])
+                raise
             if exc.reason not in ("server", "unreachable") or attempt >= len(delays):
                 raise
             wait = delays[attempt]
@@ -756,6 +796,9 @@ def _provider(strong: bool = False, skip: tuple = (), prefer: str = "") -> dict 
     """The configured primary provider that has a key (Anthropic or Google); with ``strong``, the same provider on the stronger model.
     ``skip`` leaves providers out (one that just failed); ``prefer`` puts one first (the one a session already started with)."""
     candidates = [c for c in llm_adapter._providers() if c["provider"] in _TURNS and c["provider"] not in skip]
+    cooling = {k for k, v in _read_cooldowns().items() if isinstance(v, (int, float)) and v > time.time()}
+    rested = [c for c in candidates if c["provider"] not in cooling]
+    candidates = rested or candidates   # when every provider is resting, try them anyway
     candidates.sort(key=lambda c: c["provider"] != prefer)
     for pcfg in candidates:
         if strong:

@@ -48,9 +48,11 @@ class LLMUnavailable(Exception):
     error, e.g. an unknown model), ``server`` (429/5xx) or ``unreachable`` (network).
     """
 
-    def __init__(self, message: str = "", reason: str = "unreachable"):
+    def __init__(self, message: str = "", reason: str = "unreachable", exhausted: bool = False):
         super().__init__(message)
         self.reason = reason
+        # True when the provider said its DAILY quota is gone: asking again in seconds cannot help, so nobody waits and retries.
+        self.exhausted = exhausted
 
 
 def _gemini_failure(resp) -> "LLMUnavailable":
@@ -63,6 +65,13 @@ def _gemini_failure(resp) -> "LLMUnavailable":
             body = ""
         if "API_KEY_INVALID" in body:
             return LLMUnavailable("provider rejected the credentials (HTTP 400)", "auth")
+    if status == 429:
+        try:
+            body = json.dumps(resp.json())
+        except Exception:
+            body = ""
+        if "PerDay" in body:   # e.g. GenerateRequestsPerDayPerProjectPerModel-FreeTier
+            return LLMUnavailable("google http 429 (daily quota exhausted)", "server", exhausted=True)
     return _http_failure("google", status)
 
 

@@ -145,12 +145,12 @@ class ProviderFallback(LoopBase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def post(self, google_status, claude):
+    def post(self, google_status, claude, google_body=None):
         seen = []
         def fake(url, *, headers, json_body, timeout):
             seen.append("google" if "generativelanguage" in url else "anthropic")
             if "generativelanguage" in url:
-                return FakeResponse(google_status, {"error": {"message": "x"}})
+                return FakeResponse(google_status, google_body or {"error": {"message": "x"}})
             return claude.pop(0)
         return fake, seen
 
@@ -162,6 +162,30 @@ class ProviderFallback(LoopBase):
         self.assertIn("anthropic", seen)
         self.assertEqual(seen[-1], "anthropic")
         self.assertTrue(seen.count("google") >= 1)
+
+    def test_a_daily_quota_is_not_retried_and_the_next_request_skips_the_provider(self):
+        daily = {"error": {"details": [{"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}
+        script = lambda: [turn(("search_in_files", {"query": "Multa"})), turn(("replace_in_file", {"relpath": "index.html", "old": "<h1>Multa injusta</h1>", "new": "<h1>Multa</h1>"})), turn(("finish", {"summary": "feito"}))]
+        slept = []
+        with mock.patch.dict(os.environ, {"LLM_AGENT_RETRY_SECONDS": "3,8,15"}), mock.patch("agent_loop.time.sleep", side_effect=slept.append):
+            fake, seen = self.post(429, script(), daily)
+            with mock.patch.object(llm_adapter, "_http_post", side_effect=fake):
+                result = site_agent.apply_instruction(self.site, "acrescente (teste) ao título")
+            self.assertEqual(result["status"], "preview")
+            self.assertEqual(seen.count("google"), 1)   # one refusal, no waiting
+            self.assertEqual(slept, [])
+            fake, seen = self.post(429, script(), daily)
+            with mock.patch.object(llm_adapter, "_http_post", side_effect=fake):
+                site_agent.apply_instruction(self.site, "acrescente (teste) ao título")
+            self.assertNotIn("google", seen)   # remembered for the next request
+
+    def test_a_per_minute_429_is_still_retried(self):
+        fake, seen = self.post(429, [turn(("finish", {"summary": "nada"}))])
+        with mock.patch.dict(os.environ, {"LLM_AGENT_RETRY_SECONDS": "1,1"}), mock.patch("agent_loop.time.sleep"):
+            with mock.patch.object(llm_adapter, "_http_post", side_effect=fake):
+                with self.assertRaises(site_agent.CustomizationError):
+                    site_agent.apply_instruction(self.site, "faça algo")
+        self.assertEqual(seen.count("google"), 3)
 
     def test_a_refused_key_also_falls_back_but_the_budget_does_not(self):
         fake, seen = self.post(403, [turn(("finish", {"summary": "nada"}))])

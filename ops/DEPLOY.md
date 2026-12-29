@@ -672,6 +672,8 @@ Tempo: o pedido da IA tem teto de 200 s na engine (`LLM_AGENT_WIRING_MAX_SECONDS
 
 Produção: primário `gemini` (`LLM_MODEL_PRIMARY=gemini-3.5-flash-lite`), reserva `anthropic` (`LLM_MODEL_FALLBACK=claude-haiku-4-5`). O loop do agente troca para o reserva quando o primário falha por cota/limite (429), erro 5xx, rede, chave recusada ou modelo inexistente; orçamento esgotado e IA desligada não trocam. Gemini nunca assume uma conversa já iniciada (as assinaturas de pensamento dele não existem nos turnos do Claude); o Claude pode assumir a do Gemini. Custo no reserva: cerca de US$ 0,10 por pedido na página grande (com o cache de prompt); conta no mesmo `LLM_MONTHLY_BUDGET_USD`.
 
+**Cota diária esgotada.** Quando o Gemini responde 429 com `...PerDay...` (cota diária do plano gratuito), o agente não espera nem tenta de novo: troca para o reserva na hora e anota o provedor em `llm_provider_cooldown.json` (ao lado do arquivo de orçamento, ou em `LLM_PROVIDER_COOLDOWN_PATH`) por 10 minutos; as próximas requisições nem chamam o Gemini nesse intervalo. Um 429 por minuto continua com as esperas de 3/8/15 s. A solução definitiva é a chave do Gemini em plano pago.
+
 ### Ligar a IA por site (`LLM_ALLOWED_SITES`)
 
 `LLM_ENABLED` segue sendo a chave geral (`false` desliga tudo e vence qualquer lista). `LLM_ALLOWED_SITES` limita a IA a certos sites:
