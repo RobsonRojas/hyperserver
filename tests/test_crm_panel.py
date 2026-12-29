@@ -152,13 +152,19 @@ class PanelTests(CrmBase):
         call("PUT", f"/api/sites/{domain}/crm/esign", {"provider": "zapsign", "env": "sandbox", "credentials": {"api_token": "tok"}}, token, port=PORT)
         status, _ = call("POST", f"/api/sites/{domain}/crm/records/{record}/esign", {"pdf_b64": base64.b64encode(PDF).decode(), "signer": {"name": "Maria", "email": "m@example.com"}}, token, port=PORT)
         self.assertEqual(status, 502)  # the request is kept as "error" so the owner sees it
-        out = self.drive({"token": token, "esign": {"domain": domain, "token": "panel-secret-token-1", "pdf_path": pdf_path, "record": True}})["steps"]
+        out = self.drive({"token": token, "esign": {"domain": domain, "token": "panel-secret-token-1", "pdf_path": pdf_path, "record": True, "wiring_page": os.path.join(OUTPUT, domain, "contrato.html")}})["steps"]
         self.assertEqual(out["providers"], ["ZapSign", "Clicksign", "D4Sign", "Autentique", "DocuSign", "gov.br (manual)"])
         self.assertIn("Nenhum documento", out["doc_state_before"])
         self.assertTrue(out["token_is_password"])
         self.assertTrue(out["webhook"].endswith(call("GET", f"/api/sites/{domain}/crm/esign", token=token, port=PORT)[1]["webhook_path"]))
         self.assertIn("Nenhum aviso recebido", out["webhook_status"])
         self.assertTrue(out["register_button"])
+        self.assertIn("Nenhuma página declara ligação", out["wiring_before"])
+        view = call("GET", f"/api/sites/{domain}/crm/esign/wiring", token=token, port=PORT)[1]
+        self.assertEqual(view["pages"]["contrato.html"]["send"]["button"], "#sign")
+        self.assertIn("1 campo(s) ligado(s)", out["wiring_summary"])
+        self.assertIn("envia pelo botão #sign", out["wiring_summary"])
+        self.assertTrue(out["wiring_open"])                                                           # the template id on the page does not exist
         self.assertIn("0 leitura(s)", out["reading_before"])
         self.assertFalse(out["reading_checked_before"])
         self.assertTrue(out["reading_checked_after"])

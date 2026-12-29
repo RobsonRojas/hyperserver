@@ -70,3 +70,14 @@ Nenhum arquivo escrito pela IA no site SHALL conter marcadores de modelo em chav
 #### Scenario: Página com marcador em texto
 - **WHEN** a edição colaria um marcador em chaves duplas no código do dono
 - **THEN** a ferramenta recusa e orienta a usar a ligação por atributo
+
+### Requirement: O painel mostra o que a página liga
+O painel DEVE mostrar, na aba Assinatura e só para leitura, o que cada página do site declara sobre o documento (campos ligados, textos fixos, anexos, leitura de documentos, botão de envio e modelo) e o que ainda falta, calculado pela mesma verificação que a IA usa; o consumo da leitura de documentos DEVE aparecer ao lado do seu interruptor.
+
+#### Scenario: Página com ligação incompleta
+- **WHEN** a página declara um botão de envio para um modelo que não existe
+- **THEN** o painel lista a página com a contagem de campos e o botão, e a lista do que falta em vermelho
+
+#### Scenario: Site sem ligação
+- **WHEN** nenhuma página declara ligação
+- **THEN** o painel diz que nenhuma página declara ligação com um modelo

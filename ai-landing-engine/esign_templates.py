@@ -7,6 +7,7 @@ result. Commands (JSON on stdin, JSON on stdout):
   library                                         -> {"templates": [{"key", "name", "description"}]}
   library-get {"key": ...}                        -> {"name", "fields", "docx_b64"}
   fill     {"docx_b64", "values": {KEY: text}, "upper": [KEY]} -> {"docx_b64", "missing": [KEY...]}  (markers swapped for the values)
+  wiring   {"site_dir", "templates": [...]}       -> {"pages": {...what each page declares}, "open": [what is still missing]}  (read only)
 
 The Word file is never executed or converted here: it is only opened as a zip, with bounded reads, to find the markers.
 """
@@ -313,6 +314,31 @@ def library_get(key):
     return {"name": t["name"], "fields": t["fields"], "docx_b64": base64.b64encode(build_docx(t["paragraphs"])).decode()}
 
 
+MAX_WIRING_PAGES = 20
+MAX_WIRING_PAGE_BYTES = 2 * 1024 * 1024
+
+
+def wiring(payload):
+    """What the owner's pages declare about the document (bindings, attachments, reading, send button) and what is still open: the panel's
+    read-only view of what the AI (or the owner) wired. Reads only the .html files at the top of the site folder, bounded."""
+    import os
+    site_dir = str(payload.get("site_dir") or "")
+    if not site_dir or not os.path.isdir(site_dir):
+        return {"error": "no such site"}
+    import esign_wiring
+    files = {}
+    for name in sorted(os.listdir(site_dir)):
+        path = os.path.join(site_dir, name)
+        if not name.lower().endswith(".html") or not os.path.isfile(path) or os.path.islink(path):
+            continue
+        if len(files) >= MAX_WIRING_PAGES or os.path.getsize(path) > MAX_WIRING_PAGE_BYTES:
+            continue
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            files[name] = fh.read()
+    templates = payload.get("templates") if isinstance(payload.get("templates"), list) else []
+    return esign_wiring.describe(files, templates)
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     try:
@@ -323,6 +349,8 @@ def main(argv):
         out = check(payload if isinstance(payload, dict) else {})
     elif cmd == "fill":
         out = fill(payload if isinstance(payload, dict) else {})
+    elif cmd == "wiring":
+        out = wiring(payload if isinstance(payload, dict) else {})
     elif cmd == "library":
         out = library_list()
     elif cmd == "library-get":

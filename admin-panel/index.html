@@ -1048,6 +1048,19 @@
                             <label class="text-sm"><input type="checkbox" :checked="esign.reading.enabled" @change="esignReadingToggle" data-action="esign-reading-toggle"> Ler documentos neste site</label>
                             <p class="text-xs text-gray-600 mt-1" data-testid="esign-reading-usage">Neste mês: {{ esign.reading.reads }} leitura(s), custo estimado US$ {{ Number(esign.reading.cost_usd || 0).toFixed(4) }}.</p>
                         </div>
+                        <div class="border rounded p-3 mb-3" data-testid="esign-wiring">
+                            <h3 class="font-semibold mb-2">Ligação do documento na página</h3>
+                            <p class="text-xs text-gray-500 mb-2">O que a página já declara: campos que vão para o modelo, anexos, leitura de documentos e o botão que envia. É o que a edição por IA liga; aqui só se vê.</p>
+                            <p v-if="!esign.wiring.pages.length" class="text-sm text-gray-500" data-testid="esign-wiring-empty">{{ esign.wiring.loaded ? 'Nenhuma página declara ligação com um modelo.' : 'Carregando…' }}</p>
+                            <div v-for="pg in esign.wiring.pages" :key="pg.page" class="text-sm py-1 border-t first:border-t-0" data-testid="esign-wiring-page">
+                                <div class="font-medium">{{ pg.page }}</div>
+                                <div data-testid="esign-wiring-summary">{{ esignWiringText(pg) }}</div>
+                                <div v-if="pg.attachments.length" class="text-xs text-gray-600">Anexos: {{ pg.attachments.map(a => a.name + ' (' + (a.field || 'campo') + ')').join(', ') }}</div>
+                                <div v-if="pg.readers.length" class="text-xs text-gray-600">Leitura de documento: {{ pg.readers.map(r => r.reads_as + ' (' + (r.field || 'campo') + ')').join(', ') }}</div>
+                            </div>
+                            <p v-if="esign.wiring.loaded && esign.wiring.pages.length && !esign.wiring.open.length" class="text-xs text-green-700 mt-1" data-testid="esign-wiring-ok">Ligação completa.</p>
+                            <ul v-if="esign.wiring.open.length" class="text-xs text-red-700 mt-1 list-disc ml-4" data-testid="esign-wiring-open"><li v-for="o in esign.wiring.open" :key="o">{{ o }}</li></ul>
+                        </div>
                         <div class="border rounded p-3 mb-3" data-testid="esign-automations">
                             <h3 class="font-semibold mb-2">Automações da assinatura</h3>
                             <p class="text-xs text-gray-500 mb-2">O que acontece quando um documento é assinado, recusado ou expira, e lembretes para quem não assinou. Cada mudança dispara cada automação uma vez só.</p>
@@ -2303,7 +2316,7 @@ const app = createApp({
         // E-signature (openspec: add-e-signature-providers, group 5). The token is write-only: the API never returns it.
         const esignProviders = [['zapsign', 'ZapSign'], ['clicksign', 'Clicksign'], ['d4sign', 'D4Sign'], ['autentique', 'Autentique'], ['docusign', 'DocuSign'], ['govbr', 'gov.br (manual)']]
         const esignStates = { pending: 'Aguardando assinatura', signed: 'Assinado', refused: 'Recusado', expired: 'Expirado', error: 'Erro' }
-        const esign = reactive({ reading: { loaded: false, enabled: false, reads: 0, cost_usd: 0, ai_enabled: true }, auto: { loaded: false, list: [], runs: [], secret: '', email_ready: false, form: { kind: 'signed|email', signer: true, office: false, officeEmail: '', status: '', tag: '', url: '', days: 3, max: 2 } }, templates: [], library: [], libraryPick: '', newTpl: { name: '', fields: '', docx_b64: '' }, cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', integrationKey: '', userId: '', accountId: '', privateKey: '', pages: 'index.html' } })
+        const esign = reactive({ wiring: { loaded: false, pages: [], open: [] }, reading: { loaded: false, enabled: false, reads: 0, cost_usd: 0, ai_enabled: true }, auto: { loaded: false, list: [], runs: [], secret: '', email_ready: false, form: { kind: 'signed|email', signer: true, office: false, officeEmail: '', status: '', tag: '', url: '', days: 3, max: 2 } }, templates: [], library: [], libraryPick: '', newTpl: { name: '', fields: '', docx_b64: '' }, cfg: { configured: false, has_credentials: false, webhook_path: '' }, doc: { configured: false }, form: { provider: 'zapsign', env: 'sandbox', token: '', cryptKey: '', safe: '', integrationKey: '', userId: '', accountId: '', privateKey: '', pages: 'index.html' } })
         const esignOrigin = () => window.location.origin
         const loadEsign = async () => {
             if (!crm.site) return
@@ -2318,11 +2331,25 @@ const app = createApp({
             if (doc.ok) esign.doc = doc.data
             const reading = await api(base + '/reading')
             if (reading.ok) esign.reading = Object.assign({ loaded: true }, reading.data)
+            const wiring = await api(base + '/wiring')
+            if (wiring.ok) {
+                esign.wiring = { loaded: true, open: wiring.data.open || [], pages: Object.entries(wiring.data.pages || {}).filter(([, v]) => v.bindings || v.attachments || v.readers || v.send).map(([page, v]) =>
+                    ({ page, bindings: v.bindings || [], attachments: v.attachments || [], readers: v.readers || [], send: v.send || null })) }
+            }
             const auto = await api(base + '/automations')
             if (auto.ok) { esign.auto.list = auto.data.automations || []; esign.auto.secret = auto.data.call_secret || ''; esign.auto.email_ready = !!auto.data.email_ready; esign.auto.loaded = true }
             const [tpls, lib] = await Promise.all([api(base + '/templates'), api(base + '/templates/library')])
             if (tpls.ok) esign.templates = tpls.data.templates || []
             if (lib.ok) esign.library = lib.data.templates || []
+        }
+        const esignWiringText = (pg) => {
+            const fixed = pg.bindings.filter(b => b.field === '(texto fixo)').length
+            const fields = pg.bindings.length - fixed
+            const tpl = pg.send && esign.templates.find(t => t.id === pg.send.template_id)
+            const parts = [fields + ' campo(s) ligado(s)']
+            if (fixed) parts.push(fixed + ' texto(s) fixo(s)')
+            parts.push(pg.send ? 'envia pelo botão ' + (pg.send.button || '(sem id)') + (tpl ? ' com o modelo “' + tpl.name + '”' : '') : 'sem botão de envio')
+            return parts.join(' · ')
         }
         const esignAutoText = (a) => {
             const ev = { signed: 'Quando assinado', refused: 'Quando recusado', expired: 'Quando expirar', pending: 'Se não assinar' }[a.event] || a.event
@@ -2711,7 +2738,7 @@ const app = createApp({
             editor, editorUnavailable, editorDirty, getByPath, setByPath, editorError, clearError, editorFields, itemFields, reloadEditor,
             addMenuEntry, removeMenuEntry, addItem, removeItem, moveItem, previewEditor, saveEditor,
             adminReview, resolveReferral,
-            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignAutoText, esignAutoAdd, esignReadingToggle, esignAutoToggle, esignAutoRemove, esignAutoRuns, esignTplFromLibrary, esignTplFile, esignTplUpload, esignTplRemove, esignWebhookResult, esignRegisterWebhook, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
+            crm, crmStatuses, crmFieldTypes, siteCrm, esign, esignProviders, esignStates, esignOrigin, esignAutoText, esignWiringText, esignAutoAdd, esignReadingToggle, esignAutoToggle, esignAutoRemove, esignAutoRuns, esignTplFromLibrary, esignTplFile, esignTplUpload, esignTplRemove, esignWebhookResult, esignRegisterWebhook, esignSave, esignRemove, esignUpload, esignRemoveDocument, setSiteCrm, crmPick, crmTab, crmLoadRecords, crmLoadAudit, crmOpen, crmSave, crmDelete, crmBulkDelete, crmExport,
             crmToggle, crmCreateForm, crmTriagemMissing, crmCreateTriagem, crmSize, crmDownload, crmSaveForm, crmDeleteForm, crmErase, crmVerifyChain, crmRotateMaster,
             affiliate, adminAff, applyAffiliate, decideAffiliate, closeAffiliateMonth, payAffiliate,
             trackingForm, trackingEnabled, seoPages, saveTracking, saveSeoPages,

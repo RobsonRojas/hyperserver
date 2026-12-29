@@ -674,6 +674,19 @@ inline json esign_reading_json(store::Handle main, const std::string& domain) {
     return out;
 }
 
+// Owner: GET .../crm/esign/wiring. What the site's pages declare about the document (bound fields, attachments, reading, send button) and what is
+// still missing, read from the published files by the engine. Read only: it is how the owner sees what the AI wired.
+inline void esign_wiring_route(int sock, store::Handle main, const std::string& domain) {
+    std::string engine = api::engine_dir();
+    if (engine.empty()) { api::error(sock, 503, "the wiring view is not available"); return; }
+    int rc = -1;
+    json input = json{{"site_dir", engine + "/output/" + domain}, {"templates", esign::templates_for_engine(main, domain)}};
+    std::string out = api::run_process({"python3", engine + "/esign_templates.py", "wiring"}, 20, rc, 256 * 1024, input.dump());
+    json r = json::parse(out, nullptr, false);
+    if (rc != 0 || !r.is_object() || !r.value("pages", json()).is_object()) { api::error(sock, 503, "the wiring view is not available"); return; }
+    crm_json(sock, "200 OK", json{{"pages", r["pages"]}, {"open", r.value("open", json::array())}});
+}
+
 // Owner: GET/PUT .../crm/esign/reading ({enabled}). Off until the owner turns it on; turning it on is audited.
 inline void esign_reading_route(int sock, store::Handle main, const CrmActor& who, const std::string& domain, const std::string& method, const json& p, const std::string& ip) {
     if (method == "GET") { crm_json(sock, "200 OK", esign_reading_json(main, domain)); return; }

@@ -216,6 +216,16 @@ function wsUrl() {
     await click('[data-action="esign-auto-add"]');
     await waitFor("document.querySelectorAll('[data-testid=esign-auto-row]').length === 1", "the new automation");
     out.steps.auto_row = await evaluate("document.querySelector('[data-testid=esign-auto-row]').innerText");
+    // a page that declares a wiring to a template that does not exist (written now: saving the provider republished the site): the view lists what is
+    // bound and what is wrong. Adding an automation reloads the screen.
+    out.steps.wiring_before = await evaluate("(document.querySelector('[data-testid=esign-wiring-empty]') || {}).innerText || ''");
+    fs.writeFileSync(sc.wiring_page, '<input id="nome" name="nome" data-esign-bind="NOME"><button id="sign" data-esign-send="' + "a".repeat(32) + '">Assinar</button>');
+    await set("auto-kind", "expired|stage");
+    await set("auto-tag", "expirou");
+    await click('[data-action="esign-auto-add"]');
+    await waitFor("[...document.querySelectorAll('[data-testid=esign-wiring-page]')].some(e => e.innerText.includes('contrato.html'))", "the wiring view");
+    out.steps.wiring_summary = await evaluate("[...document.querySelectorAll('[data-testid=esign-wiring-page]')].map(e => e.innerText).join(' | ')");
+    out.steps.wiring_open = await evaluate("(document.querySelector('[data-testid=esign-wiring-open]') || {}).innerText || ''");
     if (sc.record) {
       await click('[data-tab="records"]');
       await waitFor("!!document.querySelector('[data-action=open]')", "a record row");

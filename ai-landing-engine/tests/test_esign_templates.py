@@ -126,3 +126,30 @@ class FillTests(unittest.TestCase):
             out = t.fill({"docx_b64": got["docx_b64"], "values": values})
             xml = zipfile.ZipFile(io.BytesIO(base64.b64decode(out["docx_b64"]))).read("word/document.xml").decode()
             self.assertNotIn("{{", xml, key)
+
+
+class WiringViewTests(unittest.TestCase):
+    """The panel's read-only view of what the pages declare (command `wiring`)."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.dir = tempfile.mkdtemp(prefix="wiring-view-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def test_lists_what_a_page_declares_and_what_is_missing(self):
+        tid = "b" * 32
+        with open(os.path.join(self.dir, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write('<input id="nome" data-esign-bind="NOME"><input id="cpf"><button id="sign" data-esign-send="%s">Assinar</button>' % tid)
+        templates = [{"id": tid, "name": "Procuração", "fields": [{"key": "NOME", "required": True}, {"key": "CPF", "required": True}]}]
+        out = t.wiring({"site_dir": self.dir, "templates": templates})
+        page = out["pages"]["index.html"]
+        self.assertEqual(page["send"]["button"], "#sign")
+        self.assertEqual([b["key"] for b in page["bindings"]], ["NOME"])
+        self.assertTrue(any("CPF" in p for p in out["open"]), out["open"])
+
+    def test_a_missing_site_is_an_error_and_other_files_are_ignored(self):
+        self.assertIn("error", t.wiring({"site_dir": os.path.join(self.dir, "nope")}))
+        with open(os.path.join(self.dir, "notes.txt"), "w") as fh:
+            fh.write('<input data-esign-bind="NOME">')
+        self.assertEqual(t.wiring({"site_dir": self.dir, "templates": []}), {"pages": {}, "open": []})

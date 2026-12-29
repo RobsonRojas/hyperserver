@@ -49,8 +49,8 @@
 
 ## 8. Documentação
 
-- [ ] 8.1 `docs/traceability.md` e `ops/DEPLOY.md` (leitura, ligações, orçamento, como rodar a avaliação)
-- [ ] 8.2 Painel: o que a IA ligou na página e o consumo da leitura
+- [x] 8.1 `docs/traceability.md` e `ops/DEPLOY.md` (leitura, ligações, orçamento, como rodar a avaliação)
+- [x] 8.2 Painel: o que a IA ligou na página (aba Assinatura, só leitura, pela rota `GET /crm/esign/wiring`) e o consumo da leitura (já ao lado do interruptor)
 
 ## 9. Dados que a IA não pode inventar (achado do 7.2)
 
