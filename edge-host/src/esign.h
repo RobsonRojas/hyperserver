@@ -93,6 +93,23 @@ inline bool save_document(store::Handle db, const crm::SiteKeys& k, const std::s
 }
 
 // `with_content` false reads only the size (what the panel needs); the content is decrypted only to start a request.
+// The site's templates as the engine's wiring check needs them: id and the fields with their "required" flag (no Word file, no labels).
+inline json templates_for_engine(store::Handle db, const std::string& domain) {
+    json out = json::array();
+    crm::Stmt s(db, "SELECT id, fields_json FROM esign_templates WHERE site_domain = ? ORDER BY updated_epoch DESC LIMIT 20");
+    if (!s) return out;
+    s.text(1, domain);
+    while (s.row()) {
+        json f = json::parse(s.col_text(1), nullptr, false);
+        json fields = json::array();
+        if (f.is_array())
+            for (const json& x : f)
+                if (x.is_object() && x.value("key", json()).is_string()) fields.push_back({{"key", x["key"]}, {"required", x.value("required", true)}});
+        out.push_back({{"id", s.col_text(0)}, {"fields", fields}});
+    }
+    return out;
+}
+
 inline Document load_document(store::Handle db, const crm::SiteKeys& k, const std::string& domain, bool with_content) {
     Document d;
     crm::Stmt s(db, "SELECT size, name, data FROM esign_documents WHERE site_domain = ?");

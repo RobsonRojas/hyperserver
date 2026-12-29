@@ -22,6 +22,7 @@ See openspec/changes/add-site-templates-ai-agent (capability: ai-site-customizer
 from __future__ import annotations
 
 import copy
+import json
 from html import escape as html_escape
 import os
 import re
@@ -369,6 +370,47 @@ def _static_allowed_files(site_dir: str) -> dict[str, str]:
     return files
 
 
+class wiring_deferred:
+    """The agent loop writes one edit at a time, and a half-done wiring is broken by definition: inside this block the check waits, and
+    the loop asks for it once, on the final state (before the preview and again when the preview is confirmed)."""
+
+    def __enter__(self):
+        import esign_wiring
+        esign_wiring.state["deferred"] += 1
+
+    def __exit__(self, *exc):
+        import esign_wiring
+        esign_wiring.state["deferred"] -= 1
+        return False
+
+
+def wiring_problems(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    """What the edit from ``before`` to ``after`` broke in the page's document wiring (openspec: ai-edit-reaches-desmultado-quality).
+    Only new problems count: a page that was already wrong is not a reason to refuse an unrelated change. [] when the check is off."""
+    import esign_wiring
+    templates = esign_wiring.state["templates"]
+    if templates is None:
+        return []
+    final = esign_wiring.verify({**before, **after}, templates)
+    if final["ok"]:
+        return []
+    return esign_wiring.new_problems(esign_wiring.verify(before, templates), final)
+
+
+def wiring_refusal(problems: list[str]) -> str:
+    return "a ligação do documento com a página não fecha: " + "; ".join(problems[:6])
+
+
+def _check_esign_wiring(snapshot: dict[str, str], candidates: dict[str, str]) -> None:
+    """Refuse a single write that leaves the wiring broken; the message says nothing was changed."""
+    import esign_wiring
+    if esign_wiring.state["deferred"]:
+        return
+    broke = wiring_problems(snapshot, candidates)
+    if broke:
+        raise not_understood(wiring_refusal(broke) + " (nada foi alterado)", specific=True)
+
+
 def _publish_static_files(site_dir: str, files: dict[str, str]) -> dict:
     """Validate the full static file set, stage it, swap it in and publish a release.
 
@@ -385,6 +427,8 @@ def _publish_static_files(site_dir: str, files: dict[str, str]) -> dict:
     )
     if not valid:
         raise CustomizationError(f"uploaded site validation failed: {err}")
+
+    _check_esign_wiring(snapshot, candidate_paths)
 
     root = os.path.realpath(site_dir)
     changed: list[str] = []
@@ -1007,8 +1051,28 @@ def publish_static(
     return result
 
 
+def _take_esign_templates(argv: list[str]) -> list[str]:
+    """Removes ``--esign-templates <json>`` from the arguments and keeps the list for the wiring check (see esign_wiring.state)."""
+    import esign_wiring
+    out, i = [], 0
+    while i < len(argv):
+        if argv[i] == "--esign-templates" and i + 1 < len(argv):
+            try:
+                value = json.loads(argv[i + 1])
+            except ValueError:
+                value = None
+            esign_wiring.state["templates"] = value if isinstance(value, list) else None
+            i += 2
+            continue
+        out.append(argv[i])
+        i += 1
+    return out
+
+
 def _cli(argv: list[str] | None = None) -> int:
     import argparse
+
+    argv = _take_esign_templates(list(sys.argv[1:] if argv is None else argv))
 
     parser = argparse.ArgumentParser(description="AI site customizer")
     sub = parser.add_subparsers(dest="command", required=True)

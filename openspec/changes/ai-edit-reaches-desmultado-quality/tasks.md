@@ -6,9 +6,9 @@
 
 ## 2. Verificação determinística
 
-- [ ] 2.1 Função que confere marcadores, seletores, anexos e botão de envio sobre os arquivos do site
-- [ ] 2.2 Rodar a verificação na gravação de qualquer edição de assinatura e recusar sem gravar quando falhar
-- [ ] 2.3 Testes: marcador sem campo, seletor inexistente, anexo sem campo, dois botões de envio, tudo certo
+- [x] 2.1 Função que confere marcadores, seletores, anexos e botão de envio sobre os arquivos do site
+- [x] 2.2 Rodar a verificação na gravação de qualquer edição de assinatura e recusar sem gravar quando falhar
+- [x] 2.3 Testes: marcador sem campo, seletor inexistente, anexo sem campo, dois botões de envio, tudo certo
 
 ## 3. Script da plataforma e atributos
 

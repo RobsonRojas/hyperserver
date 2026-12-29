@@ -182,5 +182,53 @@ class AgentLoopEdge(PlanTestBase):
         self.assertEqual(self.quota(user_id), before + 1)
 
 
+    WIRING_HTML = ("<!doctype html><html><body><main><h1>Procuracao</h1><input id=\"nome\"><input id=\"email\"><input id=\"cpf\">"
+                   "<button id=\"go\">Assinar</button></main></body></html>")
+
+    def add_template(self, domain):
+        """A document template of the site, written the way the edge stores it (the owner's route needs a signature provider on top)."""
+        import sqlite3
+        tid = uuid.uuid4().hex
+        fields = json.dumps([{"key": "NOME", "label": "Nome", "type": "text", "required": True, "applies": "both"},
+                             {"key": "CPF", "label": "CPF", "type": "cpf", "required": True, "applies": "both"}])
+        conn = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
+        try:
+            conn.execute("INSERT INTO esign_templates (site_domain, id, name, fields_json, docx, updated_epoch) VALUES (?,?,?,?,?,?)",
+                         (domain, tid, "Procuracao", fields, b"PK", 1))
+            conn.commit()
+        finally:
+            conn.close()
+        return tid
+
+    def test_8_the_sites_templates_reach_the_wiring_check_through_the_edge(self):
+        token, _ = self.account()
+        domain = self.uploaded(token, self.WIRING_HTML)
+        tid = self.add_template(domain)
+        send = f'<button id=\"go\" data-esign-send=\"{tid}\" data-esign-name-from=\"#nome\" data-esign-email-from=\"#email\">Assinar</button>'
+        edits = [("replace_in_file", {"relpath": "index.html", "old": '<input id="nome">', "new": '<input id="nome" data-esign-bind="NOME">'}),
+                 ("replace_in_file", {"relpath": "index.html", "old": '<input id="cpf">', "new": '<input id="cpf" data-esign-bind="CPF">'})]
+        # the first "finish" comes with the send button still missing: it goes back to the model, which then adds it
+        FakeAnthropic.script = edits + [("finish", {"summary": "quase"}),
+                                        ("replace_in_file", {"relpath": "index.html", "old": '<button id="go">Assinar</button>', "new": send}),
+                                        ("finish", {"summary": "ligado"})]
+        status, data = self.agent(token, "", {"domain": domain, "instruction": "ligue o formulario ao modelo de procuracao"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["result"]["status"], "preview", data)
+        self.assertIn("não fecha", json.dumps(FakeAnthropic.seen[3], ensure_ascii=False))
+        status, data = self.agent(token, "/apply", {"domain": domain, "session": data["result"]["session"]})
+        self.assertEqual(status, 200, data)
+        self.assertIn(f'data-esign-send="{tid}"', self.page(domain))
+
+    def test_9_a_wiring_that_does_not_close_is_refused_and_the_site_stays_as_it_was(self):
+        token, _ = self.account()
+        domain = self.uploaded(token, self.WIRING_HTML)
+        self.add_template(domain)
+        edit = ("replace_in_file", {"relpath": "index.html", "old": '<input id="nome">', "new": '<input id="nome" data-esign-bind="NOME">'})
+        FakeAnthropic.script = [edit] + [("finish", {"summary": "pronto"})] * 14
+        status, data = self.agent(token, "", {"domain": domain, "instruction": "ligue o formulario ao modelo de procuracao"})
+        self.assertEqual(status, 422, data)
+        self.assertNotIn("data-esign-bind", self.page(domain))
+
+
 if __name__ == "__main__":
     unittest.main()

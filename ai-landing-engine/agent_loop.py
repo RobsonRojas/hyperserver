@@ -712,9 +712,17 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
                 session["messages"].append(_tool_result(call, "Voce chamou `finish` sem editar nada e sem ter olhado o codigo do site. " + _LOOK_FIRST
                                                         + " So conclua que ja esta feito depois de ler o trecho e ver que o valor atual e o pedido."))
                 continue
+            open_problems = _wiring_open(site_dir, copy) if session["edits"] else []
+            if open_problems:
+                session["messages"].append(_tool_result(call, _wiring_message(open_problems), True))
+                continue
             return _finish(site_dir, copy, session, args.get("summary", ""))
         elif name == "noop":
             if session["edits"]:
+                open_problems = _wiring_open(site_dir, copy)
+                if open_problems:
+                    session["messages"].append(_tool_result(call, _wiring_message(open_problems), True))
+                    continue
                 return _finish(site_dir, copy, session, args.get("reason", ""))
             if _should_look_first(session, instruction):
                 # A small model gives up on "WEBHOOK_URL is not in the inventory" without ever looking at the code. Once, send it to look.
@@ -727,7 +735,8 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
             try:
                 if kind == "uploaded-static":
                     site_agent.check_no_invented_address(copy, name, args, instruction)
-                applied = site_agent._execute_tool(copy, name, args)
+                with site_agent.wiring_deferred():
+                    applied = site_agent._execute_tool(copy, name, args)
             except site_agent.CustomizationError as exc:
                 session["messages"].append(_tool_result(call, _edit_failure_for_the_model(copy, name, args, exc), True))
                 continue
@@ -747,10 +756,23 @@ def _validate_local(name: str, args: dict) -> None:
         raise llm_adapter.LLMInterpretError(exc.message) from exc
 
 
+def _wiring_open(site_dir: str, copy: str) -> list[str]:
+    """What the edits made in ``copy`` broke in the page's document wiring, compared with the live site (see site_agent.wiring_problems)."""
+    import site_agent
+    return site_agent.wiring_problems(site_agent._static_allowed_files(site_dir), site_agent._static_allowed_files(copy))
+
+
+def _wiring_message(problems: list[str]) -> str:
+    import site_agent
+    return (site_agent.wiring_refusal(problems) + ". Corrija com as ferramentas de edição e chame `finish` de novo; "
+            "só conclua quando a ligação fechar.")
+
+
 def _replay(copy: str, edits: list[dict]) -> None:
     import site_agent
-    for edit in edits:
-        site_agent._execute_tool(copy, edit["tool"], edit["args"])
+    with site_agent.wiring_deferred():
+        for edit in edits:
+            site_agent._execute_tool(copy, edit["tool"], edit["args"])
 
 
 def start(site_dir: str, instruction: str, kind: str, esign_ready: bool | None = None) -> dict:
@@ -868,9 +890,14 @@ def apply(site_dir: str, token: str) -> dict:
     can_undo = _save_undo(site_dir)
     files: list[str] = []
     try:
-        for edit in session["edits"]:
-            result = site_agent._execute_tool(site_dir, edit["tool"], edit["args"])
-            files.extend(f for f in result.get("files", []) or [] if f not in files)
+        before_files = site_agent._static_allowed_files(site_dir)
+        with site_agent.wiring_deferred():
+            for edit in session["edits"]:
+                result = site_agent._execute_tool(site_dir, edit["tool"], edit["args"])
+                files.extend(f for f in result.get("files", []) or [] if f not in files)
+        broke = site_agent.wiring_problems(before_files, site_agent._static_allowed_files(site_dir))
+        if broke:
+            raise site_agent.CustomizationError(site_agent.wiring_refusal(broke))
     except Exception as exc:
         if can_undo:
             _restore_from(site_dir, _undo_dir(site_dir))

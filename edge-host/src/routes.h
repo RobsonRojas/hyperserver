@@ -2243,6 +2243,12 @@ bool run_site_agent(Storage& db, int sock, const User& user, const std::string& 
     // (openspec: esign-sign-page-document).
     if (!head.empty() && head[0] == "apply" && lock_conn)
         argv.push_back(esign::get_provider(lock_conn.db, site.domain).configured ? "--esign-ready" : "--esign-not-ready");
+    // The site's document templates, so an edit that breaks the page's document wiring is refused before anything is written
+    // (openspec: ai-edit-reaches-desmultado-quality).
+    if (!head.empty() && (head[0] == "apply" || head[0] == "agent") && lock_conn) {
+        argv.push_back("--esign-templates");
+        argv.push_back(esign::templates_for_engine(lock_conn.db, site.domain).dump());
+    }
     int rc = -1;
     std::string out = api::run_process(argv, timeout_seconds, rc);
     jobs::clear_fence();

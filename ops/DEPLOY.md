@@ -608,6 +608,14 @@ Word, só as chaves do modelo contam) e envia o Word ao provedor. Marcador sem v
 lista os nomes que ficaram vazios (nunca os valores). Modelo de outro site, id inválido ou valores que não são texto: 422
 `esign_template_invalid`. Comando do motor: `esign_templates.py fill` (change `ai-edit-reaches-desmultado-quality`).
 
+**Verificação da ligação da página (edição por IA).** Uma página do dono pode declarar a ligação com o modelo por atributos
+(`data-esign-bind`, `data-esign-attach`, `data-esign-send`; lista em `ai-landing-engine/esign_wiring.py`). A borda passa os modelos do
+site ao motor (`--esign-templates`) nos pedidos de edição por IA; o motor confere marcadores sem campo, seletores, anexos e o botão de
+envio. Só o que a edição quebrou conta: página que já estava errada não impede uma troca de texto. No laço do agente a conferência
+espera o estado final (uma ligação pela metade é normal no meio): ao chamar `finish` com a ligação aberta, o agente recebe a lista e
+continua; ao confirmar a prévia, a conferência roda de novo no site de verdade e, se falhar, nada é alterado. Operador (`put-file`) e
+páginas sem esses atributos não passam pela conferência.
+
 ## Automações da assinatura (e-mail, etapa da ficha, próximo passo, lembretes)
 
 O dono configura no CRM (Assinatura > Automações da assinatura): ao assinar, recusar ou expirar, avisar por e-mail (assinante e/ou escritório),
