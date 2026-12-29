@@ -72,7 +72,7 @@ Nenhum arquivo escrito pela IA no site SHALL conter marcadores de modelo em chav
 - **THEN** a ferramenta recusa e orienta a usar a ligação por atributo
 
 ### Requirement: O painel mostra o que a página liga
-O painel DEVE mostrar, na aba Assinatura e só para leitura, o que cada página do site declara sobre o documento (campos ligados, textos fixos, anexos, leitura de documentos, botão de envio e modelo) e o que ainda falta, calculado pela mesma verificação que a IA usa; o consumo da leitura de documentos DEVE aparecer ao lado do seu interruptor.
+O painel MUST mostrar, na aba Assinatura e só para leitura, o que cada página do site declara sobre o documento (campos ligados, textos fixos, anexos, leitura de documentos, botão de envio e modelo) e o que ainda falta, calculado pela mesma verificação que a IA usa; o consumo da leitura de documentos MUST aparecer ao lado do seu interruptor.
 
 #### Scenario: Página com ligação incompleta
 - **WHEN** a página declara um botão de envio para um modelo que não existe
