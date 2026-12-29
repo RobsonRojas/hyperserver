@@ -182,6 +182,80 @@ class AgentLoopEdge(PlanTestBase):
         self.assertEqual(self.quota(user_id), before + 1)
 
 
+    # ---- the history kept on the server (openspec: site-agent-history-and-progress)
+    def history(self, token, domain, tail=""):
+        return call("GET", f"/api/sites/{domain}/agent/history{tail}", token=token, port=self.port)
+
+    def test_11_every_applied_change_is_listed_in_the_history_with_its_passages(self):
+        token, _ = self.account()
+        domain = self.uploaded(token, self.HTML)
+        self.assertEqual(self.history(token, domain)[1]["items"], [])
+        self.agent(token, "", {"domain": domain, "instruction": 'troque "Titulo antigo" por "Imediato"'})          # the simple interpreter
+        FakeAnthropic.script = [("search_in_files", {"query": "sócio"}),
+                                ("replace_in_file", {"relpath": "index.html", "old": "<h1>Imediato</h1>", "new": "<h1>Pela IA</h1>"}),
+                                ("finish", {"summary": "titulo pela IA"})]
+        session = self.agent(token, "", {"domain": domain, "instruction": "deixe o titulo mais claro"})[1]["result"]["session"]
+        self.assertEqual(len(self.history(token, domain)[1]["items"]), 1, "a preview is not history")
+        self.agent(token, "/apply", {"domain": domain, "session": session})
+        status, data = self.history(token, domain)
+        self.assertEqual(status, 200, data)
+        items = data["items"]
+        self.assertEqual([(i["kind"], i["source"]) for i in items], [("applied", "ai"), ("applied", "simple")])
+        self.assertEqual((items[0]["request"], items[0]["summary"], items[0]["files"]), ("deixe o titulo mais claro", "titulo pela IA", ["index.html"]))
+        self.assertNotIn("changes", items[0], "the list is light: the passages come with the item")
+        detail = self.history(token, domain, "/" + items[0]["id"])[1]["item"]
+        self.assertIn("Pela IA", detail["changes"][0]["after"])
+        self.assertIn("Imediato", detail["changes"][0]["before"])
+
+    def test_12_an_undo_and_a_discard_are_recorded_and_the_undone_change_is_marked(self):
+        token, _ = self.account()
+        domain = self.uploaded(token, self.HTML)
+        FakeAnthropic.script = [("replace_in_file", {"relpath": "index.html", "old": "<h1>Titulo antigo</h1>", "new": "<h1>Outro</h1>"}), ("finish", {"summary": "x"})]
+        session = self.agent(token, "", {"domain": domain, "instruction": "mude o titulo"})[1]["result"]["session"]
+        self.agent(token, "/apply", {"domain": domain, "session": session})
+        self.agent(token, "/undo", {"domain": domain})
+        FakeAnthropic.script = [("replace_in_file", {"relpath": "index.html", "old": "<h1>Titulo antigo</h1>", "new": "<h1>Nao</h1>"}), ("finish", {"summary": "y"})]
+        session = self.agent(token, "", {"domain": domain, "instruction": "outra ideia"})[1]["result"]["session"]
+        self.agent(token, "/discard", {"domain": domain, "session": session})
+        items = self.history(token, domain)[1]["items"]
+        self.assertEqual([i["kind"] for i in items], ["discarded", "undone", "applied"])
+        self.assertEqual(items[0]["request"], "outra ideia")
+        self.assertEqual(items[1]["undoes"], items[2]["id"])
+
+    def test_13_only_the_owner_reads_the_history_and_it_leaves_with_the_site(self):
+        token, _ = self.account()
+        other, _ = self.account()
+        domain = self.uploaded(token, self.HTML)
+        self.agent(token, "", {"domain": domain, "instruction": 'troque "Titulo antigo" por "Imediato"'})
+        item = self.history(token, domain)[1]["items"][0]
+        self.assertEqual(self.history(other, domain)[0], 403)
+        self.assertEqual(self.history(other, domain, "/" + item["id"])[0], 403)
+        self.assertEqual(self.history(token, domain, "/" + "0" * 32)[0], 404)
+        self.assertEqual(self.history(token, "nao-existe-u9")[0], 404)
+        self.assertEqual(call("DELETE", f"/api/sites/{domain}", token=token, port=self.port)[0], 200)
+        import sqlite3
+        conn = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_history WHERE site_domain = ?", (domain,)).fetchone()[0], 0)
+        finally:
+            conn.close()
+
+    def test_14_a_text_that_the_page_script_writes_back_is_warned_in_the_preview(self):
+        token, _ = self.account()
+        html = ('<!doctype html><html><body><main><button id="sign">Assinar procuração</button></main>'
+                '<script>const $=i=>document.getElementById(i);$("sign").textContent="Assinar procuração";</script></body></html>')
+        domain = self.uploaded(token, html)
+        edit = ("replace_in_file", {"relpath": "index.html", "old": '<button id="sign">Assinar procuração</button>', "new": '<button id="sign">Assinar</button>'})
+        FakeAnthropic.script = [("search_in_files", {"query": "Assinar"}), edit] + [("finish", {"summary": "botão"})] * 4
+        result = self.agent(token, "", {"domain": domain, "instruction": "troque o texto do botão para Assinar"})[1]["result"]
+        self.assertEqual(result["status"], "preview", result)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn("#sign", result["warnings"][0])
+        self.agent(token, "/apply", {"domain": domain, "session": result["session"]})
+        item = self.history(token, domain)[1]["items"][0]
+        self.assertEqual(item["warnings"], result["warnings"])
+
+
     WIRING_HTML = ("<!doctype html><html><body><main><h1>Procuracao</h1><input id=\"nome\"><input id=\"email\"><input id=\"cpf\">"
                    "<button id=\"go\">Assinar</button></main></body></html>")
 

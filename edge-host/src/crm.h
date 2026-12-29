@@ -809,7 +809,7 @@ inline int rewrap_all(store::Handle main_db, int& unreadable) {
 inline bool erase_site(store::Handle main_db, const std::string& domain) {
     Tx tx(main_db);
     if (!tx.ok) return false;
-    for (const char* sql : {"DELETE FROM esign_requests WHERE site_domain = ?", "DELETE FROM esign_providers WHERE site_domain = ?", "DELETE FROM esign_webhook_stats WHERE site_domain = ?", "DELETE FROM esign_reading WHERE site_domain = ?", "DELETE FROM esign_read_log WHERE site_domain = ?", "DELETE FROM esign_templates WHERE site_domain = ?", "DELETE FROM esign_automations WHERE site_domain = ?", "DELETE FROM esign_automation_runs WHERE site_domain = ?", "DELETE FROM esign_documents WHERE site_domain = ?", "DELETE FROM crm_attachments WHERE site_domain = ?", "DELETE FROM crm_rec_index WHERE site_domain = ?", "DELETE FROM crm_records WHERE site_domain = ?",
+    for (const char* sql : {"DELETE FROM agent_history WHERE site_domain = ?", "DELETE FROM esign_requests WHERE site_domain = ?", "DELETE FROM esign_providers WHERE site_domain = ?", "DELETE FROM esign_webhook_stats WHERE site_domain = ?", "DELETE FROM esign_reading WHERE site_domain = ?", "DELETE FROM esign_read_log WHERE site_domain = ?", "DELETE FROM esign_templates WHERE site_domain = ?", "DELETE FROM esign_automations WHERE site_domain = ?", "DELETE FROM esign_automation_runs WHERE site_domain = ?", "DELETE FROM esign_documents WHERE site_domain = ?", "DELETE FROM crm_attachments WHERE site_domain = ?", "DELETE FROM crm_rec_index WHERE site_domain = ?", "DELETE FROM crm_records WHERE site_domain = ?",
                             "DELETE FROM crm_sites WHERE site_domain = ?", "DELETE FROM crm_forms WHERE site_domain = ?"}) {
         Stmt d(main_db, sql);
         if (!d) return false;

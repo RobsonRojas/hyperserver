@@ -36,6 +36,7 @@
 #include "growth.h"
 #include "reports.h"
 #include "crm.h"
+#include "agent_history.h"
 #include "esign.h"
 #include "models.h"
 #include "core/host_routing.h"
@@ -46,6 +47,14 @@ namespace routes {
 // Defined in crm_routes.h (included before handle_api); used earlier by the site delete handler and the runner tick.
 inline void crm_erase_site_data(const std::string& domain, const std::string& actor, const std::string& role);
 inline void crm_tick(store::Handle db);
+
+// The agent's history belongs to the site: it goes with the site (and is not handed to a new owner on a transfer).
+inline void agent_history_erase(const std::string& domain) {
+    jobs::Db conn;
+    if (!conn) return;
+    crm::Stmt d(conn.db, "DELETE FROM agent_history WHERE site_domain = ?");
+    if (d) { d.text(1, domain); d.run(); }
+}
 inline void esign_tick(store::Handle db);
 
 using api::json;
@@ -854,6 +863,7 @@ void handle_delete_site(Storage& db, int sock, const User& user, const std::stri
         orm::where(orm::c(&CustomDomain::site_id) == site.id));
     db.template remove<UserSite>(site.id);
     crm_erase_site_data(site.domain, std::to_string(user.id), user_is_admin(db, user) ? "admin" : "owner");
+    agent_history_erase(site.domain);
     api::ok_json(sock, json{{"message", "site deleted"}});
 }
 
@@ -2200,6 +2210,10 @@ void handle_incident_create(Storage& db, int sock, const User& user, const json&
     api::send_json(sock, "201 Created", json{{"id", id}, {"severity", severity}});
 }
 
+// The engine's own ceiling for one AI request is 200 s (LLM_AGENT_WIRING_MAX_SECONDS, the composite task) plus its last model turn: the edge
+// must not cut the process before the engine can answer, or the owner gets "no output" instead of the engine's own message.
+constexpr int AGENT_LOOP_TIMEOUT_SECONDS = 240;
+
 // Runs `site_agent.py <head...> --site-dir <dir> <tail...>` for a site the user owns and answers the request with what the engine
 // printed. Returns true when the call APPLIED a change (a preview, a question, a discard or an undo do not count against the quota).
 template <class Storage>
@@ -2275,9 +2289,31 @@ bool run_site_agent(Storage& db, int sock, const User& user, const std::string& 
         api::send_json(sock, "422 Unprocessable Entity", body);
         return false;
     }
-    api::ok_json(sock, json{{"result", result},
+    // The history is written here, from what the engine printed, so it does not depend on the browser (openspec: site-agent-history-and-progress).
+    std::string history_kind = agent_history::kind_of(head, result);
+    if (lock_conn && !history_kind.empty()) agent_history::record(lock_conn.db, site.domain, user.id, history_kind, result);
+    json shown = result;   // the passages go to the history; the answer keeps its old shape plus the warnings of a preview
+    api::ok_json(sock, json{{"result", shown},
                             {"view_url", "/site/" + site.domain + "/index.html"}});
     return result.value("status", "applied") == "applied";
+}
+
+// GET /api/sites/{domain}/agent/history[?before=<ts>] and /agent/history/<id>: what the agent did to the site, for its owner (or an admin).
+template <class Storage>
+void handle_agent_history(Storage& db, int sock, const User& user, const std::string& domain, const std::string& tail, const std::string& before_param) {
+    UserSite site{};
+    if (!find_site(db, domain, site)) { api::error(sock, 404, "site not found"); return; }
+    if (site.user_id != user.id && !user_is_admin(db, user)) { api::error(sock, 403, "you do not own this site"); return; }
+    jobs::Db conn;
+    if (!conn) { api::error(sock, 503, "the history is not available"); return; }
+    if (!tail.empty()) {
+        json item;
+        if (tail.size() != 32 || !agent_history::get(conn.db, site.domain, tail, item)) { api::error(sock, 404, "no such history item"); return; }
+        api::ok_json(sock, json{{"item", item}});
+        return;
+    }
+    long long before = before_param.empty() ? 0 : std::atoll(before_param.c_str());
+    api::ok_json(sock, json{{"items", agent_history::list(conn.db, site.domain, 50, before)}});
 }
 
 // POST /api/agent: a natural-language instruction. The engine answers with `status`: "applied" (the simple interpreter understood it
@@ -2292,7 +2328,7 @@ bool handle_agent(Storage& db, int sock, const User& user, const json& payload) 
     }
     UserSite site{};
     std::string mode = find_site(db, domain, site) ? customization_mode(site) : "template";
-    return run_site_agent(db, sock, user, domain, {"apply"}, {"--instruction=" + instruction, "--customization-mode", mode}, 120);
+    return run_site_agent(db, sock, user, domain, {"apply"}, {"--instruction=" + instruction, "--customization-mode", mode}, AGENT_LOOP_TIMEOUT_SECONDS);
 }
 
 // POST /api/agent/{answer,apply,discard,undo}: the next steps of a request that stopped at a question or a preview.
@@ -2316,7 +2352,8 @@ bool handle_agent_step(Storage& db, int sock, const User& user, const std::strin
             tail.push_back("--answer=" + answer);   // one argument: a value starting with "-" is not taken for an option
         }
     }
-    return run_site_agent(db, sock, user, domain, {"agent", action}, tail, 120);
+    // An answer goes on with the loop; confirming, discarding and undoing only replay or move files.
+    return run_site_agent(db, sock, user, domain, {"agent", action}, tail, action == "answer" ? AGENT_LOOP_TIMEOUT_SECONDS : 120);
 }
 
 template <class Storage>
@@ -2381,6 +2418,7 @@ void handle_gdpr_delete(Storage& db, int sock, const User& user, const json& pay
             std::error_code ec;
             std::filesystem::remove_all(engine + "/output/" + s.domain, ec);
         }
+        agent_history_erase(s.domain);
         db.template remove<UserSite>(s.id);
     }
     db.template remove_all<Consent>(orm::where(orm::c(&Consent::user_id) == user.id));
@@ -4888,6 +4926,7 @@ void handle_site_transfer(Storage& db, int sock, const User& user, const std::st
             if (queue) {
                 // The gallery opt-in was the previous owner's choice; the new owner starts opted out.
                 store::Stmt g;
+                agent_history_erase(site.domain);
                 g.prepare(queue.db, "DELETE FROM site_gallery WHERE site_domain = ?");
                 stripe::bind_text(g, 1, site.domain);
                 g.run(); g.finalize();
@@ -5475,6 +5514,16 @@ bool handle_api(Storage& db, int sock, const std::string& method, const std::str
     if (path == "/api/sites/import" && method == "POST") {
         handle_import_create(db, sock, user, payload);
         return true;
+    }
+    if (path.rfind("/api/sites/", 0) == 0 && method == "GET") {
+        size_t marker = path.find("/agent/history");
+        if (marker != std::string::npos && marker > 11) {
+            std::string tail = path.substr(marker + 14);
+            if (tail.empty() || (tail[0] == '/' && tail.find('/', 1) == std::string::npos)) {
+                handle_agent_history(db, sock, user, path.substr(11, marker - 11), tail.empty() ? "" : tail.substr(1), api::query_param("before"));
+                return true;
+            }
+        }
     }
     if (path.rfind("/api/sites/", 0) == 0 && path.size() > 18 && path.compare(path.size() - 8, 8, "/gallery") == 0 &&
         (method == "GET" || method == "POST")) {

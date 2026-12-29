@@ -23,6 +23,7 @@ import shutil
 import tempfile
 import time
 
+import effect_check
 import llm_adapter
 import site_fields
 import site_locate
@@ -371,6 +372,7 @@ def preview_changes(original: str, copy: str) -> list[dict]:
 
 
 MAX_PREVIEW_HUNKS = 30
+MAX_HISTORY_HUNKS = 30
 
 
 def _add_hunks(session: dict, hunks: list[dict]) -> None:
@@ -787,9 +789,11 @@ def _finish(site_dir: str, copy: str, session: dict, summary: str) -> dict:
         said = " ".join((summary or "").split())[:240]
         raise _error("a IA terminou sem mudar nada no site" + (f" e disse: {said}" if said else "") + "; descreva a alteração com mais detalhes")
     session["status"] = "preview"
+    session["summary"] = (summary or "alterações prontas para aplicar").strip()[:300]
+    session["warnings"] = _effect_problems(site_dir, copy)   # what the owner is told when the page would not show the change
     _save(site_dir, session)
     return {"status": "preview", "session": session["token"], "changes": changes,
-            "summary": (summary or "alterações prontas para aplicar").strip()[:300],
+            "summary": session["summary"], "warnings": session["warnings"],
             "steps": session["steps"], "cost_usd": round(session["cost"], 5),
             "expires_in": SESSION_TTL}
 
@@ -843,6 +847,11 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
                     continue
                 if open_problems:
                     raise _limit_error("a ligação do documento não ficou completa", site_dir, copy, session)
+                reminder = _effect_hold(session, site_dir, copy)
+                if reminder:
+                    session["messages"].append({"role": "assistant", "text": text or "", "call": None})
+                    session["messages"].append({"role": "user", "text": reminder})
+                    continue
                 return _finish(site_dir, copy, session, text)
             raise site_agent.noop_error(copy, instruction, {"reason": text})
         args = call["args"]
@@ -882,6 +891,10 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
             open_problems = _wiring_open(site_dir, copy, bool(session.get("wiring"))) if session["edits"] else []
             if open_problems:
                 session["messages"].append(_tool_result(call, _wiring_message(open_problems), True))
+                continue
+            reminder = _effect_hold(session, site_dir, copy) if session["edits"] else None
+            if reminder:
+                session["messages"].append(_tool_result(call, reminder, True))
                 continue
             return _finish(site_dir, copy, session, args.get("summary", ""))
         elif name == "noop":
@@ -950,6 +963,24 @@ def _wiring_open(site_dir: str, copy: str, strict: bool = False) -> list[str]:
     complete, so a half-wired page that was already like that does not let it stop early."""
     import site_agent
     return site_agent.wiring_problems(site_agent._static_allowed_files(site_dir), site_agent._static_allowed_files(copy), only_new=not strict)
+
+
+def _effect_problems(site_dir: str, copy: str) -> list[str]:
+    """Texts the edits changed that a script of the page writes back to the old value (see effect_check). Never raises."""
+    try:
+        return effect_check.overwritten(_readable(site_dir), _readable(copy))
+    except Exception:   # noqa: BLE001 - a heuristic must not stop a request
+        return []
+
+
+def _effect_hold(session: dict, site_dir: str, copy: str) -> str | None:
+    """A reminder for the model (up to three) while a changed text is still overwritten by the page's own script; None when it may finish."""
+    problems = _effect_problems(site_dir, copy)
+    if problems and session.get("effect_nudges", 0) < 3:
+        session["effect_nudges"] = session.get("effect_nudges", 0) + 1
+        return ("Antes de concluir: " + "; ".join(problems[:4]) + ". Corrija o script com `replace_in_file` (leia o trecho com `search_in_files`) "
+                "ou, se for de propósito, diga no resumo de `finish`.")
+    return None
 
 
 def _wiring_message(problems: list[str]) -> str:
@@ -1058,7 +1089,8 @@ def discard(site_dir: str, token: str) -> dict:
         return {"status": "discarded"}
     if session.get("domain") == os.path.basename(os.path.realpath(site_dir)):
         _drop(site_dir, token)
-    return {"status": "discarded"}
+    return {"status": "discarded", "request": str(session.get("instruction", ""))[:500], "summary": session.get("summary", ""),
+            "source": "ai", "steps": session.get("steps", 0), "cost_usd": round(session.get("cost", 0.0), 5)}
 
 
 # --------------------------------------------------------------------------- #
@@ -1122,8 +1154,10 @@ def apply(site_dir: str, token: str) -> dict:
         _drop(site_dir, token)
         raise _error(f"nada foi alterado: {exc}", code="invalid", specific=False) from exc
     _drop(site_dir, token)
-    return {"status": "applied", "files": files, "summary": f"{len(session['edits'])} alteração(ões) aplicada(s) (interpretado por IA)",
-            "undo": can_undo}
+    count = f"{len(session['edits'])} alteração(ões) aplicada(s) (interpretado por IA)"
+    return {"status": "applied", "files": files, "summary": count, "ai_summary": session.get("summary", ""),
+            "undo": can_undo, "source": "ai", "request": session.get("instruction", "")[:500], "changes": (session.get("hunks") or [])[:MAX_HISTORY_HUNKS],
+            "warnings": session.get("warnings", []), "steps": session.get("steps", 0), "cost_usd": round(session.get("cost", 0.0), 5)}
 
 
 def undo(site_dir: str) -> dict:

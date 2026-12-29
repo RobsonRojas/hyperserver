@@ -141,6 +141,27 @@ class PanelTests(CrmBase):
         self.assertEqual((fields["docusign"]["token"], fields["docusign"]["ds"], fields["docusign"]["d4"]), (False, True, False))   # its own key fields, not a token
         self.assertEqual((fields["govbr"]["token"], fields["govbr"]["ds"], fields["govbr"]["d4"]), (False, False, False))
 
+    def test_the_agent_history_survives_a_reload_has_details_and_apply_is_blocked_while_it_runs(self):
+        token, _ = self.owner_site()
+        html = "<!doctype html><html><body><main><h1>Titulo antigo</h1></main></body></html>"
+        status, data = call("POST", "/api/sites/upload", {"name": "Agente " + os.urandom(3).hex(), "files": [{"path": "index.html", "content": html}]}, token, port=PORT)
+        self.assertEqual(status, 201, data)
+        domain = data["site"]["domain"]
+        self.domains.append(domain)
+        out = self.drive({"token": token, "agent": {"domain": domain, "instruction": 'troque "Titulo antigo" por "Titulo novo"'}})["steps"]
+        self.assertIn("Nenhuma alteração do Agente", out["history_empty"])
+        self.assertEqual(out["busy"], {"button": True, "field": True, "bar": True, "label": "Aplicando…", "form": "true"})
+        self.assertEqual(out["calls"], 1, "the second click must not start a second request")
+        self.assertEqual(out["idle"], {"button": False, "bar": False})
+        self.assertIn("aplicada (frase simples)", out["after_reload"])
+        self.assertIn("Titulo antigo", out["after_reload"])
+        self.assertIn("index.html", out["details"])
+        self.assertIn("Titulo novo", out["details"])
+        self.assertTrue(out["details_closed"])
+        self.assertIn("a página pode não mostrar esta alteração", out["warning"])
+        self.assertIn("linha 130", out["warning"])
+        self.assertIn("Titulo novo", call("GET", f"/site/{domain}/index.html", port=PORT)[1])
+
     def test_owner_configures_the_signature_provider_and_document_in_the_panel(self):
         import base64
         token, domain, form, t = self.intake()

@@ -85,6 +85,43 @@ function wsUrl() {
     out.steps.setup_gone = await evaluate("!document.querySelector('[data-testid=crm-triagem-setup]')");
   }
 
+  if (scenario.agent) {
+    // The agent area: the history comes from the server (it survives a reload), each item has details, and Apply is blocked with a progress bar.
+    const sc = scenario.agent;
+    await go("/site/" + sc.domain, "!!document.querySelector('[data-testid=site-agent]')", "site screen");
+    await waitFor("(document.querySelector('[data-testid=agent-history-empty]') || {innerText: ''}).innerText.includes('Nenhuma')", "the empty history");
+    out.steps.history_empty = await evaluate("document.querySelector('[data-testid=agent-history-empty]').innerText");
+    // slow the request down so the busy state can be seen, and count how many requests leave the page
+    await evaluate(`(() => { const f = window.fetch; window.__agentCalls = 0; window.fetch = async (u, o) => { if (String(u).endsWith('/api/agent')) { window.__agentCalls++; await new Promise(r => setTimeout(r, 1800)); } return f(u, o); }; return true; })()`);
+    await evaluate(`(() => { const t = document.querySelector('[data-testid=agent-instruction]'); t.value = ${JSON.stringify(sc.instruction)}; t.dispatchEvent(new Event('input')); return true; })()`);
+    await click('[data-testid="agent-submit"]');
+    await waitFor("!!document.querySelector('[data-testid=agent-progress]')", "the progress bar");
+    out.steps.busy = await evaluate(`({ button: document.querySelector('[data-testid=agent-submit]').disabled, field: document.querySelector('[data-testid=agent-instruction]').disabled,
+      bar: !!document.querySelector('[role=progressbar]'), label: document.querySelector('[data-testid=agent-submit]').innerText, form: document.querySelector('[data-testid=site-agent] form').getAttribute('aria-busy') })`);
+    await click('[data-testid="agent-submit"]');   // a second click while it runs
+    await waitFor("document.querySelectorAll('[data-testid=agent-history-item]').length === 1", "the history item");
+    out.steps.calls = await evaluate("window.__agentCalls");
+    out.steps.idle = await evaluate(`({ button: document.querySelector('[data-testid=agent-submit]').disabled, bar: !!document.querySelector('[data-testid=agent-progress]') })`);
+    // a reload keeps the history
+    await go("/site/" + sc.domain, "!!document.querySelector('[data-testid=agent-history-item]')", "the history after a reload");
+    await sleep(1200);   // the page reloads itself once more after it first shows: wait for the settled one
+    await waitFor("!!document.querySelector('[data-testid=agent-history-item]')", "the history after the reload settled");
+    out.steps.after_reload = await evaluate("document.querySelector('[data-testid=agent-history-item]').innerText");
+    await click('[data-testid="agent-history-details"]');
+    await waitFor("!!document.querySelector('[data-testid=agent-history-change]')", "the details");
+    out.steps.details = await evaluate("document.querySelector('[data-testid=agent-history-detail]').innerText");
+    await click('[data-testid="agent-history-details"]');
+    out.steps.details_closed = await evaluate("!document.querySelector('[data-testid=agent-history-detail]')");
+    // a preview that carries a warning shows it beside the buttons (the answer is faked: the engine side has its own tests)
+    await evaluate(`(() => { const f = window.fetch; window.fetch = async (u, o) => { if (String(u).endsWith('/api/agent') && !window.__fakedOnce) { window.__fakedOnce = true;
+      return new Response(JSON.stringify({ result: { status: 'preview', session: 'x'.repeat(48), summary: 'botão renomeado', changes: [{ file: 'index.html', kind: 'changed', before: 'a', after: 'b' }],
+      warnings: ['o texto de #sign em index.html é reescrito por um script na linha 130'] } }), { status: 200, headers: { 'Content-Type': 'application/json' } }); } return f(u, o); }; return true; })()`);
+    await evaluate(`(() => { const t = document.querySelector('[data-testid=agent-instruction]'); t.value = 'troque o texto do botão'; t.dispatchEvent(new Event('input')); return true; })()`);
+    await click('[data-testid="agent-submit"]');
+    await waitFor("!!document.querySelector('[data-testid=agent-warnings]')", "the warning of the preview");
+    out.steps.warning = await evaluate("document.querySelector('[data-testid=agent-warnings]').innerText");
+  }
+
   if (scenario.fileField) {
     await go("/crm/" + scenario.fileField.domain, "!!document.querySelector('[data-testid=crm-screen]')", "crm screen");
     // The screen finishes loading after it first shows: a click on the tab made before that can be undone by the reload. Click again until it holds.

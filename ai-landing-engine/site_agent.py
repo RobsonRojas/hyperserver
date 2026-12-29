@@ -1226,9 +1226,41 @@ def _emit(call) -> int:
     return 0
 
 
+def _with_history_fields(site_dir: str, instruction: str, call):
+    """Runs an apply and, when it went live at once (the simple interpreter, not a preview), adds what the history needs: the request, where
+    it came from and the passages before and after (the same shape as the AI preview)."""
+    import agent_loop
+
+    def snapshot() -> dict[str, bytes]:   # text files up to 1 MB: images and fonts are not part of what a history shows
+        out: dict[str, bytes] = {}
+        root = os.path.realpath(site_dir)
+        for dirpath, dirs, names in os.walk(root):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in names:
+                path = os.path.join(dirpath, name)
+                if os.path.islink(path) or not name.lower().endswith((".html", ".htm", ".css", ".js", ".json", ".txt", ".md", ".xml", ".svg")):
+                    continue
+                try:
+                    if os.path.getsize(path) <= 1024 * 1024:
+                        with open(path, "rb") as fh:
+                            out[os.path.relpath(path, root).replace(os.sep, "/")] = fh.read()
+                except OSError:
+                    continue
+        return out
+
+    before = snapshot()
+    result = call()
+    if isinstance(result, dict) and result.get("status", "applied") == "applied" and "changes" not in result:
+        result.setdefault("source", "ai" if "interpretado por IA" in str(result.get("summary", "")) else "simple")
+        result["request"] = instruction[:500]
+        result["changes"] = agent_loop.diff_files(before, snapshot())[:agent_loop.MAX_HISTORY_HUNKS]
+    return result
+
+
 def _cmd_apply(args) -> int:
     ready = True if args.esign_ready else False if args.esign_not_ready else None
-    return _emit(lambda: apply_instruction(args.site_dir, args.instruction, args.customization_mode, ready))
+    return _emit(lambda: _with_history_fields(args.site_dir, args.instruction,
+                                              lambda: apply_instruction(args.site_dir, args.instruction, args.customization_mode, ready)))
 
 
 def _cmd_put_file(args) -> int:

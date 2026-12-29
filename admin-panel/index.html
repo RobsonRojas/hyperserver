@@ -499,9 +499,13 @@
                     <section class="border rounded p-4 bg-gray-50 flex flex-col lg:col-start-3 lg:row-start-1" data-testid="site-agent">
                         <h3 class="font-semibold mb-2">Agente de IA</h3>
                         <p class="text-xs text-gray-500 mb-3">Descreva a alteração (ex.: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”).</p>
-                        <form @submit.prevent="sendInstruction" class="flex flex-col gap-2">
-                            <textarea v-model="agentForm.instruction" rows="3" class="shadow border rounded w-full p-2 text-sm" placeholder="Sua instrução…" required></textarea>
-                            <button class="bg-blue-600 hover:bg-blue-800 text-white font-bold py-2 px-4 rounded" type="submit">Aplicar</button>
+                        <form @submit.prevent="sendInstruction" class="flex flex-col gap-2" :aria-busy="agentBusy ? 'true' : 'false'">
+                            <textarea v-model="agentForm.instruction" rows="3" class="shadow border rounded w-full p-2 text-sm disabled:opacity-60" placeholder="Sua instrução…" required :disabled="agentBusy" data-testid="agent-instruction"></textarea>
+                            <button class="bg-blue-600 hover:bg-blue-800 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold py-2 px-4 rounded" type="submit" :disabled="agentBusy" data-testid="agent-submit">{{ agentBusy ? 'Aplicando…' : 'Aplicar' }}</button>
+                            <div v-if="agentBusy" data-testid="agent-progress" class="text-xs text-gray-600">
+                                <div role="progressbar" aria-label="A IA está trabalhando" aria-valuetext="em andamento" class="h-2 w-full bg-gray-200 rounded overflow-hidden"><div class="agent-bar h-2 bg-blue-600 rounded"></div></div>
+                                <p class="mt-1" data-testid="agent-elapsed">A IA está trabalhando… {{ agentElapsed }} s. Pode levar mais de um minuto; não feche esta página.</p>
+                            </div>
                         </form>
                         <div v-if="agentPending" class="mt-3 text-xs bg-white border rounded p-2" data-testid="agent-pending">
                             <template v-if="agentPending.status === 'question'">
@@ -514,6 +518,10 @@
                             <template v-else>
                                 <p class="font-semibold mb-2" data-testid="agent-preview-summary">{{ agentPending.summary }}</p>
                                 <p class="text-gray-500 mb-2">Nada foi publicado ainda. Confira e aplique ou descarte.</p>
+                                <div v-if="agentPending.warnings && agentPending.warnings.length" class="mb-2 p-2 rounded border border-amber-300 bg-amber-50 text-amber-900" data-testid="agent-warnings">
+                                    <p class="font-semibold">Atenção: a página pode não mostrar esta alteração</p>
+                                    <ul class="list-disc ml-4"><li v-for="w in agentPending.warnings" :key="w">{{ w }}</li></ul>
+                                </div>
                                 <div v-for="change in agentPending.changes" :key="change.file" class="mb-2" data-testid="agent-change">
                                     <p class="text-gray-600 mb-1">{{ change.file }}<span v-if="change.kind === 'created'"> (novo)</span><span v-if="change.kind === 'deleted'"> (removido)</span><span v-if="change.kind === 'platform'"> (bloco de assinatura da plataforma, ajustado sozinho)</span></p>
                                     <pre v-if="change.before" class="overflow-auto rounded p-1 mb-1" style="white-space:pre-wrap;max-height:8rem;background:#fee2e2" data-testid="agent-before">{{ change.before }}</pre>
@@ -533,6 +541,35 @@
                                 <p class="text-gray-600">Trecho inserido ({{ agentResult.inserted.position === 'before' ? 'antes' : 'depois' }} do ponto escolhido pela IA):</p>
                                 <pre class="text-gray-600 mt-1 overflow-auto" style="white-space:pre-wrap;max-height:10rem">{{ agentResult.inserted.content }}{{ agentResult.inserted.truncated ? '…' : '' }}</pre>
                             </div>
+                        </div>
+                        <div class="mt-4" data-testid="agent-history">
+                            <h4 class="font-semibold text-sm mb-1">Histórico de alterações</h4>
+                            <p v-if="!agentHistory.items.length" class="text-xs text-gray-500" data-testid="agent-history-empty">{{ agentHistory.loaded ? 'Nenhuma alteração do Agente neste site ainda.' : 'Carregando…' }}</p>
+                            <ul class="text-xs">
+                                <li v-for="item in agentHistory.items" :key="item.id" class="border-t py-2" data-testid="agent-history-item" :data-kind="item.kind">
+                                    <div class="flex justify-between gap-2">
+                                        <span class="text-gray-500">{{ agentHistoryDate(item.ts) }} · {{ agentHistoryKind(item) }}</span>
+                                        <button type="button" class="text-blue-600 hover:underline shrink-0" data-testid="agent-history-details" @click="toggleAgentDetails(item)">{{ agentHistory.open[item.id] ? 'Ocultar detalhes' : 'Ver detalhes' }}</button>
+                                    </div>
+                                    <p v-if="item.request" class="text-gray-800">“{{ item.request }}”</p>
+                                    <p v-if="item.summary" class="text-gray-600">{{ item.summary }}</p>
+                                    <p v-if="item.files.length" class="text-gray-500">Arquivos: {{ item.files.join(', ') }}</p>
+                                    <div v-if="agentHistory.open[item.id]" class="mt-1 p-2 bg-white border rounded" data-testid="agent-history-detail">
+                                        <p v-if="!agentHistory.detail[item.id]" class="text-gray-500">Carregando…</p>
+                                        <template v-else>
+                                            <p v-if="agentHistory.detail[item.id].error" class="text-red-700">{{ agentHistory.detail[item.id].error }}</p>
+                                            <p v-else-if="!agentHistory.detail[item.id].changes.length" class="text-gray-500" data-testid="agent-history-nochanges">Este item não guardou os trechos alterados.</p>
+                                            <div v-for="(c, n) in (agentHistory.detail[item.id].changes || [])" :key="n" class="mb-2" data-testid="agent-history-change">
+                                                <p class="text-gray-600 mb-1">{{ c.file }}<span v-if="c.kind === 'created'"> (novo)</span><span v-if="c.kind === 'deleted'"> (removido)</span></p>
+                                                <pre v-if="c.before" class="overflow-auto rounded p-1 mb-1" style="white-space:pre-wrap;max-height:8rem;background:#fee2e2">{{ c.before }}</pre>
+                                                <pre v-if="c.after" class="overflow-auto rounded p-1" style="white-space:pre-wrap;max-height:8rem;background:#dcfce7">{{ c.after }}</pre>
+                                            </div>
+                                            <p v-if="item.cost_usd" class="text-gray-500">Custo da IA: US$ {{ item.cost_usd.toFixed(4) }} em {{ item.steps }} passo(s).</p>
+                                            <ul v-if="item.warnings.length" class="list-disc ml-4 text-amber-800"><li v-for="w in item.warnings" :key="w">{{ w }}</li></ul>
+                                        </template>
+                                    </div>
+                                </li>
+                            </ul>
                         </div>
                     </section>
                     <div class="lg:col-span-2 lg:col-start-1 lg:row-start-1 border rounded overflow-hidden bg-white">
@@ -1302,6 +1339,8 @@ const app = createApp({
         const agentPending = ref(null)   // a question or a preview waiting for the owner
         const agentUndo = ref(false)
         const agentBusy = ref(false)
+        const agentElapsed = ref(0)
+        const agentHistory = reactive({ loaded: false, items: [], open: {}, detail: {} })
         const frameKey = ref(0)
         const domains = ref([])
         const dnsTargets = ref({})
@@ -2035,8 +2074,10 @@ const app = createApp({
             agentUndo.value = false
             window.location.hash = '#/site/' + site.domain
             view.value = 'site'
+            agentHistory.loaded = false; agentHistory.items = []; agentHistory.open = {}; agentHistory.detail = {}
             await loadDomains()
             await loadSiteSettings(currentSite.value.domain)
+            loadAgentHistory()
         }
         // ---- WhatsApp share (openspec: add-whatsapp-share) ----
         const shareMessage = ref('Conheça o meu site:')
@@ -2107,8 +2148,10 @@ const app = createApp({
             agentPending.value = null
             agentUndo.value = false
             view.value = 'site'
+            agentHistory.loaded = false; agentHistory.items = []; agentHistory.open = {}; agentHistory.detail = {}
             await loadDomains()
             await loadSiteSettings(domain)
+            loadAgentHistory()
         }
 
         // What the agent answered: applied (live), a question, or a preview that waits for confirmation (openspec: ai-agent-loop).
@@ -2125,6 +2168,7 @@ const app = createApp({
             agentForm.instruction = ''
             frameKey.value += 1
             notify('Alteração aplicada.')
+            loadAgentHistory()
         }
 
         const agentFail = (result) => {
@@ -2145,24 +2189,53 @@ const app = createApp({
                 if (code === 'session') agentPending.value = null
                 if (code === 'not_understood' || code === 'llm_unavailable') hint += ' Exemplos: “mude a cor do cabeçalho para #0a7”, “altere o texto do cabeçalho para Bem-vindo”.'
                 notify(result.data.error + '.' + hint, 'error')
+            } else if (result.status === 409) {
+                notify('O site está sendo publicado agora. Tente de novo em alguns instantes.', 'error')
             } else {
                 handleFailure(result)
             }
         }
 
+        // One request at a time: the buttons, the field and the options are disabled while it runs, and a second call is ignored.
+        let agentTimer = null
         const agentCall = async (path, body) => {
+            if (agentBusy.value) return null
             agentBusy.value = true
+            agentElapsed.value = 0
+            const started = Date.now()
+            agentTimer = setInterval(() => { agentElapsed.value = Math.floor((Date.now() - started) / 1000) }, 1000)
             try {
                 const result = await api(path, { method: 'POST', body: JSON.stringify({ domain: currentSite.value.domain, ...body }) })
                 if (result.ok) return result.data.result
                 agentFail(result)
                 return null
             } finally {
+                clearInterval(agentTimer)
                 agentBusy.value = false
             }
         }
 
+        // ---- The history kept by the server (openspec: site-agent-history-and-progress) ----
+        const loadAgentHistory = async () => {
+            const domain = currentSite.value && currentSite.value.domain
+            if (!domain) return
+            const result = await api('/api/sites/' + domain + '/agent/history')
+            if (domain !== (currentSite.value && currentSite.value.domain)) return   // the owner moved to another site meanwhile
+            if (result.ok) { agentHistory.items = result.data.items || []; agentHistory.loaded = true }
+            else if (result.status === 401) handleFailure(result)
+            else agentHistory.loaded = true
+        }
+        const agentHistoryDate = (ts) => new Date(ts * 1000).toLocaleString('pt-BR')
+        const agentHistoryKind = (item) => item.kind === 'undone' ? 'desfeita' : item.kind === 'discarded' ? 'descartada' : (item.source === 'simple' ? 'aplicada (frase simples)' : 'aplicada pela IA')
+        const toggleAgentDetails = async (item) => {
+            agentHistory.open[item.id] = !agentHistory.open[item.id]
+            if (!agentHistory.open[item.id] || agentHistory.detail[item.id]) return
+            const result = await api('/api/sites/' + currentSite.value.domain + '/agent/history/' + item.id)
+            agentHistory.detail[item.id] = result.ok ? { changes: result.data.item.changes || [] } : { changes: [], error: 'Não foi possível carregar os detalhes.' }
+        }
+
         const sendInstruction = async () => {
+            if (agentBusy.value) return
             agentPending.value = null
             const outcome = await agentCall('/api/agent', { instruction: agentForm.instruction })
             if (outcome) agentOutcome(outcome)
@@ -2181,7 +2254,7 @@ const app = createApp({
         const discardAgentPreview = async () => {
             const session = agentPending.value && agentPending.value.session
             agentPending.value = null
-            if (session) await agentCall('/api/agent/discard', { session })
+            if (session) { await agentCall('/api/agent/discard', { session }); await loadAgentHistory() }
         }
 
         const undoAgent = async () => {
@@ -2191,6 +2264,7 @@ const app = createApp({
                 agentResult.value = null
                 frameKey.value += 1
                 notify('Alteração desfeita.')
+                await loadAgentHistory()
             }
         }
 
@@ -2727,7 +2801,7 @@ const app = createApp({
         })
 
         return {
-            navOpen, view, token, user, sites, templates, templateTitle, colorForPicker, previewStateText, consents, currentSite, agentResult, agentPending, agentUndo, agentBusy, frameKey,
+            navOpen, view, token, user, sites, templates, templateTitle, colorForPicker, previewStateText, consents, currentSite, agentResult, agentPending, agentUndo, agentBusy, agentElapsed, agentHistory, agentHistoryDate, agentHistoryKind, toggleAgentDetails, frameKey,
             domains, dnsTargets, siteDomains,
             loading, flash, flashType, recoveryToken, selectedTemplate,
             loginForm, registerForm, recoveryForm, resetForm, profileForm, passwordForm, siteForm, agentForm, domainForm,
@@ -2788,6 +2862,8 @@ app.mount('#app')
 button, select, input:not([type=checkbox]):not([type=radio]):not([type=color]) { max-width: 100%; }
 @media (max-width: 1023px) { button, select, textarea, input:not([type=checkbox]):not([type=radio]) { min-height: 44px; } td, th { padding: .5rem .5rem; } }
 img, iframe { max-width: 100%; }
+@keyframes agent-slide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
+.agent-bar { width: 40%; animation: agent-slide 1.2s linear infinite; }
 </style>
 
 </body>

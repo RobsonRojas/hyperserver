@@ -660,6 +660,14 @@ No laço do agente (sites enviados com assinatura ativa) o modelo ganhou, além 
   diz quantas ligações foram feitas e o que faltava, para o dono dividir o pedido.
 - A IA continua **desligada em produção** (`LLM_ENABLED=false`) até o dono da plataforma religar (ver "Ligar a IA por site").
 
+### Histórico do Agente e prévia fiel (`agent_history`)
+
+Cada alteração que o Agente aplica (por IA ou pela frase simples), cada desfazer e cada prévia descartada vira uma linha em `agent_history` (migração `043`, banco principal): data, dono, pedido (até 500 caracteres), resumo, arquivos, passagens antes/depois (cada uma cortada em 1.500 caracteres, até 30 e 64 KB por linha), custo da IA, passos e avisos. O servidor grava a partir do resultado da engine (`run_site_agent` em `routes.h`), então vale mesmo sem o painel. Guarda as 200 mais recentes por site; sai com o site, com a conta e na transferência do site (o novo dono começa sem o histórico do anterior). O painel lê `GET /api/sites/<site>/agent/history` (lista leve, 50 por vez, `?before=<ts>`) e `.../agent/history/<id>` (com as passagens), só para o dono ou o administrador. O desfazer continua sendo só o da última alteração.
+
+Verificação de efeito: antes de oferecer a prévia, a engine (`effect_check.py`) olha os textos de elementos com `id` que a edição trocou no HTML e procura, nos scripts da página, uma atribuição (`getElementById("x")`/`$("x")` com `.textContent=`/`.innerText=`/`.innerHTML=`) que escreve outro texto. Se achar, manda o modelo corrigir o script também (até 3 lembretes) e, se ele terminar assim mesmo, a prévia traz `warnings`, que o painel mostra como "Atenção: a página pode não mostrar esta alteração". É heurística: um script que monta o texto de outro jeito escapa. Caso que a originou: `desmultado-u1`, em que `setMode()` reescreve o rótulo de `#sign` ao carregar.
+
+Tempo: o pedido da IA tem teto de 200 s na engine (`LLM_AGENT_WIRING_MAX_SECONDS`) e o servidor só corta o processo em 240 s (`AGENT_LOOP_TIMEOUT_SECONDS`); confirmar, descartar e desfazer seguem com 120 s. No painel, o botão Aplicar, o campo e as opções ficam bloqueados enquanto um pedido roda, com uma barra de progresso e os segundos decorridos.
+
 ### Provedor reserva (`LLM_PROVIDER_FALLBACK`)
 
 Produção: primário `gemini` (`LLM_MODEL_PRIMARY=gemini-3.5-flash-lite`), reserva `anthropic` (`LLM_MODEL_FALLBACK=claude-haiku-4-5`). O loop do agente troca para o reserva quando o primário falha por cota/limite (429), erro 5xx, rede, chave recusada ou modelo inexistente; orçamento esgotado e IA desligada não trocam. Gemini nunca assume uma conversa já iniciada (as assinaturas de pensamento dele não existem nos turnos do Claude); o Claude pode assumir a do Gemini. Custo no reserva: cerca de US$ 0,10 por pedido na página grande (com o cache de prompt); conta no mesmo `LLM_MONTHLY_BUDGET_USD`.
