@@ -36,9 +36,9 @@
 
 ## 6. Avaliação nível Desmultado
 
-- [ ] 6.1 Escrever pelo menos 12 cenários (PF e PJ, só texto, com anexos, com leitura, pedido ambíguo, pedido sem modelo) a partir da `Desmultado.html` sem assinatura
-- [ ] 6.2 Verificador em navegador: campos, Word gerado, anexos no CRM, botão de assinatura
-- [ ] 6.3 `run_eval.py`: modos `contract` (CI) e `live` (com chave) para os cenários novos; conjunto determinístico antigo continua como porta
+- [x] 6.1 Escrever pelo menos 12 cenários (PF e PJ, só texto, com anexos, com leitura, pedido ambíguo, pedido sem modelo) a partir da `Desmultado.html` sem assinatura
+- [x] 6.2 Verificador em navegador: campos, Word gerado, anexos no CRM, botão de assinatura
+- [x] 6.3 `run_eval.py`: modos `contract` (CI) e `live` (com chave) para os cenários novos; conjunto determinístico antigo continua como porta
 - [ ] 6.4 Rodar live, ajustar prompt e ferramentas até a meta (90% dos cenários, 95% de chamadas corretas, 100% do determinístico) e registrar o resultado e o custo
 
 ## 7. Religar a IA

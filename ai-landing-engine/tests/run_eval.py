@@ -7,6 +7,8 @@ Modes (combine freely):
 - ``contract``: every golden tool/args expectation must be valid against the
   closed tool catalog and executable against a fresh fixture site (offline,
   CI-safe: catches catalog/schema drift and bad golden entries).
+- ``wiring-contract`` / ``wiring-live``: the scenarios of a page that wires itself to a document template (tests/eval_wiring.py): the
+  reference solutions offline (CI), and the real model on the real agent loop (needs a key; gate: 90% of at least 12 scenarios).
 - ``live``: real provider calls (needs ANTHROPIC_API_KEY / GOOGLE_AI_API_KEY)
   measured against the golden set. Gates: >=95% correct tool calls,
   >=98% first-attempt schema-valid answers, deterministic corpus untouched.
@@ -14,6 +16,7 @@ Modes (combine freely):
 Usage:
     python3 tests/run_eval.py --mode deterministic --mode contract   # CI
     python3 tests/run_eval.py --mode live                            # with keys
+    python3 tests/run_eval.py --mode wiring-live                     # the "Desmultado level" scenarios with the real model (keys, costs money)
     python3 tests/run_eval.py --compare-compression                  # live, compression off vs on (needs headroom-ai)
 
 Exit code is non-zero when any gate fails. See
@@ -292,12 +295,79 @@ def run_compression_comparison(entries: list[dict], items: int = COMPRESSION_CAT
     return not regression, report
 
 
+# ---- scenarios of the page that wires itself to a document template (openspec: ai-edit-reaches-desmultado-quality, group 6) -----------------
+WIRING_GATE_SCENARIOS = 0.90     # share of scenarios the real model must get right
+WIRING_GATE_MIN_SCENARIOS = 12
+
+
+def run_wiring_contract(_entries: list[dict]) -> tuple[bool, str]:
+    """Offline: the reference solution of every scenario, applied with the real tools, meets the scenario's expectations; and without its
+    last step it does not (so the checks are not vacuous)."""
+    import eval_wiring
+    usable = [s for s in eval_wiring.SCENARIOS if eval_wiring.available(s)]
+    failures = []
+    if len(usable) < WIRING_GATE_MIN_SCENARIOS:
+        failures.append(f"only {len(usable)} scenarios can run (need {WIRING_GATE_MIN_SCENARIOS})")
+    for scenario in usable:
+        problems = eval_wiring.run_reference(scenario)
+        if problems:
+            failures.append(f"{scenario['id']}: the reference solution fails its own checks ({'; '.join(problems[:2])})")
+        elif not scenario["expect"].get("refuses") and not eval_wiring.run_without_last_step(scenario):
+            failures.append(f"{scenario['id']}: the checks pass even without the last step (they check too little)")
+    skipped = len(eval_wiring.SCENARIOS) - len(usable)
+    report = f"wiring-contract: {len(usable) - len(failures)}/{len(usable)} scenarios consistent" + (f" ({skipped} skipped: page not present)" if skipped else "")
+    if failures:
+        report += "\n  " + "\n  ".join(failures[:12])
+    return not failures, report
+
+
+def run_wiring_live(_entries: list[dict]) -> tuple[bool, str]:
+    """The real model on the real agent loop, one run per scenario. Needs an API key and costs money (about one request per step).
+    Gate: at least WIRING_GATE_SCENARIOS of the scenarios right. The pages that were produced go to EVAL_WIRING_OUT (default: a temp folder
+    printed in the report) so the browser test can drive them: EVAL_WIRING_RESULTS=<folder> python3 -m unittest tests.test_esign -k wiring_scenarios."""
+    if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("GOOGLE_AI_API_KEY")):
+        return False, "wiring-live: no API key configured (set ANTHROPIC_API_KEY or GOOGLE_AI_API_KEY)"
+    import eval_wiring
+    only = [x for x in os.environ.get("EVAL_WIRING_ONLY", "").split(",") if x]
+    out_dir = os.environ.get("EVAL_WIRING_OUT") or tempfile.mkdtemp(prefix="eval-wiring-out-")
+    saved = {k: os.environ.get(k) for k in ("LLM_ENABLED", "LLM_AGENT_LOOP", "LLM_USAGE_LOG_PATH", "LLM_BUDGET_STATE_PATH")}
+    state_dir = tempfile.mkdtemp(prefix="eval-wiring-state-")
+    os.environ.setdefault("LLM_ENABLED", "true")
+    os.environ["LLM_AGENT_LOOP"] = "true"
+    os.environ.setdefault("LLM_USAGE_LOG_PATH", os.path.join(state_dir, "usage.jsonl"))
+    os.environ.setdefault("LLM_BUDGET_STATE_PATH", os.path.join(state_dir, "budget.json"))
+    results = []
+    try:
+        for scenario in eval_wiring.SCENARIOS:
+            if (only and scenario["id"] not in only) or not eval_wiring.available(scenario):
+                continue
+            results.append(eval_wiring.run_live(scenario, out_dir))
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(state_dir, ignore_errors=True)
+    right = sum(1 for r in results if r["ok"])
+    rate = right / len(results) if results else 0.0
+    cost = sum(r["cost_usd"] for r in results)
+    steps = sum(r["steps"] for r in results)
+    ok = len(results) >= WIRING_GATE_MIN_SCENARIOS and rate >= WIRING_GATE_SCENARIOS
+    lines = [f"wiring-live: {right}/{len(results)} scenarios right ({rate:.0%}, gate {WIRING_GATE_SCENARIOS:.0%} of at least {WIRING_GATE_MIN_SCENARIOS}); "
+             f"{steps} model steps, about US$ {cost:.3f}; pages in {out_dir}"]
+    for r in results:
+        mark = "ok  " if r["ok"] else "FAIL"
+        lines.append(f"  {mark} {r['id']:<26} {r['outcome'] or 'error':<8} {r['steps']:>2} steps US$ {r['cost_usd']:.3f}" + ("" if r["ok"] else "  -> " + "; ".join(r["problems"][:2] or [r.get("detail", "")])))
+    return ok, "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LLM customizer golden-set eval")
     parser.add_argument(
         "--mode",
         action="append",
-        choices=["deterministic", "contract", "live"],
+        choices=["deterministic", "contract", "live", "wiring-contract", "wiring-live"],
         help="mode(s) to run; default: deterministic + contract",
     )
     parser.add_argument(
@@ -312,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
         print(report)
         print("COMPARISON DONE" if ok else "COMPARISON FAILED (regression or no live calls)")
         return 0 if ok else 1
-    modes = args.mode or ["deterministic", "contract"]
+    modes = args.mode or ["deterministic", "contract", "wiring-contract"]
 
     entries = load_entries()
     if len(entries) < 120:
@@ -325,6 +395,8 @@ def main(argv: list[str] | None = None) -> int:
         "deterministic": run_deterministic,
         "contract": run_contract,
         "live": run_live,
+        "wiring-contract": run_wiring_contract,
+        "wiring-live": run_wiring_live,
     }
     for mode in modes:
         ok, report = runners[mode](entries)

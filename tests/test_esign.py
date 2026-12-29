@@ -2976,6 +2976,57 @@ class EsignTests(CrmBase):
         self.assertIn("Pronto", after["msg"])
         self.assertRegex(after["cls"], r"\bok\b")
 
+    # ---- the "Desmultado level" scenarios, driven in Chrome (openspec: ai-edit-reaches-desmultado-quality, 6.2) ----
+    def test_171_wiring_scenarios_the_finished_page_fills_the_word_attaches_the_files_and_goes_to_the_provider(self):
+        """Each scenario's finished page (the reference solution, or the pages a live run produced: EVAL_WIRING_RESULTS=<folder with <id>.html>) is
+        served by the edge and driven in Chrome: what reaches the provider as Word, the files kept on the record and the move to the signing page."""
+        if not CHROME or not NODE:
+            self.skipTest("Chrome and Node are needed to drive the page")
+        import sys
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ai-landing-engine", "tests"))
+        import eval_wiring as ev
+        results = os.environ.get("EVAL_WIRING_RESULTS", "")
+        ran = 0
+        for scenario in ev.SCENARIOS:
+            spec = scenario.get("browser")
+            if not spec or not ev.available(scenario):
+                continue
+            if results and not os.path.isfile(os.path.join(results, scenario["id"] + ".html")):
+                continue
+            with self.subTest(scenario["id"]):
+                token, domain = self.page_site()
+                real = {key: self.library_template(token, domain, key) for key in scenario["template"]}
+                with ev.Site(scenario) as site:
+                    if results:
+                        with open(os.path.join(results, scenario["id"] + ".html"), encoding="utf-8") as fh:
+                            html = fh.read()
+                    else:
+                        ev.run_steps(site, scenario["golden"])
+                        html = site.read()
+                for key, tid in real.items():                                       # the engine's stand-in ids become the ones this site really has
+                    html = html.replace(ev.template_id(key), tid)
+                with open(os.path.join(OUTPUT, domain, "index.html"), "w", encoding="utf-8") as fh:
+                    fh.write(html)
+                self.assertEqual(self.configure(token, domain, pages=["index.html"])[0], 200)    # saving the provider puts the platform's script on the page
+                self.assertTrue(os.path.isfile(os.path.join(OUTPUT, domain, "esign-wire.js")))
+                files = {k.lstrip("#"): self.pdf_file(k.lstrip("#") + ".pdf") for k in spec.get("files", {})}
+                before = Stub.counter
+                out = self.run_wired(domain, spec["values"], files, button_id=spec.get("button", "assinar"), preview_id="msg")
+                self.assertEqual(len(out["opened"]), 1, (scenario["id"], out["steps"].get("status_text")))
+                self.assertRegex(out["opened"][0], r"^https://app\.zapsign\.example/sign/doc\d+$")
+                self.assertEqual(Stub.counter, before + 1)
+                text = self.word_text(Stub.last_body["base64_docx"])
+                for expected in spec["word"]:
+                    self.assertIn(expected, text, scenario["id"])
+                self.assertNotIn("{{", text)
+                if spec.get("signer"):
+                    self.assertEqual(Stub.last_body["signers"][0]["name"], spec["signer"])
+                if "kept" in spec:
+                    record = self.rows("SELECT id FROM crm_records WHERE site_domain = ? AND form_id = 'esign' ORDER BY created_epoch DESC", (domain,))[0][0]
+                    self.assertEqual(sorted(r[0] for r in self.rows("SELECT field_key FROM crm_attachments WHERE site_domain = ? AND record_id = ?", (domain, record))), sorted(spec["kept"]))
+                ran += 1
+        self.assertGreaterEqual(ran, 1 if results else 6)
+
     def test_134_legal_entity_the_same_flow_with_the_company_and_its_representative(self):
         token, domain, jszip = self.signing_page_site()
         before = Stub.counter

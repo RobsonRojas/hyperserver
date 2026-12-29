@@ -69,7 +69,7 @@ jobs:
         run: python3 -m unittest discover -s ai-landing-engine/tests -v
 
       - name: LLM golden-set eval (deterministic + contract)
-        run: python3 ai-landing-engine/tests/run_eval.py --mode deterministic --mode contract
+        run: python3 ai-landing-engine/tests/run_eval.py --mode deterministic --mode contract --mode wiring-contract
 
   # The platform database on Postgres (openspec: migrate-sqlite-to-postgres, 10.1): the SAME suite, with the edge on a
   # real Postgres, plus the migration, fidelity, volume, interruption, snapshot, backup-free and CRM-import tests, and the

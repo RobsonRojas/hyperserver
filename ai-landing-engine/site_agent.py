@@ -384,7 +384,7 @@ class wiring_deferred:
         return False
 
 
-def wiring_problems(before: dict[str, str], after: dict[str, str]) -> list[str]:
+def wiring_problems(before: dict[str, str], after: dict[str, str], only_new: bool = True) -> list[str]:
     """What the edit from ``before`` to ``after`` broke in the page's document wiring (openspec: ai-edit-reaches-desmultado-quality).
     Only new problems count: a page that was already wrong is not a reason to refuse an unrelated change. [] when the check is off."""
     import esign_wiring
@@ -394,7 +394,7 @@ def wiring_problems(before: dict[str, str], after: dict[str, str]) -> list[str]:
     final = esign_wiring.verify({**before, **after}, templates)
     if final["ok"]:
         return []
-    return esign_wiring.new_problems(esign_wiring.verify(before, templates), final)
+    return esign_wiring.new_problems(esign_wiring.verify(before, templates), final) if only_new else final["problems"]
 
 
 def wiring_refusal(problems: list[str]) -> str:

@@ -835,14 +835,14 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
                 session["messages"].append(_tool_result(call, "Voce chamou `finish` sem editar nada e sem ter olhado o codigo do site. " + _LOOK_FIRST
                                                         + " So conclua que ja esta feito depois de ler o trecho e ver que o valor atual e o pedido."))
                 continue
-            open_problems = _wiring_open(site_dir, copy) if session["edits"] else []
+            open_problems = _wiring_open(site_dir, copy, bool(session.get("wiring"))) if session["edits"] else []
             if open_problems:
                 session["messages"].append(_tool_result(call, _wiring_message(open_problems), True))
                 continue
             return _finish(site_dir, copy, session, args.get("summary", ""))
         elif name == "noop":
             if session["edits"]:
-                open_problems = _wiring_open(site_dir, copy)
+                open_problems = _wiring_open(site_dir, copy, bool(session.get("wiring")))
                 if open_problems:
                     session["messages"].append(_tool_result(call, _wiring_message(open_problems), True))
                     continue
@@ -867,7 +867,7 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
             session["edits"].append({"tool": name, "args": args})
             note = ""
             if name in WIRING_EDITS:   # what is still open, worked out by the check and not by the model's own bookkeeping
-                still = _wiring_open(site_dir, copy)
+                still = _wiring_open(site_dir, copy, True)
                 note = (" Ainda falta: " + "; ".join(still[:6]) + ".") if still else " A ligação do documento está completa."
             session["messages"].append(_tool_result(call, f"ok: {applied.get('summary', 'alterado')}.{note}"))
         else:   # pragma: no cover - the catalog is closed
@@ -888,15 +888,17 @@ def _limit_error(message: str, site_dir: str, copy: str, session: dict):
     was reached and what was still missing, so the request can be split instead of repeated blindly."""
     if session.get("wiring"):
         done = [e["tool"] for e in session["edits"]]
-        still = _wiring_open(site_dir, copy)
+        still = _wiring_open(site_dir, copy, True)
         message += f" Nada foi gravado. Até aqui: {len(done)} ligação(ões) feita(s)" + ((", faltava: " + "; ".join(still[:4])) if still else ", sem pendências conhecidas") + "."
     return _error(message)
 
 
-def _wiring_open(site_dir: str, copy: str) -> list[str]:
-    """What the edits made in ``copy`` broke in the page's document wiring, compared with the live site (see site_agent.wiring_problems)."""
+def _wiring_open(site_dir: str, copy: str, strict: bool = False) -> list[str]:
+    """What the edits made in ``copy`` broke in the page's document wiring, compared with the live site (see site_agent.wiring_problems).
+    ``strict``: every problem the page has now, old ones included. A request that wires the page is only finished when the page is
+    complete, so a half-wired page that was already like that does not let it stop early."""
     import site_agent
-    return site_agent.wiring_problems(site_agent._static_allowed_files(site_dir), site_agent._static_allowed_files(copy))
+    return site_agent.wiring_problems(site_agent._static_allowed_files(site_dir), site_agent._static_allowed_files(copy), only_new=not strict)
 
 
 def _wiring_message(problems: list[str]) -> str:
@@ -1032,7 +1034,7 @@ def apply(site_dir: str, token: str) -> dict:
             for edit in session["edits"]:
                 result = site_agent._execute_tool(site_dir, edit["tool"], edit["args"])
                 files.extend(f for f in result.get("files", []) or [] if f not in files)
-        broke = site_agent.wiring_problems(before_files, site_agent._static_allowed_files(site_dir))
+        broke = site_agent.wiring_problems(before_files, site_agent._static_allowed_files(site_dir), only_new=not session.get("wiring"))
         if broke:
             raise site_agent.CustomizationError(site_agent.wiring_refusal(broke))
     except Exception as exc:

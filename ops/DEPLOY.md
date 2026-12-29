@@ -660,6 +660,25 @@ No laço do agente (sites enviados com assinatura ativa) o modelo ganhou, além 
   diz quantas ligações foram feitas e o que faltava, para o dono dividir o pedido.
 - A IA continua **desligada em produção** (`LLM_ENABLED=false`); estas ferramentas só valem quando ela for religada (bloco 7).
 
+### Avaliação "nível Desmultado" (cenários de página que gera e envia um documento)
+
+`ai-landing-engine/tests/eval_wiring.py` define 14 cenários (PF e PJ, só texto, com anexos, com leitura, modos PF/PJ, campo que falta na página,
+outro documento, página de 120 KB, ligação já começada, pedido ambíguo, site sem modelo, pedido de endereço externo e a `Desmultado.html` real,
+esta só quando o arquivo existe na raiz). Cada cenário tem a página, os modelos do site, o pedido do dono, a solução de referência (as chamadas de
+ferramenta que um bom modelo faria) e o que a página pronta precisa fazer. Os mesmos cenários servem a três usos:
+- **Offline, sem chave (roda no CI):** `python3 ai-landing-engine/tests/run_eval.py --mode wiring-contract` aplica a solução de referência com as
+  ferramentas de verdade e confere as expectativas; sem o último passo da solução elas precisam falhar (as conferências não são vazias).
+  `tests/test_eval_wiring.py` faz o mesmo passando pelo laço do agente (um "modelo" que repete a solução).
+- **No navegador:** `python3 -m unittest tests.test_esign -k wiring_scenarios` serve cada página pronta pela borda e a dirige no Chrome: o Word que
+  chega ao provedor, os arquivos que ficam na ficha e a ida à página de assinatura.
+- **Com o modelo de verdade (exige chave e custa dinheiro, cerca de um pedido por passo):** `python3 ai-landing-engine/tests/run_eval.py --mode wiring-live`
+  (`EVAL_WIRING_ONLY=w01-pf-texto,w02-pf-anexos` roda só alguns; `EVAL_WIRING_OUT=<pasta>` guarda as páginas que a IA produziu). **Meta para religar a IA:**
+  pelo menos 90% de no mínimo 12 cenários certos; o conjunto determinístico antigo em 100% e 95% de chamadas certas no conjunto geral (`--mode live`).
+  Depois confira as páginas produzidas no navegador: `EVAL_WIRING_RESULTS=<pasta> python3 -m unittest tests.test_esign -k wiring_scenarios`.
+  Se um cenário falha, o relatório diz por quê (marcador no campo errado, anexo faltando, endereço que ninguém pediu...); ajuste o prompt ou as
+  ferramentas e rode de novo. Os limites 24 passos / US$ 0,40 da tarefa composta (`LLM_AGENT_WIRING_*`) devem ser calibrados com o consumo medido aqui.
+- Nunca use documentos de pessoas de verdade nos cenários: os valores são inventados e o CPF/CNPJ são números de teste válidos.
+
 ## Automações da assinatura (e-mail, etapa da ficha, próximo passo, lembretes)
 
 O dono configura no CRM (Assinatura > Automações da assinatura): ao assinar, recusar ou expirar, avisar por e-mail (assinante e/ou escritório),
