@@ -687,6 +687,7 @@ ferramenta que um bom modelo faria) e o que a página pronta precisa fazer. Os m
   Depois confira as páginas produzidas no navegador: `EVAL_WIRING_RESULTS=<pasta> python3 -m unittest tests.test_esign -k wiring_scenarios`.
   Se um cenário falha, o relatório diz por quê (marcador no campo errado, anexo faltando, endereço que ninguém pediu...); ajuste o prompt ou as
   ferramentas e rode de novo. Os limites 36 passos / US$ 0,80 da tarefa composta (eram 24 / 0,40; a página real de 350 KB gastou US$ 0,33 a 0,70 com o Haiku e US$ 0,06 com o Gemini, e o custo varia entre execuções) (`LLM_AGENT_WIRING_*`) devem ser calibrados com o consumo medido aqui.
+  Cache de prompt (Anthropic): o prompt do sistema, o catálogo de ferramentas e a conversa até o turno anterior vão marcados com `cache_control`; o loop reenvia tudo a cada turno (~10 mil tokens fixos numa página grande) e o que já foi enviado é relido a 0,1x do preço (escrever custa 1,25x). O custo estimado e o orçamento contam esses pesos. Medir com a página real (w14) e anotar aqui o custo antes (US$ 0,33 a 0,80) e depois.
 - Nunca use documentos de pessoas de verdade nos cenários: os valores são inventados e o CPF/CNPJ são números de teste válidos.
 
 ## Automações da assinatura (e-mail, etapa da ficha, próximo passo, lembretes)

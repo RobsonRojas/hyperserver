@@ -114,6 +114,28 @@ class TurnTimeout(LoopBase):
         self.assertEqual(llm_adapter._timeout(), 10.0)           # the interpreter keeps its own, shorter limit
 
 
+class PromptCaching(LoopBase):
+    def test_the_fixed_part_and_the_conversation_so_far_are_marked_for_the_cache_and_the_text_is_unchanged(self):
+        script = Script(turn(("search_in_files", {"query": "Nome"})), turn(("finish", {"summary": "x"})))
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=script):
+            with self.assertRaises(site_agent.CustomizationError):
+                site_agent.apply_instruction(self.site, "faça algo")
+        body = script.calls[1]
+        self.assertEqual(body["system"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(body["system"][0]["text"], llm_adapter.SYSTEM_PROMPT + agent_loop.LOOP_PROMPT)
+        self.assertEqual([t for t in body["tools"] if "cache_control" in t], [body["tools"][-1]])
+        marked = [b for m in body["messages"] for b in (m["content"] if isinstance(m["content"], list) else []) if "cache_control" in b]
+        self.assertEqual(len(marked), 1)                              # one rolling mark, on the last message only
+        self.assertIn("cache_control", body["messages"][-1]["content"][-1])
+
+    def test_cached_input_is_billed_at_its_price_weight(self):
+        usage = {"input_tokens": 1000, "cache_creation_input_tokens": 8000, "cache_read_input_tokens": 20000, "output_tokens": 10}
+        resp = FakeResponse(200, {"content": [{"type": "text", "text": "ok"}], "usage": usage})
+        with mock.patch.object(llm_adapter, "_http_post", return_value=resp):
+            got = agent_loop._turn_anthropic({"model": "claude-haiku-4-5", "key": "k", "provider": "anthropic"}, agent_loop._tools_for("uploaded-static"), [{"role": "user", "text": "oi"}])
+        self.assertEqual(got["tokens_in"], 1000 + 10000 + 2000)       # 1.25x to write, 0.1x to read
+
+
 class ReadTools(LoopBase):
     def test_search_finds_text_inside_a_script_and_read_range_returns_the_surroundings(self):
         found = json.loads(agent_loop.tool_search(self.site, {"query": "sócio administrador"}))

@@ -594,13 +594,31 @@ def _google_contents(history: list[dict]) -> list[dict]:
     return out
 
 
+def _anthropic_cached(system: str, tools: dict[str, dict], messages: list[dict]) -> tuple:
+    """The same request with three cache breakpoints: the system text, the last tool (so the whole fixed part: prompt + tool catalogue) and the
+    last message (so the conversation so far). The loop resends everything on every turn; what was sent a moment ago is read back at a tenth
+    of the price instead of paid for again. The text and the order are untouched, so the model sees exactly what it saw without the cache."""
+    mark = {"type": "ephemeral"}
+    tool_list = [{"name": n, "description": s["description"], "input_schema": s["schema"]} for n, s in tools.items()]
+    if tool_list:
+        tool_list[-1] = {**tool_list[-1], "cache_control": mark}
+    if messages:
+        last = messages[-1]
+        content = last["content"]
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+        blocks[-1] = {**blocks[-1], "cache_control": mark}
+        messages = messages[:-1] + [{**last, "content": blocks}]
+    return [{"type": "text", "text": system, "cache_control": mark}], tool_list, messages
+
+
 def _turn_anthropic(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> dict:
+    system, tool_list, messages = _anthropic_cached(llm_adapter.SYSTEM_PROMPT + LOOP_PROMPT, tools, _anthropic_messages(history))
     body = {
         "model": pcfg["model"],
         "max_tokens": 1500,
-        "system": llm_adapter.SYSTEM_PROMPT + LOOP_PROMPT,
-        "tools": [{"name": n, "description": s["description"], "input_schema": s["schema"]} for n, s in tools.items()],
-        "messages": _anthropic_messages(history),
+        "system": system,
+        "tools": tool_list,
+        "messages": messages,
     }
     if llm_adapter._prompts_logging_enabled():
         llm_adapter._log_prompt(pcfg, body)
@@ -617,7 +635,11 @@ def _turn_anthropic(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> 
     text = " ".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
     use = next((b for b in content if b.get("type") == "tool_use"), None)
     call = {"id": use.get("id", ""), "name": use.get("name"), "args": use.get("input") or {}} if use else None
-    return {"text": text, "call": call, "raw": None, "tokens_in": int(usage.get("input_tokens", 0)), "tokens_out": int(usage.get("output_tokens", 0))}
+    # Cached input is billed apart: writing it costs 1.25x, reading it back 0.1x. Both are folded into "tokens in" at their price weight, so the
+    # cost estimate (and the budget that follows it) is true with the cache on, not flattered by it.
+    billed_in = (int(usage.get("input_tokens", 0)) + 1.25 * int(usage.get("cache_creation_input_tokens", 0) or 0)
+                 + 0.1 * int(usage.get("cache_read_input_tokens", 0) or 0))
+    return {"text": text, "call": call, "raw": None, "tokens_in": int(round(billed_in)), "tokens_out": int(usage.get("output_tokens", 0))}
 
 
 def _turn_google(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> dict:
