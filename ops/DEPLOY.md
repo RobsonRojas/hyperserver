@@ -655,7 +655,7 @@ No laço do agente (sites enviados com assinatura ativa) o modelo ganhou, além 
 - **Resposta de cada ligação:** o que AINDA falta, calculado pela verificação do bloco 2, não pelo modelo; `finish` com a ligação aberta volta
   ao modelo (ver "Verificação da ligação da página").
 - **Orçamento da tarefa composta:** os limites comuns (`LLM_AGENT_MAX_STEPS` 12, `LLM_AGENT_MAX_USD` 0,15, `LLM_AGENT_MAX_SECONDS` 100) valem até
-  a primeira ligação; depois valem `LLM_AGENT_WIRING_MAX_STEPS` (36, máx. 40), `LLM_AGENT_WIRING_MAX_USD` (0,60) e `LLM_AGENT_WIRING_MAX_SECONDS`
+  a primeira ligação; depois valem `LLM_AGENT_WIRING_MAX_STEPS` (36, máx. 40), `LLM_AGENT_WIRING_MAX_USD` (0,80) e `LLM_AGENT_WIRING_MAX_SECONDS`
   (200), nunca menores que os comuns. Os passos seguintes entram no log de uso com `"task": "wiring"`. Ao esgotar, nada é gravado e a mensagem
   diz quantas ligações foram feitas e o que faltava, para o dono dividir o pedido.
 - A IA continua **desligada em produção** (`LLM_ENABLED=false`) até o dono da plataforma religar (ver "Ligar a IA por site").
@@ -686,7 +686,7 @@ ferramenta que um bom modelo faria) e o que a página pronta precisa fazer. Os m
   pelo menos 90% de no mínimo 12 cenários certos; o conjunto determinístico antigo em 100% e 95% de chamadas certas no conjunto geral (`--mode live`).
   Depois confira as páginas produzidas no navegador: `EVAL_WIRING_RESULTS=<pasta> python3 -m unittest tests.test_esign -k wiring_scenarios`.
   Se um cenário falha, o relatório diz por quê (marcador no campo errado, anexo faltando, endereço que ninguém pediu...); ajuste o prompt ou as
-  ferramentas e rode de novo. Os limites 36 passos / US$ 0,60 da tarefa composta (eram 24 / 0,40 até a página real da Desmultado, que precisou de mais) (`LLM_AGENT_WIRING_*`) devem ser calibrados com o consumo medido aqui.
+  ferramentas e rode de novo. Os limites 36 passos / US$ 0,80 da tarefa composta (eram 24 / 0,40; a página real de 350 KB gastou US$ 0,33 a 0,70 com o Haiku e US$ 0,06 com o Gemini, e o custo varia entre execuções) (`LLM_AGENT_WIRING_*`) devem ser calibrados com o consumo medido aqui.
 - Nunca use documentos de pessoas de verdade nos cenários: os valores são inventados e o CPF/CNPJ são números de teste válidos.
 
 ## Automações da assinatura (e-mail, etapa da ficha, próximo passo, lembretes)

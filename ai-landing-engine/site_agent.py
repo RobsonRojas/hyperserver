@@ -941,6 +941,30 @@ def invented_hosts(new_text: str, instruction: str, site_texts: list[str]) -> li
     return bad
 
 
+_STOPWORDS = {"de", "da", "do", "das", "dos", "e", "o", "a", "os", "as", "em", "no", "na", "nos", "nas", "um", "uma", "para", "por", "com", "ao", "aos"}
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", site_locate.normalize(text or "")) if w not in _STOPWORDS and (len(w) > 2 or w.isdigit())}
+
+
+def check_fixed_value_stated(tool: str, args: dict, instruction: str, answers: list[str] | tuple = ()) -> None:
+    """A fixed text for a marker of a document (the attorney's name, the powers, a state) is a fact about a person. It must come from the owner:
+    from the request or from his answer to a question. A text the model worked out by itself ("Santa Catarina" for a UF, from the page's
+    address) is refused, and the model is told to ask. Every significant word of the text has to appear in what the owner wrote, so the
+    model may shorten or reorder a sentence but cannot add a word of its own (openspec: ai-edit-reaches-desmultado-quality)."""
+    if tool != "set_esign_binding" or not str(args.get("fixed_value") or "").strip():
+        return
+    value = str(args["fixed_value"])
+    said = _words(instruction) | set().union(*[_words(a) for a in answers]) if answers else _words(instruction)
+    missing = sorted(_words(value) - said)
+    if missing:
+        raise not_understood(
+            f"o texto fixo {value[:60]!r} para o marcador {args.get('key', '')} não foi dito pelo dono (palavras que ele não escreveu: "
+            f"{', '.join(missing[:5])}). Não invente nem deduza: pergunte ao dono com `ask_user` (por exemplo \"Pedir este dado num campo da página\" "
+            "ou \"Deixar em branco\"), ou ligue o marcador a um campo da página", specific=True)
+
+
 def check_no_invented_address(site_dir: str, tool: str, args: dict, instruction: str) -> None:
     """Raises (a message for the model, which can correct itself) when an AI edit of an uploaded site introduces an address nobody asked for."""
     if tool not in ("replace_in_file", "insert_in_file", "set_esign_prefill"):

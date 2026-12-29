@@ -123,6 +123,7 @@ Voce trabalha em um ciclo curto, com poucos passos:
 Paginas que geram e enviam um documento (procuracao, contrato, termo) para assinar:
 - Se o inventario traz `esign.templates` (modelos do site), NAO escreva codigo de envio, de Word ou de leitura de arquivo: a plataforma ja faz isso. Voce so DECLARA as ligacoes, nesta ordem, com as ferramentas `set_esign_binding` (campo da pagina ou texto fixo -> marcador do modelo; uma chamada por marcador), `set_esign_attachment` (campo de arquivo -> anexo da ficha), `set_document_reading` (opcional: ler CNH, CRLV, cartao CNPJ ou QSA e preencher campos) e, por ultimo, `set_esign_send` (o botao que envia). Copie `template_id`, os marcadores e os campos EXATAMENTE de `esign.templates` e `page_fields`; `esign.wiring` mostra o que ja esta ligado e `open` o que falta.
 - Se o pedido e gerar ou enviar um documento para assinar e `esign.templates` esta VAZIO (o site nao tem modelo) e a pagina nao monta sozinha um arquivo Word ou PDF de verdade, NAO escreva codigo que invente o documento nem que mande dados soltos ao endereco de assinatura: use `noop` dizendo que falta cadastrar o modelo do documento na aba Assinatura do painel. Se `esign.templates` tem VARIOS modelos e o pedido nao diz qual usar, pergunte com `ask_user` (as opcoes sao os nomes dos modelos).
+- NUNCA invente nem deduza um dado de pessoa: nome do procurador, poderes, estado civil, UF, valor, prazo, qualquer texto fixo. So use `fixed_value` com palavras que o dono escreveu no pedido ou na resposta a uma pergunta; deduzir da pagina (por exemplo o estado a partir do endereco) conta como inventar. Se um marcador obrigatorio nao tem campo na pagina e o dono nao disse o valor, PERGUNTE com `ask_user` (opcoes como "Pedir este dado num campo da pagina" e "Deixar em branco") antes de ligar; se ele escolher o campo, acrescente-o com `insert_in_file`. A ferramenta recusa um texto fixo que o dono nao disse.
 - Se a pagina nao tem o campo de um marcador obrigatorio, acrescente o campo com `insert_in_file` (um `<input id=...>` com rotulo) ANTES de liga-lo; se nao souber o valor de um marcador (ex. quem e o procurador), pergunte ao dono com `ask_user` ou use `fixed_value` se ele disse o texto.
 - Cada ferramenta de ligacao responde o que AINDA falta. So chame `finish` quando a resposta disser que a ligacao esta completa; se `finish` vier cedo demais, voce recebe a lista do que falta e continua.
 - Em paginas grandes (muitos KB), use `outline_file` para ver formularios, campos, botoes e scripts com a linha de cada um, e `read_lines` para ler so o trecho que interessa, em vez de varrer o arquivo.
@@ -155,7 +156,7 @@ def max_steps(composite: bool = False) -> int:
 
 def max_usd(composite: bool = False) -> float:
     ordinary = _number("LLM_AGENT_MAX_USD", 0.15, 0.001, 100)
-    return max(ordinary, _number("LLM_AGENT_WIRING_MAX_USD", 0.60, 0.001, 100)) if composite else ordinary
+    return max(ordinary, _number("LLM_AGENT_WIRING_MAX_USD", 0.80, 0.001, 100)) if composite else ordinary
 
 
 def max_seconds(composite: bool = False) -> float:
@@ -878,6 +879,7 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
             try:
                 if kind == "uploaded-static":
                     site_agent.check_no_invented_address(copy, name, args, instruction)
+                    site_agent.check_fixed_value_stated(name, args, instruction, _owner_answers(session))
                 with site_agent.wiring_deferred():
                     applied = site_agent._execute_tool(copy, name, args)
             except site_agent.CustomizationError as exc:
@@ -901,6 +903,12 @@ def _validate_local(name: str, args: dict) -> None:
         jsonschema.validate(instance=args, schema=spec["schema"])
     except jsonschema.exceptions.ValidationError as exc:
         raise llm_adapter.LLMInterpretError(exc.message) from exc
+
+
+def _owner_answers(session: dict) -> list[str]:
+    """What the owner answered to the model's questions in this request (his words, so they count as stated)."""
+    prefix = "o dono respondeu: "
+    return [m["text"][len(prefix):] for m in session["messages"] if m.get("role") == "result" and str(m.get("text", "")).startswith(prefix)]
 
 
 def _limit_error(message: str, site_dir: str, copy: str, session: dict):

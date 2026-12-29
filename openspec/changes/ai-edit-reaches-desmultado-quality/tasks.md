@@ -51,3 +51,7 @@
 
 - [ ] 8.1 `docs/traceability.md` e `ops/DEPLOY.md` (leitura, ligações, orçamento, como rodar a avaliação)
 - [ ] 8.2 Painel: o que a IA ligou na página e o consumo da leitura
+
+## 9. Dados que a IA não pode inventar (achado do 7.2)
+
+- [x] 9.1 Texto fixo de marcador só com palavras que o dono escreveu no pedido ou na resposta a uma pergunta (`check_fixed_value_stated`); o que o modelo deduz (por exemplo a UF pelo endereço da página) é recusado e ele é mandado perguntar com `ask_user`; regra no prompt; cenário `w15-dado-que-falta` (o certo é perguntar). Resultado com `claude-haiku-4-5`: `w15` perguntou 3 de 3; avaliação completa 14 de 15 (93%), a falha sendo a página real, em que o modelo passou a perguntar a UF em vez de usar "Santa Catarina" (o pedido não a dizia; o cenário passou a dizê-la). Nas quatro execuções seguintes da página real com o Haiku, 2 fecharam (US$ 0,44) e 2 estouraram o limite de custo ao se perder em edições de texto depois de ligar os marcadores (US$ 0,61 a 0,81): com o Haiku a página de 350 KB custa de US$ 0,33 a 0,80 e varia entre execuções (com o Gemini, US$ 0,06). Teto da tarefa composta subido a US$ 0,80.

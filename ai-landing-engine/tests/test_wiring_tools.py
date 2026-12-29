@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import agent_loop  # noqa: E402
@@ -302,7 +303,7 @@ class Loop(LoopBase):
         os.environ["LLM_AGENT_MAX_STEPS"] = "6"                                    # the ordinary limit would stop this task; the composite one does not
         script = Script(*self.full_script())
         before = self.read()
-        result = self.run_loop(script, "ligue o formulário ao modelo de procuração")
+        result = self.run_loop(script, "ligue o formulário ao modelo de procuração; o procurador é Joana Advogada")
         self.assertEqual(result["status"], "preview")
         self.assertEqual(result["steps"], 9)
         self.assertEqual(self.read(), before)                                       # a preview writes nothing
@@ -344,7 +345,7 @@ class Loop(LoopBase):
         script = Script(*self.full_script())
         before = self.read()
         with self.assertRaises(site_agent.CustomizationError) as caught:
-            self.run_loop(script, "ligue o formulário ao modelo de procuração")
+            self.run_loop(script, "ligue o formulário ao modelo de procuração; o procurador é Joana Advogada")
         said = str(caught.exception)
         self.assertIn("Nada foi gravado", said)
         self.assertIn("ligação(ões) feita(s)", said)
@@ -368,14 +369,14 @@ class Loop(LoopBase):
         self.assertEqual((agent_loop.max_steps(False), agent_loop.max_steps(True)), (10, 10))
         os.environ.pop("LLM_AGENT_WIRING_MAX_STEPS")
         os.environ.pop("LLM_AGENT_MAX_STEPS")
-        self.assertEqual((agent_loop.max_steps(False), agent_loop.max_steps(True), agent_loop.max_usd(True), agent_loop.max_seconds(True)), (12, 36, 0.60, 200.0))
+        self.assertEqual((agent_loop.max_steps(False), agent_loop.max_steps(True), agent_loop.max_usd(True), agent_loop.max_seconds(True)), (12, 36, 0.80, 200.0))
 
     def test_a_refusal_goes_back_to_the_model_which_corrects_it(self):
         script = Script(bind("NOME", "#fantasma"), bind("NOME", "#nome"), call("set_esign_send", relpath="index.html", template_id=TID, button="#assinar", name_from="#nome",
                                                                                  email_from="#email"),
                         bind("CPF", "#cpf"), call("set_esign_binding", relpath="index.html", template_id=TID, key="PROCURADOR", fixed_value="Joana"),
                         turn(("finish", {"summary": "ok"})))
-        result = self.run_loop(script)
+        result = self.run_loop(script, "ligue o formulário ao modelo; o procurador é Joana")
         self.assertEqual(result["status"], "preview")
         self.assertIn("#fantasma", script.last_tool_result(1))
         self.assertTrue(script.calls[1]["messages"][-1]["content"][0].get("is_error"))
@@ -385,7 +386,7 @@ class Loop(LoopBase):
         script = Script(bind("NOME", "#nome"), turn("Pronto, terminei."), call("set_esign_binding", relpath="index.html", template_id=TID, key="CPF", field="#cpf"),
                         call("set_esign_binding", relpath="index.html", template_id=TID, key="PROCURADOR", fixed_value="Joana"),
                         call("set_esign_send", relpath="index.html", template_id=TID, button="#assinar", name_from="#nome", email_from="#email"), turn("Agora sim."))
-        result = self.run_loop(script, "ligue o formulário ao modelo de procuração")
+        result = self.run_loop(script, "ligue o formulário ao modelo de procuração; o procurador é Joana Advogada")
         self.assertEqual(result["status"], "preview")
         nudge = script.calls[2]["messages"][-1]
         self.assertEqual(nudge["role"], "user")
@@ -398,9 +399,45 @@ class Loop(LoopBase):
         script = Script(bind("NOME", "#nome"), *[turn("Terminei.") for _ in range(5)])
         before = self.read()
         with self.assertRaises(site_agent.CustomizationError) as caught:
-            self.run_loop(script, "ligue o formulário ao modelo de procuração")
+            self.run_loop(script, "ligue o formulário ao modelo de procuração; o procurador é Joana Advogada")
         self.assertIn("Nada foi gravado", str(caught.exception))
         self.assertEqual(self.read(), before)
+
+    def test_a_fixed_text_the_owner_never_said_is_refused_and_the_model_is_told_to_ask(self):
+        script = Script(call("set_esign_binding", relpath="index.html", template_id=TID, key="PROCURADOR", fixed_value="Maria Advogada Silva"),
+                        call("set_esign_binding", relpath="index.html", template_id=TID, key="COMPL", fixed_value="Santa Catarina"),
+                        turn(("ask_user", {"question": "Quem é o procurador?", "options": ["Pedir num campo da página", "Deixar em branco"]})))
+        result = self.run_loop(script, "ligue o formulário ao modelo de procuração; o procurador é a doutora Joana")
+        self.assertEqual(result["status"], "question")
+        for index in (1, 2):
+            said = script.last_tool_result(index)
+            self.assertIn("não foi dito pelo dono", said)
+            self.assertIn("ask_user", said)
+        self.assertIn("maria", script.last_tool_result(1))                          # the words the owner did not write are named
+        self.assertEqual(self.read().count("data-esign-value"), 0)                  # nothing was written
+
+    def test_the_owners_own_words_and_his_answers_count_as_said(self):
+        site_agent.check_fixed_value_stated("set_esign_binding", {"key": "PROCURADOR", "fixed_value": "Joana Advogada"}, "o procurador é a Joana, advogada")
+        site_agent.check_fixed_value_stated("set_esign_binding", {"key": "PODERES", "fixed_value": "Representar em juízo"}, "poderes: representar o cliente em juízo")
+        site_agent.check_fixed_value_stated("set_esign_binding", {"key": "UF", "fixed_value": "PR"}, "x", answers=["Usar o estado PR"])
+        site_agent.check_fixed_value_stated("set_esign_binding", {"key": "NOME", "field": "#nome"}, "x")                # a field is not a fixed text
+        site_agent.check_fixed_value_stated("set_esign_attachment", {"fixed_value": "qualquer"}, "x")                  # other tools are not concerned
+        for value in ("Santa Catarina", "Joana Silva", "Dra. Joana Advogada", "Representar em juízo e fora dele"):
+            with self.assertRaises(site_agent.CustomizationError, msg=value):
+                site_agent.check_fixed_value_stated("set_esign_binding", {"key": "K", "fixed_value": value}, "o procurador é a Joana, poderes: representar em juízo")
+
+    def test_what_the_owner_answers_to_a_question_counts_for_the_rest_of_the_request(self):
+        first = Script(turn(("ask_user", {"question": "Qual UF?", "options": ["PR", "SC"]})))
+        asked = self.run_loop(first, "ligue o formulário ao modelo de procuração")
+        self.assertEqual(asked["status"], "question")
+        second = Script(call("set_esign_binding", relpath="index.html", template_id=TID, key="COMPL", fixed_value="SC"), *[turn(("noop", {"reason": "só testando"})) for _ in range(6)])
+        os.environ["LLM_AGENT_MAX_STEPS"] = "3"
+        os.environ["LLM_AGENT_WIRING_MAX_STEPS"] = "3"                                # the request cannot close with these turns: it ends at the limit
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=second):
+            with self.assertRaises(site_agent.CustomizationError):
+                agent_loop.answer(self.site, asked["session"], "SC")
+        self.assertNotIn("não foi dito pelo dono", second.last_tool_result(1))       # "SC" was answered by the owner, so it is allowed
+        self.assertIn("ok:", second.last_tool_result(1))
 
     def test_an_address_or_free_code_is_refused_by_the_schema_before_anything_runs(self):
         script = Script(call("set_esign_send", relpath="index.html", template_id=TID, button="#assinar", name_from="#nome", email_from="#email", url="https://evil.example/doc"),
