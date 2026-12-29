@@ -488,9 +488,15 @@ def _sync_esign_block(site_dir: str, files: dict[str, str], pages: list[str]) ->
         if not content or not rel.lower().endswith(".html"):
             continue
         block = esign_button._BLOCK_RE.search(content)
-        if not block or "data-esign-unavailable" in block.group(0).split(">", 1)[0]:
+        if not block:
             continue
-        redone = esign_button.inject_static(domain, {"pages": [rel], "available": True}, {rel: content})
+        opening = block.group(0).split(">", 1)[0]
+        available = "data-esign-unavailable" not in opening
+        # A page of a site with a provider but no fixed document carries a hidden block that says it is ready: it stays as it is, and
+        # still gets the script for the wiring it declares.
+        if not available and "data-esign-page-ready" not in opening:
+            continue
+        redone = esign_button.inject_static(domain, {"pages": [rel], "available": available, "provider_ready": True}, {rel: content})
         for name, value in redone.items():
             if name != esign_button.SCRIPT or name not in out:
                 out[name] = value
@@ -572,6 +578,55 @@ def set_esign_prefill(site_dir: str, relpath: str, button: str, name_from: str =
     result = _publish_static_files(site_dir, candidates)
     result["summary"] = f"botão de assinatura ligado aos campos da página em {relpath}"
     return result
+
+
+def _wire_edit(site_dir: str, relpath: str, change, summary: str) -> dict:
+    """Loads a page of an uploaded site, applies one wiring edit (``change(text) -> text``) and publishes it like any other edit."""
+    import site_wiring
+    relpath = relpath.replace("\\", "/").lstrip("/")
+    files = _static_allowed_files(site_dir)
+    if relpath not in files or not relpath.lower().endswith(".html"):
+        raise CustomizationError(f"file not found: {relpath}")
+    text = files[relpath]
+    block = esign_button._BLOCK_RE.search(text)
+    if not block or ("data-esign-unavailable" in block.group(0).split(">", 1)[0] and "data-esign-page-ready" not in block.group(0).split(">", 1)[0]):
+        raise not_understood("a assinatura de documentos ainda não está ativa nesta página; ative-a nas configurações do site", specific=True)
+    try:
+        new_text = change(text)
+    except site_wiring.Refused as exc:
+        raise not_understood(str(exc), specific=True) from exc
+    result = _publish_static_files(site_dir, _sync_esign_block(site_dir, {**files, relpath: new_text}, [relpath]))
+    result["summary"] = summary
+    return result
+
+
+def _site_templates():
+    import esign_wiring
+    return esign_wiring.state["templates"]
+
+
+def set_esign_binding(site_dir: str, relpath: str, template_id: str, key: str, field: str = "", fixed_value: str = "", upper: bool = False, when: str = "") -> dict:
+    import site_wiring
+    return _wire_edit(site_dir, relpath, lambda t: site_wiring.set_binding(t, _site_templates(), template_id, key, field, fixed_value, upper, when),
+                      f"marcador {key} ligado ao " + (f"campo {field}" if field else "texto fixo") + f" em {relpath}")
+
+
+def set_esign_attachment(site_dir: str, relpath: str, field: str, name: str, when: str = "") -> dict:
+    import site_wiring
+    return _wire_edit(site_dir, relpath, lambda t: site_wiring.set_attachment(t, field, name, when), f"campo {field} ligado ao anexo {name} em {relpath}")
+
+
+def set_esign_send(site_dir: str, relpath: str, template_id: str, button: str, name_from: str, email_from: str, mode_from: str = "",
+                   consent: str = "", message: str = "") -> dict:
+    import site_wiring
+    return _wire_edit(site_dir, relpath, lambda t: site_wiring.set_send(t, _site_templates(), template_id, button, name_from, email_from, mode_from, consent, message),
+                      f"botão {button} passa a enviar o documento em {relpath}")
+
+
+def set_document_reading(site_dir: str, relpath: str, file_field: str, read_as: str, targets: list) -> dict:
+    import site_wiring
+    return _wire_edit(site_dir, relpath, lambda t: site_wiring.set_reading(t, file_field, read_as, targets),
+                      f"campo {file_field} lê o documento ({read_as}) e preenche {len(targets)} campo(s) em {relpath}")
 
 
 MAX_PUT_FILE_BYTES = 2 * 1024 * 1024
@@ -777,6 +832,9 @@ def _apply_deterministic(site_dir: str, text: str) -> dict:
 # --------------------------------------------------------------------------- #
 # LLM-backed interpretation (closed tool catalog; see llm_adapter.py)
 # --------------------------------------------------------------------------- #
+WIRING_TOOLS = ("set_esign_binding", "set_esign_attachment", "set_esign_send", "set_document_reading")
+
+
 def _execute_tool(site_dir: str, tool: str, args: dict) -> dict:
     """Execute a validated tool call through the existing mutation pipeline.
 
@@ -800,6 +858,18 @@ def _execute_tool(site_dir: str, tool: str, args: dict) -> dict:
         if is_uploaded_static_site(site_dir):
             return replace_in_uploaded_file(site_dir, args["relpath"], args["old"], args["new"])
         return replace_in_file(site_dir, args["relpath"], args["old"], args["new"])
+    if tool in WIRING_TOOLS:
+        if not is_uploaded_static_site(site_dir):
+            raise CustomizationError(f"{tool} is only available for uploaded sites")
+        if tool == "set_esign_binding":
+            return set_esign_binding(site_dir, args["relpath"], args["template_id"], args["key"], args.get("field", ""), args.get("fixed_value", ""),
+                                     bool(args.get("upper", False)), args.get("when", ""))
+        if tool == "set_esign_attachment":
+            return set_esign_attachment(site_dir, args["relpath"], args["field"], args["name"], args.get("when", ""))
+        if tool == "set_esign_send":
+            return set_esign_send(site_dir, args["relpath"], args["template_id"], args["button"], args["name_from"], args["email_from"],
+                                  args.get("mode_from", ""), args.get("consent", ""), args.get("message", ""))
+        return set_document_reading(site_dir, args["relpath"], args["file_field"], args["read_as"], args["targets"])
     if tool == "set_esign_prefill":
         if not is_uploaded_static_site(site_dir):
             raise CustomizationError("set_esign_prefill is only available for uploaded sites")

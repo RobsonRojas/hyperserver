@@ -642,6 +642,24 @@ pode responder por uma função com os campos do tipo, então o que o documento 
   preencher. O `esign-wire.js` acrescenta sozinho o aviso e a caixa de concordância (a leitura só começa depois dela), preenche apenas campo
   vazio que o visitante não digitou e destaca o que preencheu. Provedores de teste: `LLM_ANTHROPIC_BASE_URL`, `LLM_GEMINI_BASE_URL`.
 
+## Edição por IA que liga a página ao modelo de documento
+
+No laço do agente (sites enviados com assinatura ativa) o modelo ganhou, além de `replace_in_file`, `insert_in_file` e `set_esign_prefill`:
+- **Leitura:** `outline_file` (resumo de um arquivo grande: formulários, campos, botões, scripts com tamanho, atributos `data-esign-*`, tudo com a
+  linha) e `read_lines` (faixa de até 80 linhas, 4000 caracteres, linhas enormes cortadas).
+- **Ligação** (declaram atributos, nunca código nem endereço; ver `ai-landing-engine/site_wiring.py`): `set_esign_binding` (campo ou texto fixo
+  → marcador), `set_esign_attachment`, `set_document_reading` e `set_esign_send`. Argumentos fechados: o `template_id` precisa existir no
+  site, os seletores precisam existir na página, e um campo extra (por exemplo `url`) é recusado pelo esquema.
+- **Inventário:** `esign.templates` (id, nome e marcadores com rótulo, tipo e obrigatoriedade), `esign.wiring` (o que cada página já liga, os
+  campos de arquivo e `open`, o que falta) e `esign.document_reading` (tipos e dados lidos). Vem da borda: `--esign-templates` em cada pedido de IA.
+- **Resposta de cada ligação:** o que AINDA falta, calculado pela verificação do bloco 2, não pelo modelo; `finish` com a ligação aberta volta
+  ao modelo (ver "Verificação da ligação da página").
+- **Orçamento da tarefa composta:** os limites comuns (`LLM_AGENT_MAX_STEPS` 12, `LLM_AGENT_MAX_USD` 0,15, `LLM_AGENT_MAX_SECONDS` 100) valem até
+  a primeira ligação; depois valem `LLM_AGENT_WIRING_MAX_STEPS` (24, máx. 40), `LLM_AGENT_WIRING_MAX_USD` (0,40) e `LLM_AGENT_WIRING_MAX_SECONDS`
+  (200), nunca menores que os comuns. Os passos seguintes entram no log de uso com `"task": "wiring"`. Ao esgotar, nada é gravado e a mensagem
+  diz quantas ligações foram feitas e o que faltava, para o dono dividir o pedido.
+- A IA continua **desligada em produção** (`LLM_ENABLED=false`); estas ferramentas só valem quando ela for religada (bloco 7).
+
 ## Automações da assinatura (e-mail, etapa da ficha, próximo passo, lembretes)
 
 O dono configura no CRM (Assinatura > Automações da assinatura): ao assinar, recusar ou expirar, avisar por e-mail (assinante e/ou escritório),

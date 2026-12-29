@@ -40,7 +40,8 @@ MAX_PREVIEW_FILES = 10
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
 
 TEMPLATE_EDITS = ("change_header_color", "change_header_text", "set_text", "update_item", "add_menu_entry", "remove_menu_entry", "replace_in_file")
-UPLOADED_EDITS = ("replace_in_file", "insert_in_file", "set_esign_prefill")
+WIRING_EDITS = ("set_esign_binding", "set_esign_attachment", "set_esign_send", "set_document_reading")
+UPLOADED_EDITS = ("replace_in_file", "insert_in_file", "set_esign_prefill") + WIRING_EDITS
 
 READ_TOOLS = {
     "search_in_files": {
@@ -68,6 +69,21 @@ READ_TOOLS = {
         },
     },
 }
+
+READ_TOOLS["outline_file"] = {
+    "description": "Resumo de UM arquivo grande, sem ler o texto todo: tamanho, numero de linhas, formularios, campos (id, name, tipo), botoes, blocos <script> (com o tamanho de cada um) e os atributos data-esign-* ja existentes, cada um com a linha. So le. Use antes de editar uma pagina com mais de alguns KB; depois leia o que interessa com `read_lines`.",
+    "schema": {"type": "object", "required": ["file"], "properties": {"file": {"type": "string"}}, "additionalProperties": False},
+}
+READ_TOOLS["read_lines"] = {
+    "description": "Le uma faixa de linhas de um arquivo (numeradas a partir de 1; ate 80 linhas e 4000 caracteres por chamada; linhas enormes, como dados em base64, vem cortadas). So le. Use os numeros de linha de `outline_file` ou `search_in_files`.",
+    "schema": {"type": "object", "required": ["file", "from_line"],
+               "properties": {"file": {"type": "string"}, "from_line": {"type": "integer", "minimum": 1},
+                              "to_line": {"type": "integer", "minimum": 1}},
+               "additionalProperties": False},
+}
+MAX_READ_LINES = 80
+LONG_LINE = 400
+OUTLINE_CAPS = {"fields": 40, "buttons": 20, "scripts": 15, "esign": 40, "forms": 10}
 
 CONTROL_TOOLS = {
     "ask_user": {
@@ -102,7 +118,14 @@ Voce trabalha em um ciclo curto, com poucos passos:
 - Prefira trocas CURTAS, de uma linha so (por exemplo `payload.x=await f();`), a copiar um bloco de varias linhas: quebras de linha e recuos sao a principal causa de `old` que nao confere. Para acrescentar campos a um objeto ou a uma sequencia de comandos, troque a linha que voce ja leu por ela mesma seguida do que falta.
 - Leia trechos grandes de uma vez (1500 caracteres ou mais) em vez de varios pequenos que se sobrepoem: voce tem poucos passos. Uma busca ja devolve o codigo em volta dos primeiros resultados; nao leia de novo o que ela mostrou.
 - Nomes de variaveis, constantes, ids e funcoes citados pelo usuario ficam no codigo, muitas vezes dentro de `<script>`: procure-os com `search_in_files` ANTES de concluir que nao existem. Nunca diga que nao tem acesso ao codigo: voce tem, com `search_in_files` e `read_range`.
-- Use `noop` com um motivo curto so quando o pedido nao puder ser atendido."""
+- Use `noop` com um motivo curto so quando o pedido nao puder ser atendido.
+
+Paginas que geram e enviam um documento (procuracao, contrato, termo) para assinar:
+- Se o inventario traz `esign.templates` (modelos do site), NAO escreva codigo de envio, de Word ou de leitura de arquivo: a plataforma ja faz isso. Voce so DECLARA as ligacoes, nesta ordem, com as ferramentas `set_esign_binding` (campo da pagina ou texto fixo -> marcador do modelo; uma chamada por marcador), `set_esign_attachment` (campo de arquivo -> anexo da ficha), `set_document_reading` (opcional: ler CNH, CRLV, cartao CNPJ ou QSA e preencher campos) e, por ultimo, `set_esign_send` (o botao que envia). Copie `template_id`, os marcadores e os campos EXATAMENTE de `esign.templates` e `page_fields`; `esign.wiring` mostra o que ja esta ligado e `open` o que falta.
+- Se a pagina nao tem o campo de um marcador obrigatorio, acrescente o campo com `insert_in_file` (um `<input id=...>` com rotulo) ANTES de liga-lo; se nao souber o valor de um marcador (ex. quem e o procurador), pergunte ao dono com `ask_user` ou use `fixed_value` se ele disse o texto.
+- Cada ferramenta de ligacao responde o que AINDA falta. So chame `finish` quando a resposta disser que a ligacao esta completa; se `finish` vier cedo demais, voce recebe a lista do que falta e continua.
+- Em paginas grandes (muitos KB), use `outline_file` para ver formularios, campos, botoes e scripts com a linha de cada um, e `read_lines` para ler so o trecho que interessa, em vez de varrer o arquivo.
+- Nunca informe enderecos: o envio vai sempre para o site. Nunca escreva marcadores entre chaves duplas no codigo da pagina. A leitura de documentos so funciona depois que o dono a liga no painel: se voce usou `set_document_reading`, diga isso no resumo de `finish`."""
 
 
 # --------------------------------------------------------------------------- #
@@ -112,25 +135,29 @@ def enabled() -> bool:
     return os.environ.get("LLM_AGENT_LOOP", "true").strip().lower() not in ("false", "0", "off", "no")
 
 
-def max_steps() -> int:
+def _number(name: str, default: float, low: float, high: float) -> float:
     try:
-        return max(1, min(20, int(os.environ.get("LLM_AGENT_MAX_STEPS", "12"))))
+        return max(low, min(high, float(os.environ.get(name, default))))
     except ValueError:
-        return 12
+        return default
 
 
-def max_usd() -> float:
-    try:
-        return max(0.001, float(os.environ.get("LLM_AGENT_MAX_USD", "0.15")))
-    except ValueError:
-        return 0.15
+# A request that wires a page to a document (model, fields, attachments, button) needs more turns than a text swap. It starts with the
+# ordinary limits and moves to the larger ones when the model makes its first wiring edit; the larger limits are never lower than the
+# ordinary ones. Both are set in the environment (openspec: ai-edit-reaches-desmultado-quality).
+def max_steps(composite: bool = False) -> int:
+    ordinary = int(_number("LLM_AGENT_MAX_STEPS", 12, 1, 20))
+    return max(ordinary, int(_number("LLM_AGENT_WIRING_MAX_STEPS", 24, 1, 40))) if composite else ordinary
 
 
-def max_seconds() -> float:
-    try:
-        return max(5.0, float(os.environ.get("LLM_AGENT_MAX_SECONDS", "100")))
-    except ValueError:
-        return 100.0
+def max_usd(composite: bool = False) -> float:
+    ordinary = _number("LLM_AGENT_MAX_USD", 0.15, 0.001, 100)
+    return max(ordinary, _number("LLM_AGENT_WIRING_MAX_USD", 0.40, 0.001, 100)) if composite else ordinary
+
+
+def max_seconds(composite: bool = False) -> float:
+    ordinary = _number("LLM_AGENT_MAX_SECONDS", 100, 5, 3600)
+    return max(ordinary, _number("LLM_AGENT_WIRING_MAX_SECONDS", 200, 5, 3600)) if composite else ordinary
 
 
 def _output_root(site_dir: str) -> str:
@@ -418,6 +445,95 @@ def tool_read(site_dir: str, args: dict) -> str:
                        "text": text[start:start + length]}, ensure_ascii=False)
 
 
+_OUTLINE_TAG_RE = re.compile(r"<(form|input|select|textarea|button|a|script)\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>", re.I)
+_OUTLINE_ATTR_RE = re.compile(r"""([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+
+
+def _line_starts(text: str) -> list[int]:
+    starts = [0]
+    for m in re.finditer("\n", text):
+        starts.append(m.end())
+    return starts
+
+
+def _line_of(starts: list[int], pos: int) -> int:
+    import bisect
+    return bisect.bisect_right(starts, pos)
+
+
+def tool_outline(site_dir: str, args: dict) -> str:
+    rel = str(args.get("file") or "")
+    files = _readable(site_dir)
+    if rel not in files:
+        return f"erro: arquivo {rel!r} não encontrado; arquivos: {sorted(files)}"
+    text = files[rel]
+    starts = _line_starts(text)
+    out: dict = {"file": rel, "chars": len(text), "lines": len(starts)}
+    longest = max((len(l) for l in text.split("\n")), default=0)
+    if longest > 20000:
+        out["note"] = f"há linhas enormes (a maior tem {longest} caracteres), provavelmente dados embutidos; `read_lines` as corta"
+    if not rel.lower().endswith(".html"):
+        return json.dumps(out, ensure_ascii=False)
+    forms, fields, buttons, scripts, esign = [], [], [], [], []
+    for m in _OUTLINE_TAG_RE.finditer(text):
+        tag, raw = m.group(1).lower(), m.group(2)
+        attrs = {a.group(1).lower(): next(g for g in a.groups()[1:] if g is not None) for a in _OUTLINE_ATTR_RE.finditer(raw)}
+        line = _line_of(starts, m.start())
+        if tag == "script":
+            end = text.lower().find("</script>", m.end())
+            size = (end if end >= 0 else len(text)) - m.end()
+            scripts.append({"line": line, "src": attrs.get("src", "")[:60], "chars": size})
+            continue
+        if tag == "form":
+            forms.append({"line": line, "id": attrs.get("id", "")})
+        elif tag in ("input", "select", "textarea"):
+            if attrs.get("type", "text").lower() not in ("hidden", "submit", "button", "reset", "image"):
+                fields.append({"line": line, "tag": tag, "id": attrs.get("id", ""), "name": attrs.get("name", ""), "type": attrs.get("type", tag)})
+        elif tag in ("button", "a") and (tag == "button" or "btn" in attrs.get("class", "").split()):
+            shown = " ".join(re.sub(r"<[^>]*>", "", text[m.end():m.end() + 160].split("</")[0]).split())[:40]
+            buttons.append({"line": line, "id": attrs.get("id", ""), "text": shown})
+        marks = {k: v[:60] for k, v in attrs.items() if k.startswith("data-esign-")}
+        if marks:
+            esign.append({"line": line, "tag": tag, "id": attrs.get("id", ""), **marks})
+    for name, items in (("forms", forms), ("fields", fields), ("buttons", buttons), ("scripts", scripts), ("esign", esign)):
+        out[name] = items[:OUTLINE_CAPS[name]]
+        if len(items) > OUTLINE_CAPS[name]:
+            out[name + "_more"] = len(items) - OUTLINE_CAPS[name]
+    result = json.dumps(out, ensure_ascii=False)
+    while len(result) > MAX_TOOL_RESULT - 200 and any(out.get(k) for k in ("esign", "buttons", "fields")):   # a very long page: drop the tail of the longest list
+        longest_key = max(("esign", "buttons", "fields"), key=lambda k: len(out.get(k) or []))
+        out[longest_key] = out[longest_key][:max(1, len(out[longest_key]) // 2)]
+        out["truncated"] = True
+        result = json.dumps(out, ensure_ascii=False)
+    return result
+
+
+def tool_read_lines(site_dir: str, args: dict) -> str:
+    rel = str(args.get("file") or "")
+    files = _readable(site_dir)
+    if rel not in files:
+        return f"erro: arquivo {rel!r} não encontrado; arquivos: {sorted(files)}"
+    lines = files[rel].split("\n")
+    first = max(1, int(args.get("from_line") or 1))
+    last = int(args.get("to_line") or first + 39)
+    if first > len(lines):
+        return f"erro: o arquivo tem {len(lines)} linhas"
+    last = min(last, first + MAX_READ_LINES - 1, len(lines))
+    if last < first:
+        return "erro: to_line deve ser maior ou igual a from_line"
+    shown, used = [], 0
+    for number in range(first, last + 1):
+        line = lines[number - 1]
+        if len(line) > LONG_LINE:
+            line = line[:LONG_LINE] + f" […+{len(line) - LONG_LINE} caracteres]"
+        if used + len(line) > MAX_READ_CHARS and shown:
+            last = number - 1
+            break
+        used += len(line)
+        shown.append(f"{number}: {line}")
+    return json.dumps({"file": rel, "from_line": first, "to_line": first + len(shown) - 1, "total_lines": len(lines), "text": "\n".join(shown)}, ensure_ascii=False)
+
+
 # --------------------------------------------------------------------------- #
 # One model turn (Anthropic, multi-turn tool use)
 # --------------------------------------------------------------------------- #
@@ -648,17 +764,18 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
 
     tools = _tools_for(kind)
     edit_names = set(UPLOADED_EDITS if kind == "uploaded-static" else TEMPLATE_EDITS)
-    limit_usd = max_usd()
     hash_id = hashlib.sha256(session["domain"].encode()).hexdigest()[:12]
     steps_here = 0
-    deadline = time.monotonic() + max_seconds()
+    began = time.monotonic()
     while True:
+        composite = bool(session.get("wiring"))
+        deadline = began + max_seconds(composite)
         if time.monotonic() > deadline:
-            raise _error("o pedido demorou demais; tente de novo ou divida-o em partes menores")
-        if steps_here >= max_steps():
-            raise _error("o pedido ficou grande demais para uma vez só; divida-o em partes menores")
-        if session["cost"] >= limit_usd:
-            raise _error("o pedido passou do limite de custo por alteração; divida-o em partes menores")
+            raise _limit_error("o pedido demorou demais; tente de novo ou divida-o em partes menores", site_dir, copy, session)
+        if steps_here >= max_steps(composite):
+            raise _limit_error("o pedido ficou grande demais para uma vez só; divida-o em partes menores", site_dir, copy, session)
+        if session["cost"] >= max_usd(composite):
+            raise _limit_error("o pedido passou do limite de custo por alteração; divida-o em partes menores", site_dir, copy, session)
         over, reason = llm_adapter.budget_exceeded()
         if over:
             raise llm_adapter.LLMUnavailable(reason, "budget")
@@ -672,11 +789,13 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
         llm_adapter._record_spend(cost)
         text, call = turn["text"], turn["call"]
         name = call["name"] if call else None
+        if name in WIRING_EDITS and not session.get("wiring"):
+            session["wiring"] = True   # a composite task from here on: the larger limits apply (see max_steps)
         llm_adapter._log_usage({
             "ts": time.time(), "site_hash": hash_id, "path": "agent-loop", "provider": pcfg["provider"], "model": pcfg["model"],
             "tool": name, "ok": True, "error": None, "latency_ms": int((time.monotonic() - started) * 1000),
             "tokens_in": tokens_in, "tokens_out": tokens_out, "cost_estimate_usd": cost, "retry_count": 0,
-            "schema_reject": False, "step": session["steps"],
+            "schema_reject": False, "step": session["steps"], **({"task": "wiring"} if session.get("wiring") else {}),
         })
         if call is None:
             if session["edits"]:
@@ -692,12 +811,16 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
         except llm_adapter.LLMInterpretError as exc:
             session["messages"].append(_tool_result(call, f"erro: argumentos inválidos ({exc})", True))
             continue
-        if name in ("search_in_files", "read_range"):
+        if name in ("search_in_files", "read_range", "outline_file", "read_lines"):
             session["explored"] = True
         if name == "search_in_files":
             session["messages"].append(_tool_result(call, tool_search(copy, args)))
         elif name == "read_range":
             session["messages"].append(_tool_result(call, tool_read(copy, args)))
+        elif name == "outline_file":
+            session["messages"].append(_tool_result(call, tool_outline(copy, args)))
+        elif name == "read_lines":
+            session["messages"].append(_tool_result(call, tool_read_lines(copy, args)))
         elif name == "ask_user":
             session["status"] = "question"
             session["pending"] = {"call": call, "question": args["question"], "options": args["options"]}
@@ -742,7 +865,11 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
                 continue
             _add_hunks(session, diff_files(before_files, _visible_files(copy)))
             session["edits"].append({"tool": name, "args": args})
-            session["messages"].append(_tool_result(call, f"ok: {applied.get('summary', 'alterado')}"))
+            note = ""
+            if name in WIRING_EDITS:   # what is still open, worked out by the check and not by the model's own bookkeeping
+                still = _wiring_open(site_dir, copy)
+                note = (" Ainda falta: " + "; ".join(still[:6]) + ".") if still else " A ligação do documento está completa."
+            session["messages"].append(_tool_result(call, f"ok: {applied.get('summary', 'alterado')}.{note}"))
         else:   # pragma: no cover - the catalog is closed
             session["messages"].append(_tool_result(call, "erro: ferramenta indisponível", True))
 
@@ -754,6 +881,16 @@ def _validate_local(name: str, args: dict) -> None:
         jsonschema.validate(instance=args, schema=spec["schema"])
     except jsonschema.exceptions.ValidationError as exc:
         raise llm_adapter.LLMInterpretError(exc.message) from exc
+
+
+def _limit_error(message: str, site_dir: str, copy: str, session: dict):
+    """The request ran out of steps, time or money. Nothing is saved (the working copy is dropped); for a wiring task the owner is told what
+    was reached and what was still missing, so the request can be split instead of repeated blindly."""
+    if session.get("wiring"):
+        done = [e["tool"] for e in session["edits"]]
+        still = _wiring_open(site_dir, copy)
+        message += f" Nada foi gravado. Até aqui: {len(done)} ligação(ões) feita(s)" + ((", faltava: " + "; ".join(still[:4])) if still else ", sem pendências conhecidas") + "."
+    return _error(message)
 
 
 def _wiring_open(site_dir: str, copy: str) -> list[str]:

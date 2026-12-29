@@ -93,6 +93,7 @@ class TestToolCatalog(EnvBase):
             {
                 "change_header_color", "change_header_text", "set_text", "update_item",
                 "add_menu_entry", "remove_menu_entry", "replace_in_file", "insert_in_file", "set_esign_prefill", "noop",
+                "set_esign_binding", "set_esign_attachment", "set_esign_send", "set_document_reading",
             },
         )
 

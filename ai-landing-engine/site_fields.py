@@ -123,7 +123,7 @@ def _collect(source: str) -> _Collector:
 _ENDPOINT_VAR_RE = re.compile(r"""\b([A-Z0-9_]*(?:WEBHOOK|ENDPOINT)[A-Z0-9_]*)\s*=\s*(["'])(.{0,2000}?)\2""")
 
 
-def esign_context(files: dict[str, str], domain: str = "", provider_ready: bool | None = None) -> dict:
+def esign_context(files: dict[str, str], domain: str = "", provider_ready: bool | None = None, templates: list | None = None) -> dict:
     """``{"esign": {...}, "page_fields": [...]}`` for the pages of an uploaded site that carry the platform's signature block, or ``{}``.
 
     ``provider_ready`` says whether a signature provider is set up (the block is active, or hidden-and-ready: no fixed document, but the
@@ -179,4 +179,15 @@ def esign_context(files: dict[str, str], domain: str = "", provider_ready: bool 
         info["page_uses_endpoint"] = uses_endpoint
         if page_webhook:
             info["page_webhook"] = page_webhook
+    if templates is not None:
+        # The site's document templates and what the pages already wire to them (openspec: ai-edit-reaches-desmultado-quality): the marker
+        # names and the ids the wiring tools need, so the model copies them instead of guessing.
+        import esign_wiring
+        from document_reader import TYPES as READ_TYPES
+        info["templates"] = [{"id": t.get("id"), "name": t.get("name", "")[:60],
+                              "fields": [{k: f.get(k) for k in ("key", "label", "type", "required", "applies") if f.get(k) not in (None, "")} for f in (t.get("fields") or [])[:40]]}
+                             for t in templates[:6] if isinstance(t, dict)]
+        info["wiring"] = esign_wiring.describe(files, templates)
+        info["document_reading"] = {"types": {k: list(v[1]) for k, v in READ_TYPES.items()},
+                                    "note": "a leitura precisa ser ligada pelo dono no painel (aba Assinatura); a página so declara de onde cada dado vem"}
     return {"esign": info, "page_fields": fields[:MAX_FIELDS]}

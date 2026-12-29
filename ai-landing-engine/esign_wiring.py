@@ -107,12 +107,21 @@ def _page_problems(rel, page, templates):
     p = []
     where = f"{rel}: "
     if len(page.sends) != 1:
-        return [where + ("falta o botão que envia o documento (data-esign-send)" if not page.sends else f"há {len(page.sends)} botões de envio; deve haver só um")]
-    send = page.sends[0]["attrs"]
-    tid = send.get("data-esign-send", "")
-    template = templates.get(tid) if TEMPLATE_ID_RE.match(tid) else None
+        p.append(where + ("falta o botão que envia o documento (data-esign-send)" if not page.sends else f"há {len(page.sends)} botões de envio; deve haver só um"))
+    send = page.sends[0]["attrs"] if page.sends else {}
+    template = None
+    if page.sends:
+        tid = send.get("data-esign-send", "")
+        template = templates.get(tid) if TEMPLATE_ID_RE.match(tid) else None
+        if template is None:
+            p.append(where + "o botão de envio aponta para um modelo que não existe neste site")
+    elif len(templates) == 1:
+        template = next(iter(templates.values()))   # no button yet: with a single template on the site, the markers can already be checked against it
     if template is None:
-        return [where + "o botão de envio aponta para um modelo que não existe neste site"]
+        template = {"fields": []}
+        check_markers = False
+    else:
+        check_markers = True
     keys = {f["key"] for f in template.get("fields", []) if isinstance(f, dict) and isinstance(f.get("key"), str)}
     need = {f["key"] for f in template.get("fields", []) if isinstance(f, dict) and isinstance(f.get("key"), str) and f.get("required", True)}
     bound = set()
@@ -123,7 +132,7 @@ def _page_problems(rel, page, templates):
         if not KEY_RE.match(key):
             p.append(where + f"o marcador “{key[:40]}” não é válido (letras maiúsculas, números e _)")
             continue
-        if key not in keys:
+        if check_markers and key not in keys:
             p.append(where + f"o campo liga ao marcador {key}, que o modelo não tem")
             continue
         if b["type"] == "file":
@@ -137,7 +146,7 @@ def _page_problems(rel, page, templates):
         if "data-esign-when" in a and not WHEN_RE.match(a["data-esign-when"]):
             p.append(where + f"data-esign-when de {key} não é válido")
         bound.add(key)
-    for key in sorted(need - bound):
+    for key in sorted(need - bound) if check_markers else []:
         p.append(where + f"o marcador {key} do modelo está sem campo e sem valor fixo")
     for r in page.readers:
         kind = r["attrs"].get("data-esign-read-as", "")
@@ -169,6 +178,8 @@ def _page_problems(rel, page, templates):
         elif "data-esign-when" in a and not WHEN_RE.match(a["data-esign-when"]):
             p.append(where + f"data-esign-when do anexo {name} não é válido")
         seen.add(name)
+    if not page.sends:
+        return p
     mode_from = send.get("data-esign-mode-from", "")
     if mode_from:
         p.extend(where + x for x in _selector_problems(mode_from, page, "o campo que diz o modo da página"))
@@ -207,3 +218,69 @@ def new_problems(before, after):
     """The problems of ``after`` that ``before`` did not have: an edit is only refused for what it broke, not for what was already so."""
     known = set(before.get("problems", []))
     return [p for p in after.get("problems", []) if p not in known]
+
+
+def _field_ref(item):
+    return "#" + item["id"] if item["id"] else f"[name={item['name']}]" if item["name"] else ""
+
+
+def describe(files, templates=None):
+    """What the pages already declare, for the AI's inventory: per page the bindings, attachments, readers, send button, every file field
+    (wired or not), and what is still open. Short on purpose: it goes into the prompt."""
+    pages = {}
+    for rel in sorted(files):
+        if not rel.lower().endswith(".html"):
+            continue
+        source = mask_platform_block(files[rel] or "")
+        if "<input" not in source.lower() and "data-esign-" not in source:
+            continue
+        page = _parse(source)
+        info = {}
+        if page.binds:
+            info["bindings"] = [{k: v for k, v in {"field": "(texto fixo)" if b["attrs"].get("data-esign-value") else _field_ref(b), "key": b["attrs"].get("data-esign-bind", ""),
+                                                   "upper": b["attrs"].get("data-esign-case") == "upper" or None, "when": b["attrs"].get("data-esign-when") or None}.items() if v}
+                                for b in page.binds[:60]]
+        if page.attaches:
+            info["attachments"] = [{k: v for k, v in {"field": _field_ref(f), "name": f["attrs"].get("data-esign-attach", ""), "when": f["attrs"].get("data-esign-when") or None}.items() if v}
+                                   for f in page.attaches[:10]]
+        if page.sends:
+            a = page.sends[0]["attrs"]
+            info["send"] = {k: v for k, v in {"button": ("#" + page.sends[0]["id"]) if page.sends[0]["id"] else "", "template_id": a.get("data-esign-send", ""),
+                                              "name_from": a.get("data-esign-name-from", ""), "email_from": a.get("data-esign-email-from", ""),
+                                              "mode_from": a.get("data-esign-mode-from", "")}.items() if v}
+        if page.readers:
+            info["readers"] = [{"field": _field_ref(r), "reads_as": r["attrs"].get("data-esign-read-as", "")} for r in page.readers[:6]]
+        files_here = [x for x in _file_inputs(source)]
+        if files_here:
+            info["file_fields"] = files_here[:10]
+        if info:
+            pages[rel] = info
+    out = {"pages": pages}
+    if templates is not None:
+        result = verify(files, templates)
+        out["open"] = result["problems"][:8]
+    return out
+
+
+def _file_inputs(source):
+    page = _FileFinder()
+    try:
+        page.feed(source)
+        page.close()
+    except Exception:
+        pass
+    return page.found
+
+
+class _FileFinder(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found = []
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if tag == "input" and a.get("type", "").lower() == "file" and (a.get("id") or a.get("name")):
+            self.found.append({"field": "#" + a["id"] if a.get("id") else f"[name={a['name']}]", "attach": a.get("data-esign-attach", "") or None, "reads_as": a.get("data-esign-read-as", "") or None,
+                               "required": "required" in a or None})
+
+    handle_startendtag = handle_starttag

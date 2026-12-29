@@ -229,6 +229,43 @@ class AgentLoopEdge(PlanTestBase):
         self.assertEqual(status, 422, data)
         self.assertNotIn("data-esign-bind", self.page(domain))
 
+    def test_10_the_model_is_given_the_templates_and_the_new_tools_through_the_edge(self):
+        token, _ = self.account()
+        domain = self.uploaded(token, self.WIRING_HTML)
+        tid = self.add_template(domain)
+        self.make_signature_ready(domain)
+        FakeAnthropic.script = [("outline_file", {"file": "index.html"}), ("noop", {"reason": "so queria ver"})]
+        self.agent(token, "", {"domain": domain, "instruction": "ligue o formulario ao modelo de procuracao"})
+        first = FakeAnthropic.seen[0]
+        text = json.dumps(first, ensure_ascii=False)
+        self.assertIn(tid, text)                                                    # the template id the tools need
+        self.assertIn("Procuracao", text)
+        self.assertIn("CPF", text)                                                  # the markers of the template
+        names = [t["name"] for t in first["tools"]]
+        for tool in ("outline_file", "read_lines", "set_esign_binding", "set_esign_attachment", "set_esign_send", "set_document_reading"):
+            self.assertIn(tool, names)
+        self.assertNotIn("steal", text)
+
+    def make_signature_ready(self, domain):
+        """A provider row (only its existence matters to the AI's inventory) and a page that carries the platform's hidden-and-ready block."""
+        import sqlite3
+        import sys
+        conn = sqlite3.connect(os.path.join(self.workdir, "hosting_admin.sqlite"))
+        try:
+            conn.execute("INSERT OR REPLACE INTO esign_providers (site_domain, provider, env, creds, pages, updated_epoch) VALUES (?,?,?,?,?,?)",
+                         (domain, "zapsign", "sandbox", b"x", '["index.html"]', 1))
+            conn.commit()
+        finally:
+            conn.close()
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ai-landing-engine"))
+        import esign_button
+        path = os.path.join(OUTPUT, domain, "index.html")
+        with open(path, encoding="utf-8") as fh:
+            html = fh.read()
+        out = esign_button.inject_static(domain, {"pages": ["index.html"], "available": False, "provider_ready": True}, {"index.html": html})
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(out["index.html"])
+
 
 if __name__ == "__main__":
     unittest.main()

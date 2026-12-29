@@ -176,6 +176,76 @@ TOOL_SPECS: dict[str, dict] = {
             "additionalProperties": False,
         },
     },
+    "set_esign_binding": {
+        "description": "Em site enviado com modelo de documento: liga um campo da pagina (ou um texto fixo) a um marcador do modelo, para o Word sair preenchido. Veja `esign.templates` (marcadores) e `page_fields` (campos). Para um texto fixo (ex. o nome do procurador) use `fixed_value` em vez de `field`.",
+        "schema": {
+            "type": "object",
+            "required": ["relpath", "template_id", "key"],
+            "properties": {
+                "relpath": {"type": "string", "description": "Pagina com a assinatura (`esign.pages`)"},
+                "template_id": {"type": "string", "maxLength": 32, "description": "O id do modelo, copiado de `esign.templates`"},
+                "key": {"type": "string", "maxLength": 40, "description": "O marcador do modelo, em maiusculas (ex. NOME)"},
+                "field": {"type": "string", "maxLength": 80, "description": "O campo da pagina: #id ou [name=x]"},
+                "fixed_value": {"type": "string", "maxLength": 200, "description": "Texto fixo de uma linha, no lugar de um campo"},
+                "upper": {"type": "boolean", "description": "Escrever o valor em maiusculas no documento"},
+                "when": {"type": "string", "maxLength": 20, "description": "So vale quando o modo da pagina e este (ex. pf ou pj)"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "set_esign_attachment": {
+        "description": "Em site enviado com assinatura: faz um campo de arquivo da pagina (input type=file) guardar o arquivo escolhido na ficha do CRM com um nome (ex. cnh, crlv). O arquivo nunca vai ao provedor de assinatura.",
+        "schema": {
+            "type": "object",
+            "required": ["relpath", "field", "name"],
+            "properties": {
+                "relpath": {"type": "string"},
+                "field": {"type": "string", "maxLength": 80, "description": "O campo de arquivo: #id ou [name=x]"},
+                "name": {"type": "string", "maxLength": 32, "description": "Nome do anexo, minusculas, numeros e _ (ex. cnh)"},
+                "when": {"type": "string", "maxLength": 20, "description": "So vale quando o modo da pagina e este (ex. pj)"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "set_esign_send": {
+        "description": "Em site enviado com modelo de documento: marca o botao da pagina que preenche o modelo com os campos, envia e abre a assinatura. So pode haver UM por pagina. O destino do envio e sempre o do proprio site: nao informe enderecos. Chame por ultimo, depois de ligar marcadores e anexos.",
+        "schema": {
+            "type": "object",
+            "required": ["relpath", "template_id", "button", "name_from", "email_from"],
+            "properties": {
+                "relpath": {"type": "string"},
+                "template_id": {"type": "string", "maxLength": 32},
+                "button": {"type": "string", "maxLength": 80, "description": "O botao: id com # (ex. #assinar) ou o texto visivel"},
+                "name_from": {"type": "string", "maxLength": 200, "description": "Campos do nome de quem assina (#id, separados por virgula)"},
+                "email_from": {"type": "string", "maxLength": 200, "description": "Campos do e-mail de quem assina (#id, separados por virgula)"},
+                "mode_from": {"type": "string", "maxLength": 80, "description": "O campo que diz o modo da pagina (ex. #tipo), se algo usa `when`"},
+                "consent": {"type": "string", "maxLength": 80, "description": "Caixa de autorizacao que o visitante deve marcar (#id), opcional"},
+                "message": {"type": "string", "maxLength": 80, "description": "Onde mostrar as mensagens (#id), opcional"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "set_document_reading": {
+        "description": "Em site enviado com assinatura: um campo de arquivo passa a ter o documento (cnh, crlv, cnpj ou qsa) lido pela plataforma, que preenche campos de texto da pagina. O dono precisa ligar a leitura no painel (diga isso no resumo). `targets` diz que dado vai em que campo.",
+        "schema": {
+            "type": "object",
+            "required": ["relpath", "file_field", "read_as", "targets"],
+            "properties": {
+                "relpath": {"type": "string"},
+                "file_field": {"type": "string", "maxLength": 80, "description": "O campo de arquivo: #id ou [name=x]"},
+                "read_as": {"type": "string", "enum": ["cnh", "crlv", "cnpj", "qsa"]},
+                "targets": {
+                    "type": "array", "minItems": 1, "maxItems": 30,
+                    "items": {
+                        "type": "object", "required": ["field", "from"],
+                        "properties": {"field": {"type": "string", "maxLength": 80}, "from": {"type": "string", "maxLength": 30, "description": "O dado lido (ver `document_reading.types`)"}},
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
     "insert_in_file": {
         "description": "Em site enviado, ACRESCENTA HTML, CSS ou JavaScript antes ou depois de um trecho que existe uma unica vez no arquivo. Use para comportamento novo; para trocar texto use replace_in_file.",
         "schema": {
@@ -430,7 +500,8 @@ def build_inventory(site_dir: str, instruction: str = "", esign_ready: bool | No
         context = site_locate.build_file_context({rel: text for rel, text in sources.items() if text}, instruction)
         # The signature facts come FIRST: they are small and decide what the model may do, and a smaller model loses what sits at the
         # end of a long prompt (the endpoint was there and was reported missing).
-        return {**site_fields.esign_context(sources, os.path.basename(os.path.realpath(site_dir)), esign_ready),
+        import esign_wiring
+        return {**site_fields.esign_context(sources, os.path.basename(os.path.realpath(site_dir)), esign_ready, esign_wiring.state["templates"]),
                 "template": None, "domain": None, "site": {}, "item_ids": [], "files": sorted(sources),
                 "file_heads": context["file_heads"], "excerpts": context["excerpts"], "text_map": context["text_map"]}
     meta = meta or {}

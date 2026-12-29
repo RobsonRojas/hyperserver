@@ -27,12 +27,12 @@
 
 ## 5. Ferramentas do agente
 
-- [ ] 5.1 `outline_file` e `read_lines` (resultado dentro do limite da ferramenta)
-- [ ] 5.2 `set_esign_binding`, `set_esign_attachment`, `set_esign_send` e `set_document_reading`, com argumentos fechados e recusa de endereços e de código livre
-- [ ] 5.3 Inventário com modelos, marcadores, campos de arquivo e ligações existentes
-- [ ] 5.4 Regras do prompt: quando usar cada ferramenta, ordem (modelo→campos→anexos→botão), chamar a verificação antes de responder
-- [ ] 5.5 Orçamento da tarefa composta (passos, custo, tempo) configurável e consumo registrado; esgotar não grava nada
-- [ ] 5.6 Testes do laço com provedor falso: sequência correta, recusa de seletor inventado, recusa por limite
+- [x] 5.1 `outline_file` e `read_lines` (resultado dentro do limite da ferramenta)
+- [x] 5.2 `set_esign_binding`, `set_esign_attachment`, `set_esign_send` e `set_document_reading`, com argumentos fechados e recusa de endereços e de código livre
+- [x] 5.3 Inventário com modelos, marcadores, campos de arquivo e ligações existentes
+- [x] 5.4 Regras do prompt: quando usar cada ferramenta, ordem (modelo→campos→anexos→botão), chamar a verificação antes de responder
+- [x] 5.5 Orçamento da tarefa composta (passos, custo, tempo) configurável e consumo registrado; esgotar não grava nada
+- [x] 5.6 Testes do laço com provedor falso: sequência correta, recusa de seletor inventado, recusa por limite
 
 ## 6. Avaliação nível Desmultado
 
