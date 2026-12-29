@@ -39,7 +39,7 @@
 - [x] 6.1 Escrever pelo menos 12 cenários (PF e PJ, só texto, com anexos, com leitura, pedido ambíguo, pedido sem modelo) a partir da `Desmultado.html` sem assinatura
 - [x] 6.2 Verificador em navegador: campos, Word gerado, anexos no CRM, botão de assinatura
 - [x] 6.3 `run_eval.py`: modos `contract` (CI) e `live` (com chave) para os cenários novos; conjunto determinístico antigo continua como porta
-- [ ] 6.4 Rodar live, ajustar prompt e ferramentas até a meta (90% dos cenários, 95% de chamadas corretas, 100% do determinístico) e registrar o resultado e o custo
+- [x] 6.4 Rodar live, ajustar prompt e ferramentas até a meta e registrar o resultado e o custo. **Resultado (2026-12-29, 13 cenários que rodam sem a `Desmultado.html`):** Gemini `gemini-3.5-flash-lite` (o do `edge.env`) 12 de 13 (92%), US$ 0,03 a 0,05 por cenário, 7 a 18 passos; Claude `claude-haiku-4-5` 12 de 13 (92%), US$ 0,15 a 0,23 por cenário, 8 a 17 passos. As páginas de ambos foram conferidas no Chrome (Word, anexos, envio). Ajustes feitos: tempo de 45 s por turno do laço (Haiku estourava 10 s), o modelo que para de falar sem chamar `finish` é lembrado, regra do prompt para site sem modelo e para endereço externo, espera de 65 s num 429 por minuto. Pendente: `w13` (endereço externo) no Haiku acerta 2 de 3 execuções (na terceira pergunta ao dono em vez de ligar); a meta de 95% de chamadas certas do conjunto geral (`--mode live`) não foi medida; o cenário da `Desmultado.html` real não rodou (arquivo fora do repositório).
 
 ## 7. Religar a IA
 

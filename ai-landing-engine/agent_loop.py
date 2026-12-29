@@ -122,9 +122,11 @@ Voce trabalha em um ciclo curto, com poucos passos:
 
 Paginas que geram e enviam um documento (procuracao, contrato, termo) para assinar:
 - Se o inventario traz `esign.templates` (modelos do site), NAO escreva codigo de envio, de Word ou de leitura de arquivo: a plataforma ja faz isso. Voce so DECLARA as ligacoes, nesta ordem, com as ferramentas `set_esign_binding` (campo da pagina ou texto fixo -> marcador do modelo; uma chamada por marcador), `set_esign_attachment` (campo de arquivo -> anexo da ficha), `set_document_reading` (opcional: ler CNH, CRLV, cartao CNPJ ou QSA e preencher campos) e, por ultimo, `set_esign_send` (o botao que envia). Copie `template_id`, os marcadores e os campos EXATAMENTE de `esign.templates` e `page_fields`; `esign.wiring` mostra o que ja esta ligado e `open` o que falta.
+- Se o pedido e gerar ou enviar um documento para assinar e `esign.templates` esta VAZIO (o site nao tem modelo) e a pagina nao monta sozinha um arquivo Word ou PDF de verdade, NAO escreva codigo que invente o documento nem que mande dados soltos ao endereco de assinatura: use `noop` dizendo que falta cadastrar o modelo do documento na aba Assinatura do painel. Se `esign.templates` tem VARIOS modelos e o pedido nao diz qual usar, pergunte com `ask_user` (as opcoes sao os nomes dos modelos).
 - Se a pagina nao tem o campo de um marcador obrigatorio, acrescente o campo com `insert_in_file` (um `<input id=...>` com rotulo) ANTES de liga-lo; se nao souber o valor de um marcador (ex. quem e o procurador), pergunte ao dono com `ask_user` ou use `fixed_value` se ele disse o texto.
 - Cada ferramenta de ligacao responde o que AINDA falta. So chame `finish` quando a resposta disser que a ligacao esta completa; se `finish` vier cedo demais, voce recebe a lista do que falta e continua.
 - Em paginas grandes (muitos KB), use `outline_file` para ver formularios, campos, botoes e scripts com a linha de cada um, e `read_lines` para ler so o trecho que interessa, em vez de varrer o arquivo.
+- Se o dono pedir para enviar o documento a um endereco externo (um site ou API de terceiros), NAO recuse o pedido todo: faca a ligacao normalmente, que envia para o proprio site, e diga no resumo de `finish` que o envio vai sempre para a plataforma e que o endereco pedido nao foi usado.
 - Nunca informe enderecos: o envio vai sempre para o site. Nunca escreva marcadores entre chaves duplas no codigo da pagina. A leitura de documentos so funciona depois que o dono a liga no painel: se voce usou `set_document_reading`, diga isso no resumo de `finish`."""
 
 
@@ -158,6 +160,12 @@ def max_usd(composite: bool = False) -> float:
 def max_seconds(composite: bool = False) -> float:
     ordinary = _number("LLM_AGENT_MAX_SECONDS", 100, 5, 3600)
     return max(ordinary, _number("LLM_AGENT_WIRING_MAX_SECONDS", 200, 5, 3600)) if composite else ordinary
+
+
+def turn_timeout() -> float:
+    """Seconds one model turn may take. The single-shot interpreter answers with one short call and 10 s is plenty; a turn of the loop carries
+    the whole catalog and the conversation, and a provider can need several times that (Haiku did, on the first turn of a big page)."""
+    return max(5.0, min(120.0, _number("LLM_AGENT_TURN_TIMEOUT_SECONDS", 45, 5, 120)))
 
 
 def _output_root(site_dir: str) -> str:
@@ -557,8 +565,9 @@ def _anthropic_messages(history: list[dict]) -> list[dict]:
             out.append({"role": "user", "content": m["text"]})
         elif m["role"] == "assistant":
             blocks = ([{"type": "text", "text": m["text"]}] if m.get("text") else [])
-            blocks.append({"type": "tool_use", "id": m["call"]["id"], "name": m["call"]["name"], "input": m["call"]["args"]})
-            out.append({"role": "assistant", "content": blocks})
+            if m.get("call"):
+                blocks.append({"type": "tool_use", "id": m["call"]["id"], "name": m["call"]["name"], "input": m["call"]["args"]})
+            out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": "..."}]})
         else:
             block = {"type": "tool_result", "tool_use_id": m["id"], "content": m["text"][:MAX_TOOL_RESULT]}
             if m.get("error"):
@@ -574,7 +583,8 @@ def _google_contents(history: list[dict]) -> list[dict]:
             out.append({"role": "user", "parts": [{"text": m["text"]}]})
         elif m["role"] == "assistant":
             # Gemini 3 wants its own function-call part back (it carries a thought signature), so the raw parts are replayed.
-            parts = m.get("raw") or ([{"text": m["text"]}] if m.get("text") else []) + [{"functionCall": {"name": m["call"]["name"], "args": m["call"]["args"]}}]
+            parts = m.get("raw") or ([{"text": m["text"]}] if m.get("text") else []) + ([{"functionCall": {"name": m["call"]["name"], "args": m["call"]["args"]}}] if m.get("call") else [])
+            parts = parts or [{"text": "..."}]
             out.append({"role": "model", "parts": parts})
         else:
             key = "error" if m.get("error") else "result"
@@ -595,7 +605,7 @@ def _turn_anthropic(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> 
     resp = llm_adapter._http_post(
         os.environ.get("LLM_ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/") + "/v1/messages",   # the override is for tests
         headers={"x-api-key": pcfg["key"], "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json_body=body, timeout=llm_adapter._timeout(),
+        json_body=body, timeout=turn_timeout(),
     )
     if resp.status_code >= 400:
         raise llm_adapter._http_failure("anthropic", resp.status_code)
@@ -622,7 +632,7 @@ def _turn_google(pcfg: dict, tools: dict[str, dict], history: list[dict]) -> dic
     resp = llm_adapter._http_post(
         f"{base}/v1beta/models/{pcfg['model']}:generateContent",
         headers={"x-goog-api-key": pcfg["key"], "content-type": "application/json"},   # the key goes in a header, never in the URL
-        json_body=body, timeout=llm_adapter._timeout(),
+        json_body=body, timeout=turn_timeout(),
     )
     if resp.status_code >= 400:
         raise llm_adapter._gemini_failure(resp)
@@ -799,6 +809,15 @@ def _drive(site_dir: str, copy: str, session: dict, pcfg: dict, kind: str, instr
         })
         if call is None:
             if session["edits"]:
+                # A model that stops talking instead of calling `finish` is held to the same rule: a wiring that is not closed is not finished.
+                open_problems = _wiring_open(site_dir, copy, bool(session.get("wiring"))) if session["edits"] else []
+                if open_problems and session.get("quiet_nudges", 0) < 3:
+                    session["quiet_nudges"] = session.get("quiet_nudges", 0) + 1
+                    session["messages"].append({"role": "assistant", "text": text or "", "call": None})
+                    session["messages"].append({"role": "user", "text": _wiring_message(open_problems)})
+                    continue
+                if open_problems:
+                    raise _limit_error("a ligação do documento não ficou completa", site_dir, copy, session)
                 return _finish(site_dir, copy, session, text)
             raise site_agent.noop_error(copy, instruction, {"reason": text})
         args = call["args"]

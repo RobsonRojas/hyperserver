@@ -98,6 +98,22 @@ class LoopBase(unittest.TestCase):
         return sorted(os.listdir(d)) if os.path.isdir(d) else []
 
 
+class TurnTimeout(LoopBase):
+    def test_a_turn_of_the_loop_gets_more_time_than_the_single_shot_interpreter(self):
+        seen = []
+        def post(url, *, headers, json_body, timeout):
+            seen.append(timeout)
+            return turn(("finish", {"summary": "x"}))
+        with mock.patch.object(llm_adapter, "_http_post", side_effect=post):
+            with self.assertRaises(site_agent.CustomizationError):
+                site_agent.apply_instruction(self.site, "faça algo")
+        self.assertEqual(seen[0], 45.0)
+        os.environ["LLM_AGENT_TURN_TIMEOUT_SECONDS"] = "20"
+        self.addCleanup(os.environ.pop, "LLM_AGENT_TURN_TIMEOUT_SECONDS", None)
+        self.assertEqual(agent_loop.turn_timeout(), 20.0)
+        self.assertEqual(llm_adapter._timeout(), 10.0)           # the interpreter keeps its own, shorter limit
+
+
 class ReadTools(LoopBase):
     def test_search_finds_text_inside_a_script_and_read_range_returns_the_surroundings(self):
         found = json.loads(agent_loop.tool_search(self.site, {"query": "sócio administrador"}))

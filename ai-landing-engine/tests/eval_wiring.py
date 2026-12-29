@@ -94,9 +94,9 @@ PDF = "pdf"
 
 SCENARIOS = [
     {"id": "w01-pf-texto", "template": ["procuracao-pf"], "page": page("Procuração", PF),
-     "instruction": "Faça o formulário gerar a procuração e enviar para assinar quando clicar em Assinar procuração. O procurador é sempre Joana Advogada.",
+     "instruction": "Faça o formulário gerar a procuração e enviar para assinar quando clicar em Assinar procuração. O procurador é sempre Joana Advogada. O nome do outorgante deve sair em letras maiúsculas na procuração.",
      "golden": PF_BINDS + [_fixed("PROCURADOR", "Joana Advogada"), _send()],
-     "expect": {"send": "@TEMPLATE", "signer": {"name": "#nome", "email": "#email"}, "bound": PF_EXPECT},
+     "expect": {"send": "@TEMPLATE", "signer": {"name": "#nome", "email": "#email"}, "bound": PF_EXPECT, "upper": ["NOME"]},
      "browser": {"values": PF_VALUES, "word": PF_WORD}},
     {"id": "w02-pf-anexos", "template": ["procuracao-pf"], "page": page("Procuração", PF + FILES2),
      "instruction": "Faça o formulário gerar a procuração e enviar para assinar. O procurador é sempre Joana Advogada. Guarde a CNH e o CRLV que o cliente enviar na ficha dele.",
@@ -332,6 +332,10 @@ def check(scenario: dict, site: Site, outcome: str = "applied") -> list[str]:
                 problems.append(f"o marcador {key} deveria ter o texto fixo {want[6:]!r}")
         elif want not in bound.get(key, []):
             problems.append(f"o marcador {key} deveria vir de {want}, veio de {bound.get(key) or 'nada'}")
+    for key in expect.get("upper", []):
+        found = [b for b in page_info.get("bindings", []) if b["key"] == key]
+        if not found or not found[0].get("upper"):
+            problems.append(f"o marcador {key} deveria sair em letras maiúsculas")
     for key, when in (expect.get("when") or {}).items():
         found = [b for b in page_info.get("bindings", []) if b["key"] == key]
         if not found or found[0].get("when") != when:
@@ -390,12 +394,29 @@ def run_live(scenario: dict, out_dir: str = "") -> dict:
     with Site(scenario) as site:
         result = {"id": scenario["id"], "ok": False, "problems": [], "steps": 0, "cost_usd": 0.0, "outcome": ""}
         try:
-            started = agent_loop.start(site.dir, scenario["instruction"], "uploaded-static", True)
-        except (site_agent.CustomizationError, llm_adapter.LLMUnavailable) as exc:
+            try:
+                started = agent_loop.start(site.dir, scenario["instruction"], "uploaded-static", True)
+            except llm_adapter.LLMUnavailable as exc:
+                if exc.reason != "server" or not os.environ.get("EVAL_WIRING_RATE_WAIT", "65"):   # a per-minute limit: wait for the minute to pass, once
+                    raise
+                import time
+                time.sleep(float(os.environ.get("EVAL_WIRING_RATE_WAIT", "65")))
+                started = agent_loop.start(site.dir, scenario["instruction"], "uploaded-static", True)
+        except llm_adapter.LLMUnavailable as exc:   # the AI could not answer (off, budget, provider down): not a refusal and never a pass
+            result["outcome"] = "unavailable"
+            result["detail"] = str(exc)[:160]
+            result["problems"] = ["a IA não respondeu: " + str(exc)[:120]]
+            return result
+        except site_agent.CustomizationError as exc:   # the AI said it could not (or the request did not close): a refusal, which some scenarios expect
             result["outcome"] = "refused"
             result["detail"] = str(exc)[:160]
             result["problems"] = check(scenario, site, "refused")
             result["ok"] = not result["problems"]
+            return result
+        except Exception as exc:   # noqa: BLE001 - anything else is a fault of the harness or the provider, never a pass and never a refusal
+            result["outcome"] = "error"
+            result["detail"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+            result["problems"] = ["erro inesperado: " + result["detail"]]
             return result
         result["steps"], result["cost_usd"] = started.get("steps", 0), started.get("cost_usd", 0.0)
         if started.get("status") == "question":
@@ -403,7 +424,14 @@ def run_live(scenario: dict, out_dir: str = "") -> dict:
             result["detail"] = "pergunta ao dono: " + str(started.get("question", ""))[:120]
             result["problems"] = check(scenario, site, "refused")
         else:
-            agent_loop.apply(site.dir, started["session"])
+            try:
+                agent_loop.apply(site.dir, started["session"])
+            except site_agent.CustomizationError as exc:   # the preview passed but the confirmation did not: that is a failure of the model, not of the harness
+                result["outcome"] = "refused"
+                result["detail"] = "a confirmação falhou: " + str(exc)[:160]
+                result["problems"] = ["a ligação não fechou ao confirmar: " + str(exc)[:160]]
+                result["ok"] = False
+                return result
             result["outcome"] = "applied"
             result["problems"] = check(scenario, site, "applied")
             if out_dir:

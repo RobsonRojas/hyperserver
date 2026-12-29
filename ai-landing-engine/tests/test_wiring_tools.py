@@ -371,6 +371,28 @@ class Loop(LoopBase):
         self.assertIn("#fantasma", script.last_tool_result(1))
         self.assertTrue(script.calls[1]["messages"][-1]["content"][0].get("is_error"))
 
+    def test_a_model_that_stops_talking_instead_of_calling_finish_is_held_to_the_same_rule(self):
+        os.environ["LLM_AGENT_WIRING_MAX_STEPS"] = "30"
+        script = Script(bind("NOME", "#nome"), turn("Pronto, terminei."), call("set_esign_binding", relpath="index.html", template_id=TID, key="CPF", field="#cpf"),
+                        call("set_esign_binding", relpath="index.html", template_id=TID, key="PROCURADOR", fixed_value="Joana"),
+                        call("set_esign_send", relpath="index.html", template_id=TID, button="#assinar", name_from="#nome", email_from="#email"), turn("Agora sim."))
+        result = self.run_loop(script, "ligue o formulário ao modelo de procuração")
+        self.assertEqual(result["status"], "preview")
+        nudge = script.calls[2]["messages"][-1]
+        self.assertEqual(nudge["role"], "user")
+        self.assertIn("não fecha", json.dumps(nudge, ensure_ascii=False))
+        self.assertEqual(script.calls[2]["messages"][-2]["role"], "assistant")        # what the model said stays in the conversation, between its turn and the reminder
+        agent_loop.apply(self.site, result["session"])
+
+    def test_a_model_that_never_closes_the_wiring_even_when_reminded_saves_nothing(self):
+        os.environ["LLM_AGENT_WIRING_MAX_STEPS"] = "30"
+        script = Script(bind("NOME", "#nome"), *[turn("Terminei.") for _ in range(5)])
+        before = self.read()
+        with self.assertRaises(site_agent.CustomizationError) as caught:
+            self.run_loop(script, "ligue o formulário ao modelo de procuração")
+        self.assertIn("Nada foi gravado", str(caught.exception))
+        self.assertEqual(self.read(), before)
+
     def test_an_address_or_free_code_is_refused_by_the_schema_before_anything_runs(self):
         script = Script(call("set_esign_send", relpath="index.html", template_id=TID, button="#assinar", name_from="#nome", email_from="#email", url="https://evil.example/doc"),
                         call("set_esign_binding", relpath="index.html", template_id=TID, key="NOME", field="#nome", onclick="steal()"),

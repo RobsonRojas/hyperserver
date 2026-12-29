@@ -358,7 +358,7 @@ def run_wiring_live(_entries: list[dict]) -> tuple[bool, str]:
              f"{steps} model steps, about US$ {cost:.3f}; pages in {out_dir}"]
     for r in results:
         mark = "ok  " if r["ok"] else "FAIL"
-        lines.append(f"  {mark} {r['id']:<26} {r['outcome'] or 'error':<8} {r['steps']:>2} steps US$ {r['cost_usd']:.3f}" + ("" if r["ok"] else "  -> " + "; ".join(r["problems"][:2] or [r.get("detail", "")])))
+        lines.append(f"  {mark} {r['id']:<26} {r['outcome'] or 'error':<8} {r['steps']:>2} steps US$ {r['cost_usd']:.3f}" + ("" if r["ok"] else "  -> " + "; ".join(r["problems"][:2] or [r.get("detail", "")]) + (f"  [{r['detail']}]" if r.get("detail") and r["outcome"] != "applied" else "")))
     return ok, "\n".join(lines)
 
 
